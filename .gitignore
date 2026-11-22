@@ -1,0 +1,23 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Runtime data
+/data
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend
+web/node_modules
+web/dist
+web/.vite
+web/coverage
+
+# Env / editor / OS
+.env
+.env.local
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json

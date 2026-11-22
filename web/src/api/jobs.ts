@@ -1,0 +1,21 @@
+import type {
+  CreateJobInput,
+  JobRun,
+  JobView,
+  Page,
+  TriggerJobResponse,
+  UpdateJobInput,
+} from '@/types'
+
+import { api } from './client'
+
+export const jobsApi = {
+  list: () => api.get<JobView[]>('/jobs'),
+  get: (id: string) => api.get<JobView>(`/jobs/${id}`),
+  create: (input: CreateJobInput) => api.post<JobView>('/jobs', input),
+  update: (id: string, input: UpdateJobInput) => api.patch<JobView>(`/jobs/${id}`, input),
+  remove: (id: string) => api.delete(`/jobs/${id}`),
+  trigger: (id: string) => api.post<TriggerJobResponse>(`/jobs/${id}/trigger`),
+  runs: (id: string, limit = 50, offset = 0) =>
+    api.get<Page<JobRun>>(`/jobs/${id}/runs?limit=${limit}&offset=${offset}`),
+}

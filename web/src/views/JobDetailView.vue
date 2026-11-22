@@ -1,0 +1,375 @@
+<template>
+  <div class="d-flex align-center ga-2 mb-3">
+    <v-btn icon="mdi-arrow-left" variant="text" size="small" to="/jobs" />
+    <span class="text-caption text-medium-emphasis">返回任务列表</span>
+  </div>
+
+  <v-alert
+    v-if="error"
+    type="error"
+    variant="tonal"
+    class="mb-5"
+    closable
+    @click:close="error = null"
+  >
+    {{ error }}
+  </v-alert>
+
+  <template v-if="job">
+    <div class="page-header">
+      <div>
+        <div class="d-flex align-center ga-3 flex-wrap">
+          <span class="page-title">{{ job.name }}</span>
+          <v-chip
+            :color="job.enabled ? 'success' : 'grey'"
+            size="small"
+            variant="tonal"
+            label
+          >
+            {{ job.enabled ? '已启用' : '已暂停' }}
+          </v-chip>
+          <v-chip size="small" variant="tonal" color="secondary" label>
+            {{ scheduleLabel(job.scheduleKind) }}
+          </v-chip>
+        </div>
+        <div class="page-subtitle">{{ job.description || '暂无描述' }}</div>
+      </div>
+      <div class="d-flex ga-2 flex-wrap">
+        <v-btn
+          variant="tonal"
+          prepend-icon="mdi-play"
+          :loading="triggering"
+          @click="trigger"
+        >
+          立即运行
+        </v-btn>
+        <v-btn variant="tonal" prepend-icon="mdi-pencil" @click="formOpen = true">
+          编辑
+        </v-btn>
+        <v-btn
+          variant="tonal"
+          prepend-icon="mdi-refresh"
+          :loading="loading"
+          @click="loadAll"
+        >
+          刷新
+        </v-btn>
+        <v-btn
+          color="error"
+          variant="text"
+          prepend-icon="mdi-delete"
+          @click="deleteOpen = true"
+        >
+          删除
+        </v-btn>
+      </div>
+    </div>
+
+    <v-row>
+      <v-col cols="12" lg="7">
+        <v-card class="surface-card h-100">
+          <v-card-title class="px-5 pt-5">
+            <span class="section-title">执行命令</span>
+          </v-card-title>
+          <v-card-text class="px-5">
+            <pre class="code-block mono">{{ job.command }}</pre>
+            <div class="text-caption text-medium-emphasis mt-3">
+              工作目录：
+              <span class="mono">{{ job.workingDir || '（Agent 默认目录）' }}</span>
+            </div>
+          </v-card-text>
+        </v-card>
+      </v-col>
+
+      <v-col cols="12" lg="5">
+        <v-card class="surface-card h-100">
+          <v-card-title class="px-5 pt-5">
+            <span class="section-title">调度信息</span>
+          </v-card-title>
+          <v-card-text class="px-5">
+            <div class="info-row">
+              <span class="info-label">调度表达式</span>
+              <span class="mono">{{ job.scheduleExpr || '—' }}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">下次运行</span>
+              <span>
+                {{ formatDateTime(job.nextRunAt) }}
+                <span class="text-medium-emphasis">（{{ formatRelative(job.nextRunAt) }}）</span>
+              </span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">最大并发</span>
+              <span>{{ job.maxConcurrency }}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">超时</span>
+              <span>{{ job.timeoutSecs }} 秒</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">节点标签</span>
+              <span class="d-flex flex-wrap ga-1">
+                <v-chip
+                  v-for="(value, key) in job.labels"
+                  :key="key"
+                  size="x-small"
+                  variant="tonal"
+                  color="secondary"
+                  label
+                >
+                  {{ key }}={{ value }}
+                </v-chip>
+                <span v-if="Object.keys(job.labels).length === 0" class="text-medium-emphasis">
+                  无要求
+                </span>
+              </span>
+            </div>
+            <v-divider class="my-3" />
+            <div class="info-row">
+              <span class="info-label">创建时间</span>
+              <span>{{ formatDateTime(job.createdAt) }}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">更新时间</span>
+              <span>{{ formatDateTime(job.updatedAt) }}</span>
+            </div>
+          </v-card-text>
+        </v-card>
+      </v-col>
+    </v-row>
+
+    <v-card class="surface-card mt-5">
+      <v-card-title class="d-flex align-center px-5 pt-5">
+        <span class="section-title">运行历史</span>
+        <v-spacer />
+        <v-chip size="small" variant="tonal">共 {{ totalRuns }} 次</v-chip>
+      </v-card-title>
+
+      <v-table density="comfortable" hover>
+        <thead>
+          <tr>
+            <th class="text-left">状态</th>
+            <th class="text-left">触发</th>
+            <th class="text-left">开始时间</th>
+            <th class="text-left">耗时</th>
+            <th class="text-left">退出码</th>
+            <th class="text-left">节点</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="run in runs"
+            :key="run.id"
+            class="hover-row"
+            @click="openRun(run)"
+          >
+            <td><StatusChip :status="run.status" /></td>
+            <td class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
+            <td class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
+            <td class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
+            <td class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
+            <td class="mono text-caption text-medium-emphasis">
+              {{ run.agentId?.slice(0, 8) ?? '—' }}
+            </td>
+          </tr>
+          <tr v-if="!loading && runs.length === 0">
+            <td colspan="6">
+              <div class="empty-hint">该任务还没有运行记录。</div>
+            </td>
+          </tr>
+        </tbody>
+      </v-table>
+
+      <v-card-actions v-if="totalRuns > runLimit" class="px-5 pb-4">
+        <span class="text-caption text-medium-emphasis">
+          第 {{ runPage }} / {{ runPages }} 页
+        </span>
+        <v-spacer />
+        <v-btn
+          icon="mdi-chevron-left"
+          variant="text"
+          size="small"
+          :disabled="runOffset === 0"
+          @click="changePage(-1)"
+        />
+        <v-btn
+          icon="mdi-chevron-right"
+          variant="text"
+          size="small"
+          :disabled="runOffset + runLimit >= totalRuns"
+          @click="changePage(1)"
+        />
+      </v-card-actions>
+    </v-card>
+  </template>
+
+  <v-skeleton-loader v-else-if="loading" type="card, table" class="mt-6" />
+
+  <JobFormDialog v-model="formOpen" :job="job" @saved="handleSaved" />
+  <RunDetailDialog v-model="runDialogOpen" :run="selectedRun" />
+
+  <v-dialog v-model="deleteOpen" max-width="440">
+    <v-card>
+      <v-card-title class="pt-5 px-6">删除任务</v-card-title>
+      <v-card-text class="px-6">
+        确认删除 <strong>{{ job?.name }}</strong>？执行记录会一并删除。
+      </v-card-text>
+      <v-card-actions class="px-6 pb-5">
+        <v-spacer />
+        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
+        <v-btn color="error" :loading="deleting" @click="confirmDelete">删除</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-snackbar
+    v-model="snackbar.open"
+    :color="snackbar.color"
+    timeout="2500"
+    location="bottom right"
+  >
+    {{ snackbar.message }}
+  </v-snackbar>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+
+import { jobsApi } from '@/api'
+import JobFormDialog from '@/components/JobFormDialog.vue'
+import RunDetailDialog from '@/components/RunDetailDialog.vue'
+import StatusChip from '@/components/StatusChip.vue'
+import type { JobRun, JobView } from '@/types'
+import {
+  formatDateTime,
+  formatDuration,
+  formatRelative,
+  scheduleLabel,
+  triggerLabel,
+} from '@/utils/format'
+
+const route = useRoute()
+const router = useRouter()
+
+const jobId = computed(() => String(route.params.id ?? ''))
+
+const job = ref<JobView | null>(null)
+const runs = ref<JobRun[]>([])
+const totalRuns = ref(0)
+const loading = ref(false)
+const triggering = ref(false)
+const error = ref<string | null>(null)
+
+const runLimit = 20
+const runOffset = ref(0)
+const runPage = computed(() => Math.floor(runOffset.value / runLimit) + 1)
+const runPages = computed(() => Math.max(1, Math.ceil(totalRuns.value / runLimit)))
+
+const formOpen = ref(false)
+const deleteOpen = ref(false)
+const deleting = ref(false)
+
+const selectedRun = ref<JobRun | null>(null)
+const runDialogOpen = ref(false)
+
+const snackbar = reactive({
+  open: false,
+  message: '',
+  color: 'success',
+})
+
+function notify(message: string, color = 'success') {
+  snackbar.message = message
+  snackbar.color = color
+  snackbar.open = true
+}
+
+async function loadJob() {
+  job.value = await jobsApi.get(jobId.value)
+}
+
+async function loadRuns() {
+  const page = await jobsApi.runs(jobId.value, runLimit, runOffset.value)
+  runs.value = page.items
+  totalRuns.value = page.total
+}
+
+async function loadAll() {
+  loading.value = true
+  error.value = null
+  try {
+    await Promise.all([loadJob(), loadRuns()])
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+function changePage(delta: number) {
+  const next = runOffset.value + delta * runLimit
+  if (next < 0) return
+  runOffset.value = next
+  void loadRuns().catch((err: unknown) => {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  })
+}
+
+function openRun(run: JobRun) {
+  selectedRun.value = run
+  runDialogOpen.value = true
+}
+
+async function trigger() {
+  triggering.value = true
+  try {
+    await jobsApi.trigger(jobId.value)
+    notify('已加入队列，等待节点认领')
+    window.setTimeout(() => {
+      void loadAll()
+    }, 700)
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    triggering.value = false
+  }
+}
+
+async function handleSaved() {
+  await loadAll()
+  notify('任务已保存')
+}
+
+async function confirmDelete() {
+  deleting.value = true
+  try {
+    await jobsApi.remove(jobId.value)
+    await router.push('/jobs')
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+    deleting.value = false
+    deleteOpen.value = false
+  }
+}
+
+onMounted(() => {
+  void loadAll()
+})
+</script>
+
+<style scoped>
+.info-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 7px 0;
+  font-size: 0.85rem;
+}
+
+.info-label {
+  color: rgba(255, 255, 255, 0.45);
+  flex-shrink: 0;
+}
+</style>

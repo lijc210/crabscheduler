@@ -1,0 +1,120 @@
+use std::collections::BTreeMap;
+
+use chrono::Utc;
+use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
+use cs_core::model::{Job, RunStatus, ScheduleKind, TriggerKind};
+use cs_server::store::{RunFilter, Store};
+use uuid::Uuid;
+
+fn temp_database() -> (String, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("crabscheduler-test-{}.db", Uuid::new_v4()));
+    (format!("sqlite://{}", path.display()), path)
+}
+
+fn sample_job() -> Job {
+    let now = Utc::now();
+    Job {
+        id: Uuid::new_v4(),
+        name: "test-job".to_owned(),
+        description: String::new(),
+        command: "echo hi".to_owned(),
+        working_dir: None,
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        max_concurrency: 1,
+        timeout_secs: 30,
+        labels: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn job_run_lifecycle() {
+    let (url, path) = temp_database();
+    let store = Store::connect(&url).await.expect("store connects");
+    let job = sample_job();
+    store.insert_job(&job).await.expect("job inserted");
+
+    let run = store
+        .create_run(job.id, TriggerKind::Manual)
+        .await
+        .expect("run is queued")
+        .expect("run is created");
+    assert_eq!(run.status, RunStatus::Queued);
+
+    // The concurrency budget is 1, so a second trigger is rejected.
+    assert!(store
+        .create_run(job.id, TriggerKind::Manual)
+        .await
+        .expect("query succeeds")
+        .is_none());
+
+    let agent_id = store
+        .register_agent(&AgentRegisterRequest {
+            name: "agent".to_owned(),
+            hostname: "host".to_owned(),
+            os: "test".to_owned(),
+            arch: "test".to_owned(),
+            version: "0".to_owned(),
+            labels: BTreeMap::new(),
+            capacity: 1,
+        })
+        .await
+        .expect("agent registered");
+
+    let tasks = store
+        .lease_runs(agent_id, &BTreeMap::new(), 4, 60)
+        .await
+        .expect("lease succeeds");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].run_id, run.id);
+
+    let leased = store.get_run(run.id).await.expect("run exists");
+    assert_eq!(leased.status, RunStatus::Running);
+
+    // While the run is leased, a second poll must not hand it out again.
+    assert!(store
+        .lease_runs(agent_id, &BTreeMap::new(), 4, 60)
+        .await
+        .expect("poll succeeds")
+        .is_empty());
+
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: run.id,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: Some("hi".to_owned()),
+            error: None,
+            duration_ms: Some(5),
+        })
+        .await
+        .expect("result stored");
+
+    let finished = store.get_run(run.id).await.expect("run exists");
+    assert_eq!(finished.status, RunStatus::Succeeded);
+    assert_eq!(finished.output.as_deref(), Some("hi"));
+
+    let page = store
+        .list_runs(&RunFilter {
+            job_id: Some(job.id),
+            status: None,
+            limit: 10,
+            offset: 0,
+        })
+        .await
+        .expect("runs listed");
+    assert_eq!(page.total, 1);
+
+    store.delete_job(job.id).await.expect("job deleted");
+    assert!(
+        store.get_run(run.id).await.is_err(),
+        "runs are removed together with the job"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}

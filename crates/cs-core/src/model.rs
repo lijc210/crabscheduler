@@ -1,0 +1,243 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Free-form key/value metadata attached to jobs and agents.
+pub type Labels = BTreeMap<String, String>;
+
+/// How a job decides when it should run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleKind {
+    /// Standard cron expression. 5 fields (minute granularity) or 6 fields
+    /// (second granularity) are accepted.
+    Cron,
+    /// Fixed delay between runs, e.g. `30s`, `5m`, `2h`.
+    Interval,
+    /// Only ever triggered explicitly through the API/web UI.
+    Manual,
+}
+
+impl ScheduleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cron => "cron",
+            Self::Interval => "interval",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl fmt::Display for ScheduleKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ScheduleKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "cron" => Ok(Self::Cron),
+            "interval" => Ok(Self::Interval),
+            "manual" => Ok(Self::Manual),
+            other => Err(format!("unknown schedule kind `{other}`")),
+        }
+    }
+}
+
+/// Lifecycle of a single job execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    /// Waiting in the queue for an agent to pick it up.
+    Queued,
+    /// Leased to an agent, which is expected to report a result.
+    Running,
+    Succeeded,
+    Failed,
+    /// The agent did not report back before its lease expired, or the job
+    /// exceeded its timeout.
+    Timeout,
+    Canceled,
+}
+
+impl RunStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        !self.is_active()
+    }
+}
+
+impl fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RunStatus {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "timeout" => Ok(Self::Timeout),
+            "canceled" => Ok(Self::Canceled),
+            other => Err(format!("unknown run status `{other}`")),
+        }
+    }
+}
+
+/// What caused a run to be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    Schedule,
+    Manual,
+}
+
+impl TriggerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Schedule => "schedule",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl fmt::Display for TriggerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TriggerKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "schedule" => Ok(Self::Schedule),
+            "manual" => Ok(Self::Manual),
+            other => Err(format!("unknown trigger kind `{other}`")),
+        }
+    }
+}
+
+/// Presence of an executor node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Online,
+    Offline,
+}
+
+impl AgentStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Offline => "offline",
+        }
+    }
+}
+
+impl fmt::Display for AgentStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentStatus {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "online" => Ok(Self::Online),
+            "offline" => Ok(Self::Offline),
+            other => Err(format!("unknown agent status `{other}`")),
+        }
+    }
+}
+
+/// A scheduled unit of work owned by the control plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    /// Shell command executed by the agent.
+    pub command: String,
+    pub working_dir: Option<String>,
+    pub schedule_kind: ScheduleKind,
+    pub schedule_expr: String,
+    pub enabled: bool,
+    /// Maximum number of queued + running executions at the same time.
+    pub max_concurrency: i64,
+    pub timeout_secs: i64,
+    /// Task requirements. An agent must provide every pair to receive the job.
+    pub labels: Labels,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One execution of a [`Job`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRun {
+    pub id: Uuid,
+    pub job_id: Uuid,
+    /// Denormalised for list views; filled by the store via a join.
+    pub job_name: Option<String>,
+    pub agent_id: Option<Uuid>,
+    pub status: RunStatus,
+    pub trigger: TriggerKind,
+    pub attempt: i64,
+    pub exit_code: Option<i32>,
+    /// Captured stdout/stderr, truncated by the agent.
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub queued_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+}
+
+/// A registered executor node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Agent {
+    pub id: Uuid,
+    pub name: String,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub labels: Labels,
+    pub capacity: i64,
+    pub status: AgentStatus,
+    pub last_heartbeat_at: DateTime<Utc>,
+    pub registered_at: DateTime<Utc>,
+}
