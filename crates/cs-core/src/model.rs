@@ -190,6 +190,9 @@ pub struct Job {
     /// Shell command executed by the agent.
     pub command: String,
     pub working_dir: Option<String>,
+    /// Eligible agents. An empty list allows any agent that meets the label requirements.
+    #[serde(default)]
+    pub agent_ids: Vec<Uuid>,
     pub schedule_kind: ScheduleKind,
     pub schedule_expr: String,
     pub enabled: bool,

@@ -2,8 +2,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
-use cs_core::api::{CreateJobRequest, JobView, TriggerJobResponse, UpdateJobRequest};
-use cs_core::model::{Job, TriggerKind};
+use cs_core::api::{
+    CreateJobRequest, JobSchedulePreview, JobView, TriggerJobResponse, UpdateJobRequest,
+};
+use cs_core::model::{Job, ScheduleKind, TriggerKind};
 use cs_core::{schedule, CsError, CsResult};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -38,6 +40,9 @@ pub async fn create(
         description: request.description.trim().to_owned(),
         command: request.command,
         working_dir: normalize_optional(request.working_dir),
+        agent_ids: request
+            .agent_ids
+            .unwrap_or_else(|| request.agent_id.into_iter().collect()),
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(true),
@@ -81,6 +86,12 @@ pub async fn update(
     }
     if let Some(working_dir) = request.working_dir {
         job.working_dir = normalize_optional(Some(working_dir));
+    }
+    if let Some(agent_ids) = request
+        .agent_ids
+        .or_else(|| request.agent_id.map(|id| id.into_iter().collect()))
+    {
+        job.agent_ids = agent_ids;
     }
     if let Some(schedule_kind) = request.schedule_kind {
         job.schedule_kind = schedule_kind;
@@ -137,6 +148,37 @@ pub async fn trigger(
 
     tracing::info!(job = %job.name, run = %run.id, "manual run queued");
     Ok(Json(TriggerJobResponse { run_id: run.id }))
+}
+
+pub async fn schedule_preview(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<JobSchedulePreview>, ApiError> {
+    const COUNT: usize = 10;
+    let job = state.store.get_job(parse_id(&id)?).await?;
+    let now = Utc::now();
+    let run_times = if !job.enabled {
+        Vec::new()
+    } else {
+        let first_interval_due = if job.schedule_kind == ScheduleKind::Interval {
+            state
+                .planned_runs
+                .read()
+                .await
+                .get(&job.id)
+                .filter(|plan| plan.job_updated_at == job.updated_at && plan.due_at > now)
+                .map(|plan| plan.due_at)
+        } else {
+            None
+        };
+        let (after, count) = first_interval_due.map_or((now, COUNT), |due| (due, COUNT - 1));
+        let rest = schedule::upcoming(job.schedule_kind, &job.schedule_expr, after, count)?;
+        first_interval_due.into_iter().chain(rest).collect()
+    };
+    Ok(Json(JobSchedulePreview {
+        enabled: job.enabled,
+        run_times,
+    }))
 }
 
 pub async fn runs(

@@ -4,6 +4,7 @@ pub mod auth;
 pub mod dashboard;
 pub mod jobs;
 pub mod runs;
+pub mod scripts;
 
 use axum::extract::State;
 use axum::routing::{delete, get, post};
@@ -53,9 +54,16 @@ pub fn router(state: AppState) -> Router {
             get(jobs::get_one).patch(jobs::update).delete(jobs::remove),
         )
         .route("/jobs/{id}/trigger", post(jobs::trigger))
+        .route("/jobs/{id}/schedule-preview", get(jobs::schedule_preview))
         .route("/jobs/{id}/runs", get(jobs::runs))
         .route("/runs", get(runs::list))
         .route("/runs/{id}", get(runs::get_one))
+        .route("/scripts", get(scripts::list).post(scripts::create))
+        .route("/script-directories", post(scripts::create_directory))
+        .route(
+            "/scripts/{*name}",
+            get(scripts::get_one).put(scripts::update),
+        )
         .route("/agents", get(agents::list))
         .route("/agents/{id}", delete(agents::remove))
         .merge(agent_routes)

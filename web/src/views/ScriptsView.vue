@@ -1,0 +1,493 @@
+<template>
+  <div class="page-header">
+    <div>
+      <div class="page-title">脚本管理</div>
+      <div class="page-subtitle">读取并编辑脚本目录下的文件，保存后立即写回磁盘</div>
+    </div>
+    <div class="d-flex flex-wrap ga-2">
+      <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="reload">
+        刷新
+      </v-btn>
+      <v-btn variant="tonal" prepend-icon="mdi-folder-plus-outline" @click="openCreate('directory')">
+        新建目录
+      </v-btn>
+      <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreate('script')">新建脚本</v-btn>
+    </div>
+  </div>
+
+  <v-alert
+    v-if="error"
+    type="error"
+    variant="tonal"
+    class="mb-5"
+    closable
+    @click:close="error = null"
+  >
+    {{ error }}
+  </v-alert>
+
+  <v-row>
+    <v-col cols="12" md="4" lg="3">
+      <v-card class="surface-card h-100">
+        <v-card-title class="px-4 pt-4 d-flex align-center ga-2">
+          <span class="section-title">脚本目录</span>
+          <v-spacer />
+          <v-chip size="x-small" variant="tonal" color="secondary">{{ scripts.length }}</v-chip>
+        </v-card-title>
+        <div class="dir-path px-4 pb-3 mono text-caption">{{ dir || '尚未配置脚本目录' }}</div>
+        <v-divider />
+
+        <v-progress-linear v-if="loading" indeterminate color="primary" height="2" />
+
+        <v-list v-if="visibleEntries.length" nav density="compact" class="py-1" role="group" aria-label="脚本文件与目录">
+          <v-list-item
+            v-for="entry in visibleEntries"
+            :key="entry.name"
+            tag="button"
+            type="button"
+            role="button"
+            link
+            class="w-100 text-left"
+            :aria-label="baseName(entry.name)"
+            :active="entry.script ? entry.name === activeName : entry.name === currentDirectory"
+            :aria-expanded="entry.script ? undefined : expanded.has(entry.name)"
+            :style="{ paddingInlineStart: `${8 + entry.depth * 12}px` }"
+            color="primary"
+            @click="entry.script ? selectScript(entry.name) : toggleDirectory(entry.name)"
+          >
+            <template #prepend>
+              <v-icon
+                v-if="!entry.script"
+                :icon="expanded.has(entry.name) ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+                size="16"
+              />
+              <v-icon
+                :icon="entry.script ? 'mdi-file-code-outline'
+                  : expanded.has(entry.name) ? 'mdi-folder-open-outline' : 'mdi-folder-outline'"
+                size="18"
+              />
+            </template>
+            <v-list-item-title class="mono" :title="entry.name">{{ baseName(entry.name) }}</v-list-item-title>
+            <v-list-item-subtitle v-if="entry.script">
+              {{ formatBytes(entry.script.size) }} · {{ formatRelative(entry.script.modifiedAt) }}
+            </v-list-item-subtitle>
+          </v-list-item>
+        </v-list>
+
+        <div v-else class="empty-hint text-caption">
+          {{ loading ? '正在读取脚本目录…' : '这里还没有文件，点击「新建目录」或「新建脚本」开始。' }}
+        </div>
+      </v-card>
+    </v-col>
+
+    <v-col cols="12" md="8" lg="9">
+      <v-card class="surface-card editor-card">
+        <template v-if="activeName">
+          <v-card-title class="px-5 pt-4 d-flex align-center flex-wrap ga-2">
+            <v-icon icon="mdi-file-code-outline" size="18" />
+            <span class="mono">{{ activeName }}</span>
+            <v-chip v-if="dirty" size="x-small" color="warning" variant="tonal">未保存</v-chip>
+            <v-spacer />
+            <span class="text-caption text-medium-emphasis">
+              {{ formatBytes(currentSize) }} · 修改于 {{ formatDateTime(savedModifiedAt) }}
+            </span>
+          </v-card-title>
+
+          <v-card-text class="px-5 pt-2 pb-0" @keydown="handleKeydown">
+            <v-textarea
+              v-model="content"
+              class="script-editor mono"
+              variant="outlined"
+              rows="20"
+              no-resize
+              hide-details
+              spellcheck="false"
+            />
+          </v-card-text>
+
+          <v-card-actions class="px-5 py-4">
+            <v-btn variant="text" prepend-icon="mdi-undo" :disabled="!dirty" @click="resetContent">
+              还原
+            </v-btn>
+            <v-spacer />
+            <span class="text-caption text-medium-emphasis mr-3 d-none d-sm-inline">
+              Tab 缩进 · Ctrl/⌘ + S 保存
+            </span>
+            <v-btn
+              color="primary"
+              prepend-icon="mdi-content-save"
+              :disabled="!dirty"
+              :loading="saving"
+              @click="save"
+            >
+              保存
+            </v-btn>
+          </v-card-actions>
+        </template>
+
+        <div v-else class="empty-editor">
+          <v-icon icon="mdi-file-document-edit-outline" size="44" class="mb-3 text-medium-emphasis" />
+          <div class="text-medium-emphasis">从左侧选择一个脚本开始编辑</div>
+          <div class="text-caption text-medium-emphasis mt-1">
+            可新建目录整理脚本，也可以直接在根目录新建脚本。
+          </div>
+        </div>
+      </v-card>
+    </v-col>
+  </v-row>
+
+  <v-dialog v-model="createOpen" max-width="440" :persistent="creating">
+    <v-card class="surface-card">
+      <v-card-title class="px-5 pt-5">{{ createKind === 'directory' ? '新建目录' : '新建脚本' }}</v-card-title>
+      <v-card-text class="px-5">
+        <v-text-field
+          v-model="newName"
+          :label="createKind === 'directory' ? '目录名' : '文件名'"
+          :placeholder="createKind === 'directory' ? '例如 deploy' : 'deploy.sh'"
+          autofocus
+          hide-details="auto"
+          :error-messages="createError"
+          @keyup.enter="createEntry"
+        />
+        <v-select v-model="createParent" :items="directoryOptions" label="保存位置" class="mt-3" hide-details />
+      </v-card-text>
+      <v-card-actions class="px-5 pb-4">
+        <v-spacer />
+        <v-btn variant="text" :disabled="creating" @click="createOpen = false">取消</v-btn>
+        <v-btn color="primary" :loading="creating" @click="createEntry">创建</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-dialog v-model="confirmOpen" max-width="420">
+    <v-card class="surface-card">
+      <v-card-title class="px-5 pt-5">放弃未保存的修改？</v-card-title>
+      <v-card-text class="px-5 text-medium-emphasis">
+        「{{ activeName }}」还有未保存的内容，继续操作会丢失这些修改。
+      </v-card-text>
+      <v-card-actions class="px-5 pb-4">
+        <v-spacer />
+        <v-btn variant="text" @click="confirmOpen = false">取消</v-btn>
+        <v-btn color="warning" variant="tonal" @click="discardAndContinue">放弃修改</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-snackbar v-model="savedSnackbar" color="success" timeout="2200" location="bottom right">
+    {{ savedMessage }}
+  </v-snackbar>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+
+import { scriptsApi } from '@/api'
+import type { ScriptSummary } from '@/types'
+import { formatBytes, formatDateTime, formatRelative } from '@/utils/format'
+
+const scripts = ref<ScriptSummary[]>([])
+const directories = ref<string[]>([])
+const expanded = ref(new Set<string>())
+const currentDirectory = ref('')
+const dir = ref('')
+const loading = ref(false)
+const error = ref<string | null>(null)
+
+const activeName = ref<string | null>(null)
+const content = ref('')
+const savedContent = ref('')
+const savedModifiedAt = ref('')
+const saving = ref(false)
+
+const createOpen = ref(false)
+type EntryKind = 'script' | 'directory'
+const createKind = ref<EntryKind>('script')
+const createParent = ref('')
+const newName = ref('')
+const createError = ref('')
+const creating = ref(false)
+
+const confirmOpen = ref(false)
+const savedSnackbar = ref(false)
+const savedMessage = ref('')
+
+const dirty = computed(() => activeName.value !== null && content.value !== savedContent.value)
+const currentSize = computed(() => new TextEncoder().encode(content.value).length)
+
+const directoryOptions = computed(() => [
+  { title: '根目录', value: '' },
+  ...directories.value.map((name) => ({ title: name, value: name })),
+])
+
+interface TreeEntry {
+  name: string
+  script?: ScriptSummary
+}
+
+const entriesByParent = computed(() => {
+  const groups = new Map<string, TreeEntry[]>()
+  function add(entry: TreeEntry) {
+    const parent = parentPath(entry.name)
+    const entries = groups.get(parent)
+    if (entries) entries.push(entry)
+    else groups.set(parent, [entry])
+  }
+  for (const name of directories.value) add({ name })
+  for (const script of scripts.value) add({ name: script.name, script })
+  return groups
+})
+
+const visibleEntries = computed(() => {
+  const rows: (TreeEntry & { depth: number })[] = []
+  function visit(parent: string, depth: number) {
+    for (const entry of entriesByParent.value.get(parent) ?? []) {
+      rows.push({ ...entry, depth })
+      if (!entry.script && expanded.value.has(entry.name)) visit(entry.name, depth + 1)
+    }
+  }
+  visit('', 0)
+  return rows
+})
+
+let pendingAction: (() => void | Promise<void>) | null = null
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : '请求失败'
+}
+
+function parentPath(name: string): string {
+  return name.slice(0, Math.max(0, name.lastIndexOf('/')))
+}
+
+function baseName(name: string): string {
+  return name.slice(name.lastIndexOf('/') + 1)
+}
+
+function expandPath(path: string): void {
+  while (path) {
+    expanded.value.add(path)
+    path = parentPath(path)
+  }
+}
+
+function toggleDirectory(name: string): void {
+  currentDirectory.value = name
+  if (!expanded.value.delete(name)) expanded.value.add(name)
+}
+
+async function loadList(): Promise<void> {
+  loading.value = true
+  error.value = null
+  try {
+    const data = await scriptsApi.list()
+    scripts.value = data.items
+    directories.value = data.directories ?? []
+    const available = new Set(directories.value)
+    expanded.value = new Set([...expanded.value].filter((name) => available.has(name)))
+    if (!available.has(currentDirectory.value)) currentDirectory.value = ''
+    dir.value = data.dir
+  } catch (err) {
+    error.value = messageOf(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function reload(): Promise<void> {
+  await loadList()
+  if (activeName.value && !scripts.value.some((s) => s.name === activeName.value)) {
+    error.value = `脚本 ${activeName.value} 已不在目录中`
+  }
+}
+
+async function loadScript(name: string): Promise<void> {
+  error.value = null
+  try {
+    const detail = await scriptsApi.get(name)
+    activeName.value = detail.name
+    currentDirectory.value = parentPath(detail.name)
+    expandPath(currentDirectory.value)
+    content.value = detail.content
+    savedContent.value = detail.content
+    savedModifiedAt.value = detail.modifiedAt
+  } catch (err) {
+    error.value = messageOf(err)
+  }
+}
+
+function selectScript(name: string): void {
+  if (name === activeName.value) return
+  withUnsavedGuard(() => loadScript(name))
+}
+
+function withUnsavedGuard(action: () => void | Promise<void>): void {
+  if (dirty.value) {
+    pendingAction = action
+    confirmOpen.value = true
+    return
+  }
+  void action()
+}
+
+function discardAndContinue(): void {
+  confirmOpen.value = false
+  const action = pendingAction
+  pendingAction = null
+  if (action) void action()
+}
+
+function resetContent(): void {
+  content.value = savedContent.value
+}
+
+async function save(): Promise<void> {
+  if (!activeName.value || saving.value) return
+  saving.value = true
+  error.value = null
+  try {
+    const detail = await scriptsApi.save(activeName.value, content.value)
+    content.value = detail.content
+    savedContent.value = detail.content
+    savedModifiedAt.value = detail.modifiedAt
+    savedMessage.value = `已保存 ${detail.name}`
+    savedSnackbar.value = true
+    const existing = scripts.value.find((s) => s.name === detail.name)
+    if (existing) {
+      existing.size = detail.size
+      existing.modifiedAt = detail.modifiedAt
+    } else {
+      scripts.value = [
+        ...scripts.value,
+        { name: detail.name, size: detail.size, modifiedAt: detail.modifiedAt },
+      ].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+    }
+  } catch (err) {
+    error.value = messageOf(err)
+  } finally {
+    saving.value = false
+  }
+}
+
+function openCreate(kind: EntryKind): void {
+  const open = () => {
+    createKind.value = kind
+    createParent.value = currentDirectory.value
+    newName.value = ''
+    createError.value = ''
+    createOpen.value = true
+  }
+  if (kind === 'script') withUnsavedGuard(open)
+  else open()
+}
+
+async function createEntry(): Promise<void> {
+  if (creating.value) return
+  const name = newName.value.trim()
+  if (!name) {
+    createError.value = createKind.value === 'directory' ? '请输入目录名' : '请输入文件名'
+    return
+  }
+  if (/[\\/:]/.test(name)) {
+    createError.value = '请输入名称，使用「保存位置」选择上级目录'
+    return
+  }
+
+  creating.value = true
+  createError.value = ''
+  try {
+    const path = createParent.value ? `${createParent.value}/${name}` : name
+    if (createKind.value === 'directory') {
+      const created = await scriptsApi.createDirectory(path)
+      await loadList()
+      currentDirectory.value = created.name
+      expandPath(parentPath(created.name))
+      savedMessage.value = `已创建目录 ${created.name}`
+    } else {
+      const detail = await scriptsApi.create(path)
+      activeName.value = detail.name
+      content.value = detail.content
+      savedContent.value = detail.content
+      savedModifiedAt.value = detail.modifiedAt
+      await loadList()
+      currentDirectory.value = parentPath(detail.name)
+      expandPath(currentDirectory.value)
+      savedMessage.value = `已创建脚本 ${detail.name}`
+    }
+    createOpen.value = false
+    savedSnackbar.value = true
+  } catch (err) {
+    createError.value = messageOf(err)
+  } finally {
+    creating.value = false
+  }
+}
+
+function handleKeydown(event: KeyboardEvent): void {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+    event.preventDefault()
+    if (dirty.value) void save()
+    return
+  }
+
+  if (event.key !== 'Tab' || !(event.target instanceof HTMLTextAreaElement)) return
+  event.preventDefault()
+  const el = event.target
+  const start = el.selectionStart
+  const end = el.selectionEnd
+  content.value = `${content.value.slice(0, start)}  ${content.value.slice(end)}`
+  void nextTick(() => {
+    el.selectionStart = start + 2
+    el.selectionEnd = start + 2
+  })
+}
+
+function handleBeforeUnload(event: BeforeUnloadEvent): void {
+  if (!dirty.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+onMounted(async () => {
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  await loadList()
+  if (!activeName.value && scripts.value.length > 0) {
+    await loadScript(scripts.value[0].name)
+  }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+})
+</script>
+
+<style scoped>
+.dir-path {
+  color: var(--app-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.editor-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.script-editor :deep(textarea) {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, 'Cascadia Code',
+    'Roboto Mono', Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.65;
+  tab-size: 2;
+}
+
+.empty-editor {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 420px;
+  padding: 40px 20px;
+  text-align: center;
+}
+</style>

@@ -64,10 +64,51 @@ pub fn next_after(
             Ok(schedule.after(&after).next())
         }
         ScheduleKind::Interval => {
-            let secs = parse_interval_secs(expr)?;
-            Ok(Some(after + chrono::Duration::seconds(secs)))
+            let interval = interval_duration(expr)?;
+            after
+                .checked_add_signed(interval)
+                .map(Some)
+                .ok_or_else(interval_overflow)
         }
     }
+}
+
+/// Up to `limit` theoretical occurrences strictly after `after`, based on UTC.
+pub fn upcoming(
+    kind: ScheduleKind,
+    expr: &str,
+    mut after: DateTime<Utc>,
+    limit: usize,
+) -> CsResult<Vec<DateTime<Utc>>> {
+    match kind {
+        ScheduleKind::Manual => Ok(Vec::new()),
+        ScheduleKind::Cron => {
+            let schedule = Schedule::from_str(&normalize_cron(expr)).map_err(|err| {
+                CsError::validation(format!("invalid cron expression `{expr}`: {err}"))
+            })?;
+            Ok(schedule.after(&after).take(limit).collect())
+        }
+        ScheduleKind::Interval => {
+            let interval = interval_duration(expr)?;
+            let mut times = Vec::new();
+            for _ in 0..limit {
+                let Some(next) = after.checked_add_signed(interval) else {
+                    break;
+                };
+                times.push(next);
+                after = next;
+            }
+            Ok(times)
+        }
+    }
+}
+
+fn interval_duration(expr: &str) -> CsResult<chrono::Duration> {
+    chrono::Duration::try_seconds(parse_interval_secs(expr)?).ok_or_else(interval_overflow)
+}
+
+fn interval_overflow() -> CsError {
+    CsError::validation("interval is too large")
 }
 
 /// Parse an interval expression such as `30`, `30s`, `5m`, `2h`, `1d`.
@@ -159,6 +200,24 @@ mod tests {
         assert!(next_after(ScheduleKind::Manual, "", Utc::now())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn previews_cron_and_interval_occurrences() {
+        let after = Utc.with_ymd_and_hms(2024, 1, 1, 10, 0, 0).unwrap();
+        for (kind, expr, secs) in [
+            (ScheduleKind::Cron, "*/10 * * * * *", 10),
+            (ScheduleKind::Cron, "*/5 * * * *", 300),
+            (ScheduleKind::Interval, "30s", 30),
+        ] {
+            let expected: Vec<_> = (1..=3)
+                .map(|i| after + chrono::Duration::seconds(i * secs))
+                .collect();
+            assert_eq!(upcoming(kind, expr, after, 3).unwrap(), expected);
+        }
+        assert!(upcoming(ScheduleKind::Manual, "", after, 3)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

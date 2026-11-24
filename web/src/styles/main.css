@@ -1,5 +1,41 @@
+/*
+ * App-level design tokens. The `data-theme` attribute is set on <html> by the
+ * boot script in index.html and kept in sync by `useAppTheme`.
+ */
 :root {
+  color-scheme: light;
+
+  --app-border: rgba(15, 23, 42, 0.1);
+  --app-divider: rgba(15, 23, 42, 0.08);
+  --app-hover: rgba(15, 23, 42, 0.04);
+  --app-muted: rgba(15, 23, 42, 0.58);
+  --app-faint: rgba(15, 23, 42, 0.42);
+  --app-surface: rgba(255, 255, 255, 0.88);
+  --app-surface-strong: rgba(255, 255, 255, 0.94);
+  --app-tint: rgba(15, 23, 42, 0.05);
+  --app-code-bg: rgba(15, 23, 42, 0.05);
+  --app-scrollbar: rgba(15, 23, 42, 0.18);
+  --app-appbar-bg: rgba(255, 255, 255, 0.82);
+  --app-glow-primary: rgba(249, 115, 22, 0.08);
+  --app-glow-secondary: rgba(56, 189, 248, 0.07);
+}
+
+:root[data-theme='dark'] {
   color-scheme: dark;
+
+  --app-border: rgba(255, 255, 255, 0.07);
+  --app-divider: rgba(255, 255, 255, 0.06);
+  --app-hover: rgba(255, 255, 255, 0.035);
+  --app-muted: rgba(255, 255, 255, 0.55);
+  --app-faint: rgba(255, 255, 255, 0.45);
+  --app-surface: rgba(18, 21, 28, 0.86);
+  --app-surface-strong: rgba(18, 21, 28, 0.9);
+  --app-tint: rgba(255, 255, 255, 0.05);
+  --app-code-bg: rgba(0, 0, 0, 0.42);
+  --app-scrollbar: rgba(255, 255, 255, 0.12);
+  --app-appbar-bg: rgba(11, 13, 18, 0.82);
+  --app-glow-primary: rgba(249, 115, 22, 0.12);
+  --app-glow-secondary: rgba(56, 189, 248, 0.09);
 }
 
 html,
@@ -37,12 +73,12 @@ body {
 .page-subtitle {
   margin-top: 4px;
   font-size: 0.82rem;
-  color: rgba(255, 255, 255, 0.5);
+  color: var(--app-muted);
 }
 
 .surface-card {
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(18, 21, 28, 0.86) !important;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface) !important;
 }
 
 .hover-row {
@@ -50,15 +86,15 @@ body {
 }
 
 .hover-row:hover {
-  background: rgba(255, 255, 255, 0.035);
+  background: var(--app-hover);
 }
 
 .code-block {
   margin: 0;
   padding: 14px 16px;
   border-radius: 10px;
-  background: rgba(0, 0, 0, 0.42);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--app-code-bg);
+  border: 1px solid var(--app-border);
   font-size: 0.8rem;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -70,14 +106,14 @@ body {
 .empty-hint {
   padding: 42px 20px;
   text-align: center;
-  color: rgba(255, 255, 255, 0.5);
+  color: var(--app-muted);
 }
 
 .stat-card {
   position: relative;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(18, 21, 28, 0.9) !important;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface-strong) !important;
   height: 100%;
 }
 
@@ -100,7 +136,7 @@ body {
   width: 42px;
   height: 42px;
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--app-tint);
 }
 
 .stat-value {
@@ -112,7 +148,7 @@ body {
 
 .stat-label {
   font-size: 0.78rem;
-  color: rgba(255, 255, 255, 0.55);
+  color: var(--app-muted);
 }
 
 .section-title {
@@ -130,7 +166,7 @@ a {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--app-scrollbar);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: content-box;

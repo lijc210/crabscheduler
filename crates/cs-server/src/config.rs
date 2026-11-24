@@ -29,6 +29,10 @@ pub struct Config {
     #[arg(long, env = "CS_WEB_DIR", default_value = "web/dist")]
     pub web_dir: PathBuf,
 
+    /// Directory whose regular files are exposed as editable scripts in the UI.
+    #[arg(long, env = "CS_SCRIPTS_DIR", default_value = "scripts")]
+    pub scripts_dir: PathBuf,
+
     /// How long an agent owns a run before the lease is considered expired.
     #[arg(long, env = "CS_AGENT_LEASE_SECS", default_value_t = 120)]
     pub agent_lease_secs: i64,

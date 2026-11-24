@@ -11,9 +11,9 @@
 
 ## 特性
 
-- **调度**：Cron（5/6 段）、固定间隔（`30s` / `5m` / `2h` / `1d`）、仅手动触发
+- **调度**：控制台新建任务可选 Cron（5/6 段）或固定间隔（`30s` / `5m` / `2h` / `1d`）；仍可手动触发任务
 - **分发**：Agent 主动轮询，服务端以租约（lease）方式原子分配任务
-- **标签调度**：任务可要求节点具备全部 `key=value` 标签
+- **节点选择**：任务可选择多个候选执行节点，每次运行只由其中一个节点领取；不选择则自动分配。已有标签要求仍生效
 - **故障恢复**：租约过期自动标记失败；心跳超时的节点显示为离线
 - **并发控制**：单任务并发上限在 SQL 层原子校验，避免超发
 - **可观测**：结构化日志（tracing）、执行输出捕获（单流上限 256 KB）、仪表盘统计
@@ -114,6 +114,7 @@ cargo run -p cs-server --release
 | `CS_DATABASE_URL`       | `sqlite://data/crabscheduler.db` | 数据库连接串                                |
 | `CS_AGENT_TOKEN`        | `dev-agent-token-change-me`      | Agent 鉴权 Bearer Token，**上线前必须修改** |
 | `CS_WEB_DIR`            | `web/dist`                       | 前端构建产物目录                            |
+| `CS_SCRIPTS_DIR`        | `scripts`                        | Web 控制台可浏览/编辑的脚本目录             |
 | `CS_AGENT_LEASE_SECS`   | `120`                            | 任务租约时长，超时视为失败                  |
 | `CS_AGENT_OFFLINE_SECS` | `90`                             | 心跳超时后节点标记为离线                    |
 | `CS_LOG`                | `info`                           | tracing 过滤规则                            |
@@ -141,15 +142,25 @@ Agent 配置：
 | GET/POST         | `/jobs`              | 任务列表 / 创建任务                         |
 | GET/PATCH/DELETE | `/jobs/{id}`         | 任务详情 / 更新 / 删除                      |
 | POST             | `/jobs/{id}/trigger` | 立即手动运行                                |
+| GET              | `/jobs/{id}/schedule-preview` | 预览未来最多 10 次计划触发时间（暂停或仅手动任务不返回时间） |
 | GET              | `/jobs/{id}/runs`    | 任务的运行历史（分页）                      |
 | GET              | `/runs`              | 全局运行记录（支持 `jobId`、`status` 过滤） |
 | GET              | `/runs/{id}`         | 运行详情                                    |
 | GET              | `/agents`            | 执行节点列表                                |
 | DELETE           | `/agents/{id}`       | 移除节点记录                                |
+| GET              | `/scripts`           | 列出脚本和目录（含空目录及根目录绝对路径）  |
+| POST             | `/scripts`           | 新建空脚本，不覆盖同名文件                  |
+| POST             | `/script-directories` | 新建目录（上级目录需存在）                 |
+| GET              | `/scripts/{path}`    | 读取脚本，支持子目录                        |
+| PUT              | `/scripts/{path}`    | 保存脚本（上限 1 MiB，Unix 下自动加执行权限） |
 | POST             | `/agent/register`    | Agent 注册（需 Bearer Token）               |
 | POST             | `/agent/heartbeat`   | Agent 心跳（需 Token）                      |
 | POST             | `/agent/poll`        | 拉取任务，同时刷新心跳（需 Token）          |
 | POST             | `/agent/runs/result` | 回传执行结果（需 Token）                    |
+
+任务接口使用 `agentIds`（节点 UUID 数组）表示候选节点。创建时省略或传 `[]` 为自动分配；更新时省略表示保留，传 `[]` 取消节点限制。使用 API 设置的 `labels` 仍要求领取节点匹配所有标签。
+
+脚本和目录使用相对 `CS_SCRIPTS_DIR` 的路径，例如 `deploy/release.sh`。新建时发送 `{"name":"deploy/release.sh"}`；读取或保存时使用 `/scripts/deploy/release.sh`。隐藏路径和符号链接不对外开放。
 
 示例：
 
@@ -185,6 +196,8 @@ make agent        # 启动执行节点
 - **领取任务不依赖长连接**：Agent 主动轮询 + 租约，天然适配 NAT/防火墙，后续可平滑替换为
   gRPC 双向流。
 - **任务执行隔离**：Agent 通过子进程执行命令，超时杀进程；输出超限截断，避免撑爆内存与数据库。
+- **脚本即任务**：新建任务时从 `CS_SCRIPTS_DIR` 选择脚本，任务保存脚本绝对路径并由 Agent 直接执行；
+  在「脚本管理」中保存脚本时会自动补上执行权限。
 - **API 优先**：Web 控制台只消费公开 REST API，便于后续接入 CLI 或第三方系统。
 
 ## Roadmap

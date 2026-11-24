@@ -11,6 +11,7 @@ export interface Job {
   description: string
   command: string
   workingDir: string | null
+  agentIds: string[]
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled: boolean
@@ -23,6 +24,11 @@ export interface Job {
 
 export interface JobView extends Job {
   nextRunAt?: string | null
+}
+
+export interface JobSchedulePreview {
+  enabled: boolean
+  runTimes: string[]
 }
 
 export interface JobRun {
@@ -81,11 +87,32 @@ export interface TriggerJobResponse {
   runId: string
 }
 
+export interface ScriptSummary {
+  name: string
+  size: number
+  modifiedAt: string
+}
+
+export interface ScriptListResponse {
+  dir: string
+  items: ScriptSummary[]
+  directories: string[]
+}
+
+export interface ScriptDetail extends ScriptSummary {
+  content: string
+}
+
+export interface UpdateScriptInput {
+  content: string
+}
+
 export interface CreateJobInput {
   name: string
   description?: string
   command: string
   workingDir?: string | null
+  agentIds?: string[]
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled?: boolean

@@ -128,7 +128,7 @@ async function copyOutput() {
   font-size: 0.72rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: rgba(255, 255, 255, 0.42);
+  color: var(--app-faint);
   margin-bottom: 2px;
 }
 

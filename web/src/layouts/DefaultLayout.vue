@@ -43,10 +43,34 @@
       variant="tonal"
       size="small"
       color="secondary"
-      class="mr-3"
+      class="mr-3 d-none d-sm-flex"
     >
       /api/v1
     </v-chip>
+
+    <v-btn-toggle
+      :model-value="themeMode"
+      mandatory
+      divided
+      density="comfortable"
+      variant="text"
+      color="primary"
+      class="theme-toggle"
+      aria-label="切换主题"
+      @update:model-value="handleThemeChange"
+    >
+      <v-btn
+        v-for="option in themeOptions"
+        :key="option.value"
+        :value="option.value"
+        :aria-label="option.label"
+        :aria-pressed="themeMode === option.value"
+        size="small"
+      >
+        <v-icon :icon="option.icon" size="18" />
+        <v-tooltip activator="parent" location="bottom">{{ option.label }}</v-tooltip>
+      </v-btn>
+    </v-btn-toggle>
   </v-app-bar>
 
   <v-main class="app-main">
@@ -60,7 +84,16 @@
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 
+import { useAppTheme } from '@/composables/useTheme'
+import { isThemeMode } from '@/theme'
+
 const route = useRoute()
+
+const { mode: themeMode, options: themeOptions, setMode } = useAppTheme()
+
+function handleThemeChange(value: unknown): void {
+  if (isThemeMode(value)) setMode(value)
+}
 
 const currentTitle = computed(() =>
   typeof route.meta.title === 'string' ? route.meta.title : 'Crabscheduler',
@@ -69,6 +102,7 @@ const currentTitle = computed(() =>
 const navItems = [
   { title: '总览', icon: 'mdi-view-dashboard-outline', to: '/' },
   { title: '任务管理', icon: 'mdi-calendar-clock-outline', to: '/jobs' },
+  { title: '脚本管理', icon: 'mdi-file-code-outline', to: '/scripts' },
   { title: '执行记录', icon: 'mdi-history', to: '/runs' },
   { title: '执行节点', icon: 'mdi-server-network', to: '/agents' },
 ]
@@ -76,7 +110,7 @@ const navItems = [
 
 <style scoped>
 .app-drawer {
-  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  border-right: 1px solid var(--app-divider);
 }
 
 .brand {
@@ -100,23 +134,27 @@ const navItems = [
 
 .brand-sub {
   font-size: 0.72rem;
-  color: rgba(255, 255, 255, 0.45);
+  color: var(--app-muted);
 }
 
 .drawer-footer {
   padding: 14px 20px 18px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  border-top: 1px solid var(--app-divider);
 }
 
 .app-bar {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(11, 13, 18, 0.82) !important;
+  border-bottom: 1px solid var(--app-divider);
+  background: var(--app-appbar-bg) !important;
   backdrop-filter: blur(14px);
+}
+
+.theme-toggle {
+  border-radius: 10px;
 }
 
 .app-main {
   background:
-    radial-gradient(1100px 520px at 8% -12%, rgba(249, 115, 22, 0.12), transparent 62%),
-    radial-gradient(900px 480px at 96% 4%, rgba(56, 189, 248, 0.09), transparent 58%);
+    radial-gradient(1100px 520px at 8% -12%, var(--app-glow-primary), transparent 62%),
+    radial-gradient(900px 480px at 96% 4%, var(--app-glow-secondary), transparent 58%);
 }
 </style>

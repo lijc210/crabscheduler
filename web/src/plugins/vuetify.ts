@@ -4,9 +4,14 @@ import 'vuetify/styles'
 import { createVuetify } from 'vuetify'
 import { aliases, mdi } from 'vuetify/iconsets/mdi'
 
+import { prefersDarkScheme, readStoredThemeMode, resolveTheme, VUETIFY_THEME_NAMES } from '@/theme'
+
+const initialTheme = VUETIFY_THEME_NAMES[resolveTheme(readStoredThemeMode(), prefersDarkScheme())]
+
 /**
- * Crab-flavoured dark theme. Kept in one place so the app can be re-skinned
- * without touching components.
+ * Crab-flavoured theme pair. Kept in one place so the app can be re-skinned
+ * without touching components. `crabLight`/`crabDark` are selected at runtime
+ * by `useAppTheme`.
  */
 export const vuetify = createVuetify({
   icons: {
@@ -15,7 +20,7 @@ export const vuetify = createVuetify({
     sets: { mdi },
   },
   theme: {
-    defaultTheme: 'crabDark',
+    defaultTheme: initialTheme,
     themes: {
       crabDark: {
         dark: true,
@@ -32,6 +37,23 @@ export const vuetify = createVuetify({
           warning: '#f59e0b',
           error: '#f43f5e',
           info: '#38bdf8',
+        },
+      },
+      crabLight: {
+        dark: false,
+        colors: {
+          background: '#f6f7fb',
+          surface: '#ffffff',
+          'surface-bright': '#ffffff',
+          'surface-variant': '#e8ebf2',
+          'on-surface-variant': '#5b6472',
+          primary: '#ea580c',
+          'primary-darken-1': '#c2410c',
+          secondary: '#0284c7',
+          success: '#16a34a',
+          warning: '#d97706',
+          error: '#e11d48',
+          info: '#0284c7',
         },
       },
     },

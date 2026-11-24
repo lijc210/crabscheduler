@@ -226,7 +226,7 @@ onUnmounted(() => {
 }
 
 .agent-label {
-  color: rgba(255, 255, 255, 0.45);
+  color: var(--app-faint);
   flex-shrink: 0;
 }
 

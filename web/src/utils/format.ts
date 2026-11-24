@@ -47,6 +47,24 @@ export function formatDuration(millis?: number | null): string {
   return `${minutes}m ${seconds}s`
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * Short label for a job command. Script jobs store an absolute path, so show
+ * just the file name in dense tables; free-form commands are returned as-is.
+ */
+export function scriptLabel(command: string): string {
+  const trimmed = command.trim()
+  if (!trimmed || /\s/.test(trimmed)) return trimmed
+  const index = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  return index >= 0 ? trimmed.slice(index + 1) : trimmed
+}
+
 export function scheduleLabel(kind: ScheduleKind): string {
   switch (kind) {
     case 'cron':

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::model::{Job, Labels, RunStatus, ScheduleKind};
@@ -45,6 +45,10 @@ pub struct CreateJobRequest {
     pub description: String,
     pub command: String,
     pub working_dir: Option<String>,
+    /// Candidate agents; an empty list allows any matching node.
+    pub agent_ids: Option<Vec<Uuid>>,
+    /// Legacy single-node input, used only when `agentIds` is omitted.
+    pub agent_id: Option<Uuid>,
     pub schedule_kind: ScheduleKind,
     #[serde(default)]
     pub schedule_expr: String,
@@ -63,6 +67,11 @@ pub struct UpdateJobRequest {
     pub command: Option<String>,
     /// An empty string clears the working directory.
     pub working_dir: Option<String>,
+    /// Omit to keep the current list, or pass `[]` to allow any matching node.
+    pub agent_ids: Option<Vec<Uuid>>,
+    /// Legacy single-node input, used only when `agentIds` is omitted.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub agent_id: Option<Option<Uuid>>,
     pub schedule_kind: Option<ScheduleKind>,
     pub schedule_expr: Option<String>,
     pub enabled: Option<bool>,
@@ -75,6 +84,64 @@ pub struct UpdateJobRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TriggerJobResponse {
     pub run_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobSchedulePreview {
+    pub enabled: bool,
+    pub run_times: Vec<DateTime<Utc>>,
+}
+
+/// Distinguish a missing field (`None`) from an explicit `null` (`Some(None)`).
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+// ── Script files ───────────────────────────────────────────────────────────
+
+/// One regular file inside the configured scripts directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptSummary {
+    /// Path relative to the scripts directory, with `/` separators.
+    pub name: String,
+    pub size: i64,
+    pub modified_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptListResponse {
+    /// Absolute path of the configured scripts directory.
+    pub dir: String,
+    pub items: Vec<ScriptSummary>,
+    pub directories: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptPath {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptDetail {
+    pub name: String,
+    pub content: String,
+    pub size: i64,
+    pub modified_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScriptRequest {
+    pub content: String,
 }
 
 // ── Dashboard ──────────────────────────────────────────────────────────────

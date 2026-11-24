@@ -69,7 +69,7 @@
       <v-col cols="12" lg="7">
         <v-card class="surface-card h-100">
           <v-card-title class="px-5 pt-5">
-            <span class="section-title">执行命令</span>
+            <span class="section-title">执行脚本</span>
           </v-card-title>
           <v-card-text class="px-5">
             <pre class="code-block mono">{{ job.command }}</pre>
@@ -105,6 +105,15 @@
             <div class="info-row">
               <span class="info-label">超时</span>
               <span>{{ job.timeoutSecs }} 秒</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">执行节点</span>
+              <span v-if="!job.agentIds.length" class="text-medium-emphasis">自动分配</span>
+              <span v-else class="d-flex flex-wrap ga-1">
+                <v-chip v-for="id in job.agentIds" :key="id" size="x-small" variant="tonal" label>
+                  {{ agentNames.get(id) ?? id }}
+                </v-chip>
+              </span>
             </div>
             <div class="info-row">
               <span class="info-label">节点标签</span>
@@ -236,7 +245,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { jobsApi } from '@/api'
+import { agentsApi, jobsApi } from '@/api'
 import JobFormDialog from '@/components/JobFormDialog.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
@@ -255,6 +264,7 @@ const router = useRouter()
 const jobId = computed(() => String(route.params.id ?? ''))
 
 const job = ref<JobView | null>(null)
+const agentNames = ref(new Map<string, string>())
 const runs = ref<JobRun[]>([])
 const totalRuns = ref(0)
 const loading = ref(false)
@@ -300,6 +310,16 @@ async function loadAll() {
   error.value = null
   try {
     await Promise.all([loadJob(), loadRuns()])
+    if (job.value?.agentIds.length) {
+      void agentsApi.list().then(
+        (agents) => {
+          agentNames.value = new Map(
+            agents.map((agent) => [agent.id, `${agent.name} · ${agent.hostname}`]),
+          )
+        },
+        () => { agentNames.value = new Map() },
+      )
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -369,7 +389,7 @@ onMounted(() => {
 }
 
 .info-label {
-  color: rgba(255, 255, 255, 0.45);
+  color: var(--app-faint);
   flex-shrink: 0;
 }
 </style>

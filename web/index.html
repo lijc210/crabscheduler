@@ -4,7 +4,29 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0b0d12" />
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🦀</text></svg>" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🦀</text></svg>"
+    />
+    <script>
+      // Apply the saved appearance before first paint to avoid a theme flash.
+      // Mirrors `src/theme.ts` (which takes over once the app boots).
+      ;(function () {
+        try {
+          var stored = window.localStorage.getItem('crabscheduler.theme')
+          var mode = stored === 'light' || stored === 'dark' || stored === 'auto' ? stored : 'auto'
+          var dark =
+            mode === 'dark' ||
+            (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
+          var meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) meta.setAttribute('content', dark ? '#0b0d12' : '#f6f7fb')
+        } catch (error) {
+          // Ignore: the app still boots with the default theme.
+        }
+      })()
+    </script>
     <title>Crabscheduler</title>
   </head>
   <body>

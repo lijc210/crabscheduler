@@ -47,7 +47,7 @@
               {{ job.name }}
             </router-link>
             <div class="text-caption text-medium-emphasis mono text-truncate">
-              {{ job.command }}
+              {{ scriptLabel(job.command) }}
             </div>
             <div v-if="job.description" class="text-caption text-medium-emphasis">
               {{ job.description }}
@@ -82,6 +82,18 @@
             {{ job.maxConcurrency }} / {{ job.timeoutSecs }}s
           </td>
           <td class="text-right">
+            <v-tooltip text="查看任务计划" location="top">
+              <template #activator="{ props: tooltipProps }">
+                <v-btn
+                  v-bind="tooltipProps"
+                  icon="mdi-calendar-clock-outline"
+                  variant="text"
+                  size="small"
+                  aria-label="查看任务计划"
+                  @click="previewTarget = job"
+                />
+              </template>
+            </v-tooltip>
             <v-tooltip text="立即运行" location="top">
               <template #activator="{ props: tooltipProps }">
                 <v-btn
@@ -138,6 +150,41 @@
 
   <JobFormDialog v-model="formOpen" :job="editingJob" @saved="handleSaved" />
 
+  <v-dialog v-model="previewOpen" max-width="520" aria-labelledby="schedule-preview-title">
+    <v-card>
+      <v-card-title id="schedule-preview-title" class="pt-5 px-6">执行时间预览</v-card-title>
+      <v-card-text class="px-6">
+        <div class="font-weight-medium">{{ previewTarget?.name }}</div>
+        <div v-if="previewTarget" class="text-caption text-medium-emphasis mb-4">
+          {{ scheduleText(previewTarget) }}
+        </div>
+        <v-progress-linear v-if="previewLoading" indeterminate aria-label="正在加载执行时间" />
+        <v-alert v-else-if="previewError" variant="tonal" type="error" density="compact">
+          {{ previewError }}
+        </v-alert>
+        <template v-else-if="preview">
+          <p v-if="!preview.enabled">任务已暂停，不会自动触发。</p>
+          <p v-else-if="previewTarget?.scheduleKind === 'manual'">此任务仅手动触发，没有计划时间。</p>
+          <p v-else-if="!preview.runTimes.length">没有未来的计划触发时间。</p>
+          <template v-else>
+            <p class="text-caption text-medium-emphasis mb-2">
+              以下为预计触发时间（浏览器本地时间），实际执行受节点与并发限制影响。
+            </p>
+            <ol class="pl-6">
+              <li v-for="time in preview.runTimes" :key="time" class="py-1">
+                <time :datetime="time" class="mono">{{ formatDateTime(time) }}</time>
+              </li>
+            </ol>
+          </template>
+        </template>
+      </v-card-text>
+      <v-card-actions class="px-6 pb-5">
+        <v-spacer />
+        <v-btn variant="text" @click="previewOpen = false">关闭</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
   <v-dialog v-model="deleteOpen" max-width="440">
     <v-card>
       <v-card-title class="pt-5 px-6">删除任务</v-card-title>
@@ -165,12 +212,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 
 import { jobsApi } from '@/api'
 import JobFormDialog from '@/components/JobFormDialog.vue'
-import type { JobView } from '@/types'
-import { formatDateTime, formatRelative, scheduleLabel } from '@/utils/format'
+import type { JobSchedulePreview, JobView } from '@/types'
+import { formatDateTime, formatRelative, scheduleLabel, scheduleText, scriptLabel } from '@/utils/format'
 
 const jobs = ref<JobView[]>([])
 const loading = ref(false)
@@ -179,6 +226,34 @@ const pendingId = ref<string | null>(null)
 
 const formOpen = ref(false)
 const editingJob = ref<JobView | null>(null)
+
+const previewTarget = ref<JobView | null>(null)
+const preview = ref<JobSchedulePreview | null>(null)
+const previewLoading = ref(false)
+const previewError = ref<string | null>(null)
+const previewOpen = computed({
+  get: () => previewTarget.value !== null,
+  set: (value: boolean) => {
+    if (!value) previewTarget.value = null
+  },
+})
+
+watch(previewTarget, async (job, _previous, onCleanup) => {
+  if (!job) return
+  let active = true
+  onCleanup(() => { active = false })
+  preview.value = null
+  previewError.value = null
+  previewLoading.value = true
+  try {
+    const result = await jobsApi.schedulePreview(job.id)
+    if (active) preview.value = result
+  } catch (err) {
+    if (active) previewError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (active) previewLoading.value = false
+  }
+})
 
 const deleteTarget = ref<JobView | null>(null)
 const deleting = ref(false)

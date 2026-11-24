@@ -1,6 +1,7 @@
 import type {
   CreateJobInput,
   JobRun,
+  JobSchedulePreview,
   JobView,
   Page,
   TriggerJobResponse,
@@ -16,6 +17,7 @@ export const jobsApi = {
   update: (id: string, input: UpdateJobInput) => api.patch<JobView>(`/jobs/${id}`, input),
   remove: (id: string) => api.delete(`/jobs/${id}`),
   trigger: (id: string) => api.post<TriggerJobResponse>(`/jobs/${id}/trigger`),
+  schedulePreview: (id: string) => api.get<JobSchedulePreview>(`/jobs/${id}/schedule-preview`),
   runs: (id: string, limit = 50, offset = 0) =>
     api.get<Page<JobRun>>(`/jobs/${id}/runs?limit=${limit}&offset=${offset}`),
 }

@@ -28,6 +28,12 @@ const router = createRouter({
           meta: { title: '任务详情' },
         },
         {
+          path: 'scripts',
+          name: 'scripts',
+          component: () => import('@/views/ScriptsView.vue'),
+          meta: { title: '脚本管理' },
+        },
+        {
           path: 'runs',
           name: 'runs',
           component: () => import('@/views/RunsView.vue'),

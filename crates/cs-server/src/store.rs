@@ -10,14 +10,24 @@ use cs_core::api::{
 use cs_core::model::{
     Agent, AgentStatus, Job, JobRun, Labels, RunStatus, ScheduleKind, TriggerKind,
 };
-use cs_core::schedule;
 use cs_core::{CsError, CsResult};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
-const JOB_COLUMNS: &str = "id, name, description, command, working_dir, schedule_kind, \
+const JOB_COLUMNS: &str = "id, name, description, command, working_dir, agent_ids, schedule_kind, \
      schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at";
+
+// Bind the polling agent ID and its labels, in that order. Apply before LIMIT
+// and recheck when claiming so an intervening job edit cannot bypass routing.
+const LEASE_ELIGIBILITY: &str = "(json_array_length(j.agent_ids) = 0 OR EXISTS (
+    SELECT 1 FROM json_each(j.agent_ids) AS candidate WHERE candidate.value = ?
+)) AND NOT EXISTS (
+    SELECT 1 FROM json_each(j.labels) AS required WHERE NOT EXISTS (
+        SELECT 1 FROM json_each(?) AS available
+        WHERE available.key = required.key AND available.value = required.value
+    )
+)";
 
 const RUN_COLUMNS: &str = "r.id, r.job_id, j.name AS job_name, r.agent_id, r.status, r.trigger, \
      r.attempt, r.exit_code, r.output, r.error, r.duration_ms, r.queued_at, r.started_at, \
@@ -113,15 +123,16 @@ impl Store {
     }
 
     pub async fn insert_job(&self, job: &Job) -> CsResult<()> {
-        let sql = "INSERT INTO jobs (id, name, description, command, working_dir, schedule_kind, \
-                   schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, \
-                   updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        let sql = "INSERT INTO jobs (id, name, description, command, working_dir, agent_ids, \
+                   schedule_kind, schedule_expr, enabled, max_concurrency, timeout_secs, labels, \
+                   created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         sqlx::query(sql)
             .bind(job.id.to_string())
             .bind(&job.name)
             .bind(&job.description)
             .bind(&job.command)
             .bind(&job.working_dir)
+            .bind(serde_json::to_string(&job.agent_ids).map_err(CsError::internal)?)
             .bind(job.schedule_kind.as_str())
             .bind(&job.schedule_expr)
             .bind(i64::from(job.enabled))
@@ -138,13 +149,14 @@ impl Store {
 
     pub async fn save_job(&self, job: &Job) -> CsResult<()> {
         let sql = "UPDATE jobs SET name = ?, description = ?, command = ?, working_dir = ?, \
-                   schedule_kind = ?, schedule_expr = ?, enabled = ?, max_concurrency = ?, \
-                   timeout_secs = ?, labels = ?, updated_at = ? WHERE id = ?";
+                   agent_ids = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
+                   max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ? WHERE id = ?";
         let result = sqlx::query(sql)
             .bind(&job.name)
             .bind(&job.description)
             .bind(&job.command)
             .bind(&job.working_dir)
+            .bind(serde_json::to_string(&job.agent_ids).map_err(CsError::internal)?)
             .bind(job.schedule_kind.as_str())
             .bind(&job.schedule_expr)
             .bind(i64::from(job.enabled))
@@ -247,8 +259,8 @@ impl Store {
 
     /// Atomically claim up to `capacity` queued runs for an agent.
     ///
-    /// Jobs whose labels are not satisfied by the agent are skipped, and the
-    /// `status = 'queued'` guard makes concurrent polls safe.
+    /// Only jobs that allow the agent and match its labels are considered.
+    /// The `status = 'queued'` guard makes concurrent polls safe.
     pub async fn lease_runs(
         &self,
         agent_id: Uuid,
@@ -257,18 +269,30 @@ impl Store {
         lease_secs: i64,
     ) -> CsResult<Vec<TaskAssignment>> {
         let now = Utc::now();
-        let candidates = sqlx::query(
+        let agent_id = agent_id.to_string();
+        let agent_labels = labels_to_json(agent_labels)?;
+        let select_sql = format!(
             "SELECT r.id AS run_id, r.job_id, j.name AS job_name, j.command, j.working_dir, \
              j.timeout_secs, j.labels
              FROM job_runs r JOIN jobs j ON j.id = r.job_id
-             WHERE r.status = 'queued'
+             WHERE r.status = 'queued' AND {LEASE_ELIGIBILITY}
              ORDER BY r.queued_at ASC
              LIMIT ?",
-        )
-        .bind(capacity.saturating_mul(8).max(capacity))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        );
+        let candidates = sqlx::query(&select_sql)
+            .bind(&agent_id)
+            .bind(&agent_labels)
+            .bind(capacity.saturating_mul(8).max(capacity))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+
+        let claim_sql = format!(
+            "UPDATE job_runs SET status = 'running', agent_id = ?, started_at = ?, \
+             lease_expires_at = ? WHERE id = ? AND status = 'queued' AND EXISTS (
+                 SELECT 1 FROM jobs j WHERE j.id = job_runs.job_id AND {LEASE_ELIGIBILITY}
+             )"
+        );
 
         let mut tasks = Vec::new();
         for row in candidates {
@@ -277,24 +301,19 @@ impl Store {
             }
 
             let job_labels = parse_labels(&row.try_get::<String, _>("labels").map_err(db_err)?)?;
-            if !schedule::labels_match(&job_labels, agent_labels) {
-                continue;
-            }
-
             let run_id: Uuid = parse_uuid(&row.try_get::<String, _>("run_id").map_err(db_err)?)?;
             let job_id: Uuid = parse_uuid(&row.try_get::<String, _>("job_id").map_err(db_err)?)?;
 
-            let result = sqlx::query(
-                "UPDATE job_runs SET status = 'running', agent_id = ?, started_at = ?, \
-                 lease_expires_at = ? WHERE id = ? AND status = 'queued'",
-            )
-            .bind(agent_id.to_string())
-            .bind(to_ts(now))
-            .bind(to_ts(now + chrono::Duration::seconds(lease_secs)))
-            .bind(run_id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+            let result = sqlx::query(&claim_sql)
+                .bind(&agent_id)
+                .bind(to_ts(now))
+                .bind(to_ts(now + chrono::Duration::seconds(lease_secs)))
+                .bind(run_id.to_string())
+                .bind(&agent_id)
+                .bind(&agent_labels)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
 
             if result.rows_affected() == 1 {
                 tasks.push(TaskAssignment {
@@ -576,6 +595,7 @@ fn push_run_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &RunFilter) {
 
 fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
     let working_dir: Option<String> = row.try_get("working_dir").map_err(db_err)?;
+    let agent_ids: String = row.try_get("agent_ids").map_err(db_err)?;
     let schedule_kind: String = row.try_get("schedule_kind").map_err(db_err)?;
 
     Ok(Job {
@@ -584,6 +604,7 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
         description: row.try_get("description").map_err(db_err)?,
         command: row.try_get("command").map_err(db_err)?,
         working_dir,
+        agent_ids: serde_json::from_str(&agent_ids).map_err(CsError::internal)?,
         schedule_kind: ScheduleKind::from_str(&schedule_kind).map_err(CsError::internal)?,
         schedule_expr: row.try_get("schedule_expr").map_err(db_err)?,
         enabled: row.try_get::<i64, _>("enabled").map_err(db_err)? != 0,
