@@ -72,7 +72,7 @@
             <span class="section-title">执行脚本</span>
           </v-card-title>
           <v-card-text class="px-5">
-            <pre class="code-block mono">{{ job.command }}</pre>
+            <pre class="code-block mono">{{ job.scriptPath || job.command }}</pre>
             <div class="text-caption text-medium-emphasis mt-3">
               工作目录：
               <span class="mono">{{ job.workingDir || '（Agent 默认目录）' }}</span>

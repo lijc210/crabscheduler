@@ -8,6 +8,16 @@
       <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="reload">
         刷新
       </v-btn>
+      <v-btn v-if="releaseEnabled" variant="tonal" prepend-icon="mdi-source-commit"
+        :color="dirty || changedPaths.length ? 'warning' : undefined" :disabled="saving || creating" @click="openCommit">
+        提交版本
+        <v-chip v-if="dirty || changedPaths.length" class="ms-2" size="x-small" color="warning" variant="flat">
+          {{ changedPaths.length ? `${changedPaths.length} 个改动` : '未保存' }}
+        </v-chip>
+      </v-btn>
+      <v-btn v-if="releaseEnabled" variant="tonal" prepend-icon="mdi-source-branch" @click="openVersions()">
+        版本与发布
+      </v-btn>
       <v-btn variant="tonal" prepend-icon="mdi-folder-plus-outline" @click="openCreate('directory')">
         新建目录
       </v-btn>
@@ -87,6 +97,7 @@
             <v-icon icon="mdi-file-code-outline" size="18" />
             <span class="mono">{{ activeName }}</span>
             <v-chip v-if="dirty" size="x-small" color="warning" variant="tonal">未保存</v-chip>
+            <v-btn v-if="releaseEnabled" size="small" variant="text" @click="openVersions(activeName)">脚本版本</v-btn>
             <v-spacer />
             <span class="text-caption text-medium-emphasis">
               {{ formatBytes(currentSize) }} · 修改于 {{ formatDateTime(savedModifiedAt) }}
@@ -173,6 +184,42 @@
     </v-card>
   </v-dialog>
 
+  <ScriptReleaseDialog v-if="versionsOpen" :path="versionPath" :source="versionSource" @close="versionsOpen = false" @published="loadList" />
+
+  <v-dialog v-model="commitOpen" max-width="500" :persistent="committing">
+    <v-card>
+      <v-card-title>提交版本</v-card-title>
+      <v-card-text>
+        <p class="mb-3 text-body-2">
+          {{ versionSource === 'snapshot'
+            ? '保存当前目录中脚本及依赖的快照。清单相对于上一次提交，不自动发布。'
+            : '提交仓库中所有 Git 改动（包括新增和删除，不含 Git 忽略的未跟踪文件）。只创建本地提交，不推送，也不发布。' }}
+        </p>
+        <v-alert v-if="dirty" type="warning" variant="tonal" class="mb-3">当前脚本尚未保存。请先关闭弹窗并保存。</v-alert>
+        <p v-if="checkingChanges" class="mb-3" role="status">正在检查改动…</p>
+        <v-alert v-else-if="changesError" type="error" variant="tonal" class="mb-3">{{ changesError }}</v-alert>
+        <template v-else-if="changedPaths.length">
+          <p class="text-body-2">待提交：{{ changedPaths.length }} 个文件</p>
+          <ul class="ps-6 mb-3 change-paths">
+            <li v-for="path in changedPaths" :key="path">
+              <span v-if="changeKinds.get(path)" class="me-2">{{ changeKinds.get(path) }}</span><code>{{ path }}</code>
+            </li>
+          </ul>
+        </template>
+        <p v-else class="mb-3 text-body-2">没有可提交的改动。</p>
+        <v-text-field v-model="commitMessage" label="提交说明" maxlength="1000" autofocus
+          :disabled="committing || checkingChanges || !changedPaths.length" :error-messages="commitError" @keyup.enter="commitVersion" />
+      </v-card-text>
+      <v-card-actions>
+        <v-btn :disabled="committing || checkingChanges" @click="refreshChanges()">刷新清单</v-btn>
+        <v-spacer />
+        <v-btn :disabled="committing" @click="commitOpen = false">取消</v-btn>
+        <v-btn color="primary" variant="flat" :loading="committing" :disabled="!canCommit"
+          @click="commitVersion">提交</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
   <v-snackbar v-model="savedSnackbar" color="success" timeout="2200" location="bottom right">
     {{ savedMessage }}
   </v-snackbar>
@@ -182,8 +229,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { scriptsApi } from '@/api'
-import type { ScriptSummary } from '@/types'
+import ScriptReleaseDialog from '@/components/ScriptReleaseDialog.vue'
+import type { ScriptChanges, ScriptSummary, ScriptVersionSource } from '@/types'
 import { formatBytes, formatDateTime, formatRelative } from '@/utils/format'
+import { scriptChangeLabels } from '@/utils/scriptVersions'
 
 const scripts = ref<ScriptSummary[]>([])
 const directories = ref<string[]>([])
@@ -192,6 +241,78 @@ const currentDirectory = ref('')
 const dir = ref('')
 const loading = ref(false)
 const error = ref<string | null>(null)
+const releaseEnabled = ref(false)
+const versionSource = ref<ScriptVersionSource>('git')
+const versionsOpen = ref(false)
+const versionPath = ref<string>()
+const commitOpen = ref(false)
+const commitMessage = ref('')
+const commitError = ref('')
+const committing = ref(false)
+const pendingChanges = ref<ScriptChanges>({ paths: [] })
+const changedPaths = computed(() => pendingChanges.value.paths)
+const changeKinds = computed(() => new Map(pendingChanges.value.changes?.map(({ path, kind }) => [path, scriptChangeLabels[kind]])))
+const changesError = ref('')
+const checkingChanges = ref(false)
+let changesRequest = 0
+
+function openVersions(path?: string) {
+  versionPath.value = path
+  versionsOpen.value = true
+}
+
+function openCommit() {
+  commitMessage.value = ''
+  commitError.value = ''
+  commitOpen.value = true
+  void refreshChanges()
+}
+
+async function refreshChanges() {
+  const request = ++changesRequest
+  if (!releaseEnabled.value) {
+    pendingChanges.value = { paths: [] }
+    changesError.value = ''
+    checkingChanges.value = false
+    return
+  }
+  checkingChanges.value = true
+  changesError.value = ''
+  try {
+    const result = await scriptsApi.changes()
+    if (request === changesRequest) pendingChanges.value = result
+  } catch (err) {
+    if (request === changesRequest) {
+      pendingChanges.value = { paths: [] }
+      changesError.value = messageOf(err)
+    }
+  } finally {
+    if (request === changesRequest) checkingChanges.value = false
+  }
+}
+
+function refreshChangesOnFocus() {
+  if (!commitOpen.value) void refreshChanges()
+}
+
+async function commitVersion() {
+  if (!commitOpen.value || !canCommit.value || committing.value) return
+  committing.value = true
+  commitError.value = ''
+  try {
+    const version = await scriptsApi.commit({
+      paths: changedPaths.value, message: commitMessage.value.trim(), revision: pendingChanges.value.revision,
+    })
+    commitOpen.value = false
+    await refreshChanges()
+    savedMessage.value = `已提交 ${version.id.slice(0, 12)}（未发布）`
+    savedSnackbar.value = true
+  } catch (err) {
+    commitError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    committing.value = false
+  }
+}
 
 const activeName = ref<string | null>(null)
 const content = ref('')
@@ -212,6 +333,8 @@ const savedSnackbar = ref(false)
 const savedMessage = ref('')
 
 const dirty = computed(() => activeName.value !== null && content.value !== savedContent.value)
+const canCommit = computed(() => !dirty.value && !saving.value && !checkingChanges.value &&
+  !changesError.value && changedPaths.value.length > 0 && Boolean(commitMessage.value.trim()))
 const currentSize = computed(() => new TextEncoder().encode(content.value).length)
 
 const directoryOptions = computed(() => [
@@ -281,11 +404,14 @@ async function loadList(): Promise<void> {
   try {
     const data = await scriptsApi.list()
     scripts.value = data.items
+    releaseEnabled.value = data.releaseEnabled ?? false
+    versionSource.value = data.versionSource ?? 'git'
     directories.value = data.directories ?? []
     const available = new Set(directories.value)
     expanded.value = new Set([...expanded.value].filter((name) => available.has(name)))
     if (!available.has(currentDirectory.value)) currentDirectory.value = ''
     dir.value = data.dir
+    if (!commitOpen.value) void refreshChanges()
   } catch (err) {
     error.value = messageOf(err)
   } finally {
@@ -361,6 +487,7 @@ async function save(): Promise<void> {
         { name: detail.name, size: detail.size, modifiedAt: detail.modifiedAt },
       ].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
     }
+    if (!commitOpen.value) void refreshChanges()
   } catch (err) {
     error.value = messageOf(err)
   } finally {
@@ -449,6 +576,7 @@ function handleBeforeUnload(event: BeforeUnloadEvent): void {
 
 onMounted(async () => {
   window.addEventListener('beforeunload', handleBeforeUnload)
+  window.addEventListener('focus', refreshChangesOnFocus)
   await loadList()
   if (!activeName.value && scripts.value.length > 0) {
     await loadScript(scripts.value[0].name)
@@ -457,10 +585,17 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', handleBeforeUnload)
+  window.removeEventListener('focus', refreshChangesOnFocus)
 })
 </script>
 
 <style scoped>
+.change-paths {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .dir-path {
   color: var(--app-muted);
   white-space: nowrap;

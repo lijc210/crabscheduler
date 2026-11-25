@@ -7,6 +7,7 @@
 pub mod api;
 pub mod error;
 pub mod model;
+pub mod release;
 pub mod schedule;
 
 pub use error::{CsError, CsResult};

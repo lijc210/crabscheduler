@@ -53,31 +53,35 @@
           </v-col>
 
           <v-col cols="12">
-            <v-select
+            <v-switch v-if="releaseEnabled" v-model="managedScript" color="primary" hide-details
+              label="执行已发布的脚本版本" @update:model-value="selectedScript = null" />
+            <div v-if="managedScript && !scriptsLoading && !scriptsError" class="text-body-2 mb-2">
+              <template v-if="releasedVersion">
+                当前发布版本：<code :title="releasedVersion.id">{{ releasedVersion.id.slice(0, 12) }}</code>
+                <span v-if="releasedVersion.summary" class="text-medium-emphasis"> · {{ releasedVersion.summary }}</span>
+              </template>
+              <template v-else>当前发布版本：{{ releasedVersion === null ? '尚未发布' : '无法获取' }}</template>
+            </div>
+            <ScriptPathPicker
+              :key="`${open}:${managedScript}`"
               v-model="selectedScript"
-              :items="scriptOptions"
+              :paths="scriptPaths"
               :loading="scriptsLoading"
-              :disabled="scriptsLoading"
-              item-title="title"
-              item-value="value"
-              label="执行脚本"
-              placeholder="选择脚本目录中的脚本"
               :hint="scriptHint"
-              persistent-hint
-              no-data-text="脚本目录中还没有脚本"
+              :empty-text="managedScript ? '还没有可执行的已发布脚本' : '脚本目录中还没有脚本'"
             />
             <div v-if="scriptsError" class="text-caption text-error mt-1">{{ scriptsError }}</div>
             <div
-              v-else-if="!scriptsLoading && !scripts.length && !(isEditing && legacyCommand)"
+              v-else-if="!scriptsLoading && !scriptPaths.length && (managedScript || !(isEditing && legacyCommand))"
               class="text-caption text-medium-emphasis mt-1"
             >
-              脚本目录中还没有脚本，请先到
+              {{ managedScript ? '当前没有已发布脚本，请先到' : '脚本目录中还没有脚本，请先到' }}
               <router-link to="/scripts" class="text-primary">脚本管理</router-link>
-              创建。
+              {{ managedScript ? '发布版本。' : '创建。' }}
             </div>
           </v-col>
 
-          <v-col cols="12" md="6">
+          <v-col v-if="!managedScript" cols="12" md="6">
             <v-text-field
               v-model="form.workingDir"
               label="工作目录（可选）"
@@ -180,7 +184,8 @@
 import { computed, reactive, ref, watch } from 'vue'
 
 import { agentsApi, jobsApi, scriptsApi } from '@/api'
-import type { Agent, JobView, ScheduleKind, ScriptSummary } from '@/types'
+import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
+import type { Agent, GitVersion, JobView, ScheduleKind, ScriptSummary } from '@/types'
 
 const props = defineProps<{
   modelValue: boolean
@@ -243,6 +248,10 @@ const scriptsLoading = ref(false)
 const scriptsError = ref<string | null>(null)
 const selectedScript = ref<string | null>(null)
 const legacyCommand = ref('')
+const managedScript = ref(false)
+const releaseEnabled = ref(false)
+const releasedVersion = ref<GitVersion | null>()
+const releasedScripts = ref<string[]>([])
 
 const agents = ref<Agent[]>([])
 const agentsLoading = ref(false)
@@ -278,9 +287,12 @@ async function loadAgents(): Promise<void> {
   }
 }
 
-const scriptOptions = computed(() =>
-  scripts.value.map((script) => ({ title: script.name, value: script.name })),
-)
+const scriptPaths = computed(() => {
+  const paths = managedScript.value ? [...releasedScripts.value] : scripts.value.map((script) => script.name)
+  const existing = props.job?.scriptPath
+  if (managedScript.value && existing && !paths.includes(existing)) paths.push(existing)
+  return paths
+})
 
 function scriptPath(name: string): string {
   return `${scriptsDir.value.replace(/[\\/]+$/, '')}/${name}`
@@ -297,6 +309,7 @@ function scriptCommand(name: string): string | null {
 }
 
 const scriptHint = computed(() => {
+  if (managedScript.value) return '以每次入队时的发布版本为准，创建任务时不锁定版本。'
   if (selectedScript.value) {
     return `将在 Agent 上执行：${scriptPath(selectedScript.value)}`
   }
@@ -306,15 +319,19 @@ const scriptHint = computed(() => {
   return scriptsDir.value ? `脚本来自 ${scriptsDir.value}` : '从脚本目录中选择一个脚本'
 })
 
-async function loadScripts(jobCommand: string): Promise<void> {
+async function loadScripts(job?: JobView | null): Promise<void> {
   scriptsLoading.value = true
   scriptsError.value = null
   try {
     const data = await scriptsApi.list()
     scripts.value = data.items
     scriptsDir.value = data.dir
-    if (jobCommand) {
-      const command = jobCommand.trim()
+    releaseEnabled.value = data.releaseEnabled ?? false
+    releasedVersion.value = data.releasedVersion
+    releasedScripts.value = data.releasedScripts ?? []
+    if (!job) managedScript.value = releaseEnabled.value
+    if (job?.command && !job.scriptPath) {
+      const command = job.command.trim()
       selectedScript.value = data.items.find((script) =>
         scriptCommand(script.name) === command || scriptPath(script.name) === command,
       )?.name ?? null
@@ -348,8 +365,12 @@ watch(
   (visible) => {
     if (!visible) return
     error.value = null
-    selectedScript.value = null
     const job = props.job
+    selectedScript.value = job?.scriptPath ?? null
+    managedScript.value = Boolean(job?.scriptPath)
+    releaseEnabled.value = false
+    releasedVersion.value = undefined
+    releasedScripts.value = []
     legacyCommand.value = job?.command ?? ''
     legacyCronExpr.value = ''
     const defaults = emptyForm()
@@ -377,7 +398,7 @@ watch(
           }
         : {},
     )
-    void loadScripts(job?.command ?? '')
+    void loadScripts(job)
     void loadAgents()
   },
   { immediate: true },
@@ -397,12 +418,17 @@ async function submit() {
     return
   }
 
-  const command = selectedScript.value
+  const scriptPath = managedScript.value ? selectedScript.value : null
+  const command = managedScript.value ? '' : selectedScript.value
     ? scriptCommand(selectedScript.value)
     : isEditing.value
       ? legacyCommand.value.trim()
       : ''
-  if (!command) {
+  if (managedScript.value && !scriptPath) {
+    error.value = '请选择已发布的脚本'
+    return
+  }
+  if (!managedScript.value && !command) {
     error.value = selectedScript.value ? '脚本路径包含 Windows 命令不支持的字符' : '请选择要执行的脚本'
     return
   }
@@ -438,8 +464,9 @@ async function submit() {
   const payload = {
     name,
     description: form.description.trim(),
-    command,
-    workingDir: form.workingDir.trim(),
+    command: command ?? '',
+    scriptPath,
+    workingDir: managedScript.value ? '' : form.workingDir.trim(),
     agentIds: form.agentIds,
     scheduleKind: form.scheduleKind,
     scheduleExpr,

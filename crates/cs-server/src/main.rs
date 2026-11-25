@@ -6,10 +6,36 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     let config = Config::parse();
+    let scripts_root = if config.script_release_enabled {
+        anyhow::ensure!(
+            config.agent_token != "dev-agent-token-change-me" && config.agent_token.len() >= 16,
+            "script releases require a non-default CS_AGENT_TOKEN of at least 16 characters"
+        );
+        let scripts = tokio::fs::canonicalize(&config.scripts_dir)
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("CS_SCRIPTS_DIR must already exist for script releases: {err}")
+            })?;
+        tokio::fs::create_dir_all(&config.script_release_dir).await?;
+        let releases = tokio::fs::canonicalize(&config.script_release_dir).await?;
+        anyhow::ensure!(
+            !releases.starts_with(&scripts),
+            "CS_SCRIPT_RELEASE_DIR must be outside CS_SCRIPTS_DIR"
+        );
+        if let Ok(web_dir) = tokio::fs::canonicalize(&config.web_dir).await {
+            anyhow::ensure!(
+                !releases.starts_with(web_dir),
+                "CS_SCRIPT_RELEASE_DIR must not be served as static content"
+            );
+        }
+        Some(scripts)
+    } else {
+        None
+    };
     init_tracing(&config.log);
 
     let store = Store::connect(&config.database_url).await?;
-    let state = AppState::new(store, config);
+    let state = AppState::new(store, config, scripts_root)?;
 
     let _scheduler = Scheduler::spawn(state.clone());
 

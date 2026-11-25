@@ -17,7 +17,7 @@ export default defineConfig({
       // The control plane serves the API under /api/v1.
       '/api': {
         target: 'http://127.0.0.1:8080',
-        changeOrigin: true,
+        changeOrigin: false,
       },
     },
   },

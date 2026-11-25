@@ -10,6 +10,7 @@ export interface Job {
   name: string
   description: string
   command: string
+  scriptPath?: string | null
   workingDir: string | null
   agentIds: string[]
   scheduleKind: ScheduleKind
@@ -35,6 +36,7 @@ export interface JobRun {
   id: string
   jobId: string
   jobName: string | null
+  scriptCommit?: string | null
   agentId: string | null
   status: RunStatus
   trigger: TriggerKind
@@ -97,6 +99,46 @@ export interface ScriptListResponse {
   dir: string
   items: ScriptSummary[]
   directories: string[]
+  releaseEnabled?: boolean
+  versionSource?: ScriptVersionSource | null
+  releasedVersion?: GitVersion | null
+  releasedScripts?: string[]
+}
+
+export interface GitVersion {
+  id: string
+  summary: string
+  author: string
+  committedAt: string
+}
+
+export interface Publication {
+  commit: string
+  publishedAt: string
+}
+
+export interface ScriptReleaseOverview {
+  source: ScriptVersionSource
+  branch: string | null
+  versions: GitVersion[]
+  publications: Publication[]
+  pathChanges: Record<string, ScriptChangeKind>
+  nextVersion?: string | null
+}
+
+export type ScriptVersionSource = 'git' | 'snapshot'
+export type ScriptChangeKind = 'added' | 'modified' | 'deleted'
+
+export interface ScriptChanges {
+  paths: string[]
+  changes?: { path: string; kind: ScriptChangeKind }[]
+  revision?: string
+}
+
+export interface ScriptCommitRequest {
+  paths: string[]
+  message: string
+  revision?: string
 }
 
 export interface ScriptDetail extends ScriptSummary {
@@ -111,6 +153,7 @@ export interface CreateJobInput {
   name: string
   description?: string
   command: string
+  scriptPath?: string | null
   workingDir?: string | null
   agentIds?: string[]
   scheduleKind: ScheduleKind

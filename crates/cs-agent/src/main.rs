@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use cs_agent::{client, config, executor};
+use cs_agent::{client, config, executor, releases};
 use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -42,6 +43,10 @@ async fn main() -> anyhow::Result<()> {
     let poll_interval = Duration::from_millis(config.poll_interval_ms.clamp(250, 60_000));
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let supports_releases = releases::supported(&config.server_url);
+    let mut ready: VecDeque<(String, PathBuf)> = VecDeque::new();
+    let mut installing: Option<JoinHandle<(String, anyhow::Result<PathBuf>)>> = None;
+    let mut next_install = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
@@ -50,6 +55,23 @@ async fn main() -> anyhow::Result<()> {
                 break;
             }
             _ = ticker.tick() => {}
+        }
+
+        if installing.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Some(handle) = installing.take() {
+                match handle.await {
+                    Ok((commit, Ok(path))) => {
+                        info!(%commit, "script version ready");
+                        ready.push_front((commit, path));
+                        ready.truncate(256);
+                    }
+                    Ok((commit, Err(err))) => {
+                        warn!(%commit, error = %err, "script version sync failed");
+                        next_install = tokio::time::Instant::now() + Duration::from_secs(10);
+                    }
+                    Err(err) => warn!(error = %err, "script sync worker failed"),
+                }
+            }
         }
 
         let available = semaphore.available_permits();
@@ -61,8 +83,31 @@ async fn main() -> anyhow::Result<()> {
             continue;
         }
 
-        match client::poll(&http, &config.server_url, agent_id, available as i64).await {
-            Ok(tasks) => {
+        let versions = supports_releases.then(|| ready.iter().map(|(id, _)| id.clone()).collect());
+        match client::poll(
+            &http,
+            &config.server_url,
+            agent_id,
+            available as i64,
+            versions,
+        )
+        .await
+        {
+            Ok(response) => {
+                if let Some(commit) = response.pending_release.filter(|_| {
+                    supports_releases
+                        && installing.is_none()
+                        && tokio::time::Instant::now() >= next_install
+                }) {
+                    let http = http.clone();
+                    let server_url = config.server_url.clone();
+                    let root = config.release_dir.clone();
+                    installing = Some(tokio::spawn(async move {
+                        let result = releases::install(&http, &server_url, &root, &commit).await;
+                        (commit, result)
+                    }));
+                }
+                let tasks = response.tasks;
                 if tasks.is_empty() {
                     continue;
                 }
@@ -76,8 +121,14 @@ async fn main() -> anyhow::Result<()> {
 
                     let http = http.clone();
                     let server_url = config.server_url.clone();
+                    let release = task.released_script.as_ref().and_then(|script| {
+                        ready
+                            .iter()
+                            .find(|(id, _)| id == &script.commit)
+                            .map(|(_, path)| path.clone())
+                    });
                     tokio::spawn(async move {
-                        let result = executor::execute(agent_id, &task).await;
+                        let result = executor::execute(agent_id, &task, release.as_deref()).await;
                         if let Err(err) = report_result(&http, &server_url, &result).await {
                             error!(
                                 run = %task.run_id,
@@ -157,3 +208,5 @@ async fn register_with_retry(
         }
     }
 }
+use std::collections::VecDeque;
+use std::path::PathBuf;

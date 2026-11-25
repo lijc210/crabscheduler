@@ -56,6 +56,10 @@
             <div class="detail-label">入队时间</div>
             <div class="detail-value">{{ formatDateTime(run.queuedAt) }}</div>
           </v-col>
+          <v-col v-if="run.scriptCommit" cols="12" md="6">
+            <div class="detail-label">脚本版本</div>
+            <div class="detail-value mono" :title="run.scriptCommit">{{ run.scriptCommit.slice(0, 12) }}</div>
+          </v-col>
           <v-col cols="12" md="6">
             <div class="detail-label">开始 / 结束</div>
             <div class="detail-value">

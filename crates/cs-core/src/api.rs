@@ -3,6 +3,45 @@ use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::model::{Job, Labels, RunStatus, ScheduleKind};
+use crate::release::GitVersion;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptChange {
+    pub path: String,
+    pub kind: ScriptChangeKind,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScriptChanges {
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<ScriptChange>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptCommitRequest {
+    pub paths: Vec<String>,
+    pub message: String,
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptVersionSource {
+    Git,
+    Snapshot,
+}
 
 /// Uniform pagination envelope used by list endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +82,9 @@ pub struct CreateJobRequest {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub command: String,
+    pub script_path: Option<String>,
     pub working_dir: Option<String>,
     /// Candidate agents; an empty list allows any matching node.
     pub agent_ids: Option<Vec<Uuid>>,
@@ -65,6 +106,8 @@ pub struct UpdateJobRequest {
     pub name: Option<String>,
     pub description: Option<String>,
     pub command: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub script_path: Option<Option<String>>,
     /// An empty string clears the working directory.
     pub working_dir: Option<String>,
     /// Omit to keep the current list, or pass `[]` to allow any matching node.
@@ -121,6 +164,10 @@ pub struct ScriptListResponse {
     pub dir: String,
     pub items: Vec<ScriptSummary>,
     pub directories: Vec<String>,
+    pub release_enabled: bool,
+    pub version_source: Option<ScriptVersionSource>,
+    pub released_version: Option<GitVersion>,
+    pub released_scripts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +241,8 @@ pub struct PollRequest {
     pub agent_id: Uuid,
     #[serde(default = "default_capacity")]
     pub capacity: i64,
+    /// Missing on older agents, which must never receive release-backed tasks.
+    pub ready_releases: Option<Vec<String>>,
 }
 
 fn default_capacity() -> i64 {
@@ -204,6 +253,7 @@ fn default_capacity() -> i64 {
 #[serde(rename_all = "camelCase")]
 pub struct PollResponse {
     pub tasks: Vec<TaskAssignment>,
+    pub pending_release: Option<String>,
 }
 
 /// Everything an agent needs in order to execute one queued run.
@@ -217,6 +267,7 @@ pub struct TaskAssignment {
     pub working_dir: Option<String>,
     pub timeout_secs: i64,
     pub labels: Labels,
+    pub released_script: Option<crate::release::ReleasedScript>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

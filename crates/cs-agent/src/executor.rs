@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -11,21 +12,42 @@ use uuid::Uuid;
 const MAX_STREAM_BYTES: usize = 256 * 1024;
 
 /// Execute one assignment and translate the outcome into a result payload.
-pub async fn execute(agent_id: Uuid, task: &TaskAssignment) -> TaskResultRequest {
+pub async fn execute(
+    agent_id: Uuid,
+    task: &TaskAssignment,
+    release: Option<&Path>,
+) -> TaskResultRequest {
     let started = Instant::now();
     let timeout = Duration::from_secs(task.timeout_secs.clamp(1, 86_400) as u64);
 
-    let mut command = build_command(&task.command);
-    if let Some(working_dir) = &task.working_dir {
-        command.current_dir(working_dir);
-    }
+    let mut command = if let Some(script) = &task.released_script {
+        let Some(root) = release.filter(|_| cs_core::release::valid_path(&script.path)) else {
+            return failure(
+                agent_id,
+                task,
+                started,
+                "required script version is not installed".to_owned(),
+            );
+        };
+        let mut command = Command::new(root.join(&script.path));
+        command.current_dir(root);
+        command
+    } else {
+        let mut command = build_command(&task.command);
+        if let Some(working_dir) = &task.working_dir {
+            command.current_dir(working_dir);
+        }
+        command
+    };
     command
+        .env_remove("CS_AGENT_TOKEN")
+        .env_remove("CS_SCRIPT_PUBLISH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    tracing::info!(run = %task.run_id, job = %task.job_name, command = %task.command, "starting run");
+    tracing::info!(run = %task.run_id, job = %task.job_name, command = %task.command, release = ?task.released_script, "starting run");
 
     let mut child = match command.spawn() {
         Ok(child) => child,

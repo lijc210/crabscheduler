@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use clap::Parser;
 use cs_core::model::Labels;
@@ -10,6 +11,14 @@ pub struct Config {
     /// Base URL of the control plane.
     #[arg(long, env = "CS_SERVER_URL", default_value = "http://127.0.0.1:8080")]
     pub server_url: String,
+
+    /// Persistent local cache for managed script releases.
+    #[arg(
+        long,
+        env = "CS_AGENT_RELEASE_DIR",
+        default_value = "data/agent-script-releases"
+    )]
+    pub release_dir: PathBuf,
 
     /// Shared secret configured on the server.
     #[arg(

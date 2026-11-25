@@ -5,18 +5,20 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use cs_core::api::{
-    AgentRegisterRequest, DashboardSummary, Page, TaskAssignment, TaskResultRequest,
+    AgentRegisterRequest, DashboardSummary, Page, ScriptChange, ScriptChangeKind, TaskAssignment,
+    TaskResultRequest,
 };
 use cs_core::model::{
     Agent, AgentStatus, Job, JobRun, Labels, RunStatus, ScheduleKind, TriggerKind,
 };
+use cs_core::release::{GitVersion, Publication, ReleaseManifest, ReleasedScript};
 use cs_core::{CsError, CsResult};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 const JOB_COLUMNS: &str = "id, name, description, command, working_dir, agent_ids, schedule_kind, \
-     schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at";
+     schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path";
 
 // Bind the polling agent ID and its labels, in that order. Apply before LIMIT
 // and recheck when claiming so an intervening job edit cannot bypass routing.
@@ -31,7 +33,7 @@ const LEASE_ELIGIBILITY: &str = "(json_array_length(j.agent_ids) = 0 OR EXISTS (
 
 const RUN_COLUMNS: &str = "r.id, r.job_id, j.name AS job_name, r.agent_id, r.status, r.trigger, \
      r.attempt, r.exit_code, r.output, r.error, r.duration_ms, r.queued_at, r.started_at, \
-     r.finished_at, r.lease_expires_at";
+     r.finished_at, r.lease_expires_at, r.script_commit";
 
 const AGENT_COLUMNS: &str = "id, name, hostname, os, arch, version, labels, capacity, status, \
      last_heartbeat_at, registered_at";
@@ -52,6 +54,7 @@ pub struct RunFilter {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    script_scope: Option<String>,
 }
 
 impl Store {
@@ -76,7 +79,15 @@ impl Store {
             .await
             .map_err(|err| CsError::internal(format!("failed to run migrations: {err}")))?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            script_scope: None,
+        })
+    }
+
+    pub fn with_script_scope(mut self, scope: String) -> Self {
+        self.script_scope = Some(scope);
+        self
     }
 
     // ── Jobs ────────────────────────────────────────────────────────────────
@@ -125,7 +136,7 @@ impl Store {
     pub async fn insert_job(&self, job: &Job) -> CsResult<()> {
         let sql = "INSERT INTO jobs (id, name, description, command, working_dir, agent_ids, \
                    schedule_kind, schedule_expr, enabled, max_concurrency, timeout_secs, labels, \
-                   created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                   created_at, updated_at, script_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         sqlx::query(sql)
             .bind(job.id.to_string())
             .bind(&job.name)
@@ -141,6 +152,7 @@ impl Store {
             .bind(labels_to_json(&job.labels)?)
             .bind(to_ts(job.created_at))
             .bind(to_ts(job.updated_at))
+            .bind(&job.script_path)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -150,7 +162,7 @@ impl Store {
     pub async fn save_job(&self, job: &Job) -> CsResult<()> {
         let sql = "UPDATE jobs SET name = ?, description = ?, command = ?, working_dir = ?, \
                    agent_ids = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
-                   max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ? WHERE id = ?";
+                   max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ? WHERE id = ?";
         let result = sqlx::query(sql)
             .bind(&job.name)
             .bind(&job.description)
@@ -164,6 +176,7 @@ impl Store {
             .bind(job.timeout_secs)
             .bind(labels_to_json(&job.labels)?)
             .bind(to_ts(job.updated_at))
+            .bind(&job.script_path)
             .bind(job.id.to_string())
             .execute(&self.pool)
             .await
@@ -198,13 +211,20 @@ impl Store {
         let queued_at = to_ts(Utc::now());
 
         let result = sqlx::query(
-            "INSERT INTO job_runs (id, job_id, status, trigger, attempt, queued_at)
-             SELECT ?, ?, 'queued', ?, 1, ?
-             FROM jobs j
+            "WITH active AS (SELECT s.commit_id, s.manifest FROM script_publications p
+               JOIN script_releases s ON s.commit_id = p.commit_id WHERE p.scope = ?
+               ORDER BY p.id DESC LIMIT 1)
+             INSERT INTO job_runs (id, job_id, status, trigger, attempt, queued_at, script_path, script_commit)
+             SELECT ?, ?, 'queued', ?, 1, ?, j.script_path,
+                    CASE WHEN j.script_path IS NOT NULL THEN active.commit_id END
+             FROM jobs j LEFT JOIN active ON 1 = 1
              WHERE j.id = ?
+               AND (j.script_path IS NULL OR EXISTS (SELECT 1 FROM json_each(active.manifest, '$.files')
+                    WHERE value ->> '$.path' = j.script_path AND value ->> '$.executable' = 1))
                AND (SELECT COUNT(*) FROM job_runs r
                     WHERE r.job_id = j.id AND r.status IN ('queued', 'running')) < j.max_concurrency",
         )
+        .bind(&self.script_scope)
         .bind(run_id.to_string())
         .bind(job_id.to_string())
         .bind(trigger.as_str())
@@ -215,6 +235,14 @@ impl Store {
         .map_err(db_err)?;
 
         if result.rows_affected() == 0 {
+            if let Some(path) = self.get_job(job_id).await?.script_path {
+                let active = self.active_release().await?;
+                if !active.is_some_and(|m| m.files.iter().any(|f| f.path == path && f.executable)) {
+                    return Err(CsError::conflict(format!(
+                        "当前发布版本中没有可执行脚本 {path}"
+                    )));
+                }
+            }
             return Ok(None);
         }
         Ok(Some(self.get_run(run_id).await?))
@@ -267,21 +295,24 @@ impl Store {
         agent_labels: &Labels,
         capacity: i64,
         lease_secs: i64,
+        ready_releases: &[String],
     ) -> CsResult<Vec<TaskAssignment>> {
         let now = Utc::now();
         let agent_id = agent_id.to_string();
         let agent_labels = labels_to_json(agent_labels)?;
         let select_sql = format!(
             "SELECT r.id AS run_id, r.job_id, j.name AS job_name, j.command, j.working_dir, \
-             j.timeout_secs, j.labels
+             j.timeout_secs, j.labels, r.script_path, r.script_commit
              FROM job_runs r JOIN jobs j ON j.id = r.job_id
              WHERE r.status = 'queued' AND {LEASE_ELIGIBILITY}
+               AND (r.script_commit IS NULL OR r.script_commit IN (SELECT value FROM json_each(?)))
              ORDER BY r.queued_at ASC
              LIMIT ?",
         );
         let candidates = sqlx::query(&select_sql)
             .bind(&agent_id)
             .bind(&agent_labels)
+            .bind(serde_json::to_string(ready_releases).map_err(CsError::internal)?)
             .bind(capacity.saturating_mul(8).max(capacity))
             .fetch_all(&self.pool)
             .await
@@ -316,6 +347,7 @@ impl Store {
                 .map_err(db_err)?;
 
             if result.rows_affected() == 1 {
+                let script_commit: Option<String> = row.try_get("script_commit").map_err(db_err)?;
                 tasks.push(TaskAssignment {
                     run_id,
                     job_id,
@@ -324,11 +356,203 @@ impl Store {
                     working_dir: row.try_get("working_dir").map_err(db_err)?,
                     timeout_secs: row.try_get("timeout_secs").map_err(db_err)?,
                     labels: job_labels,
+                    released_script: script_commit
+                        .map(|commit| -> CsResult<_> {
+                            Ok(ReleasedScript {
+                                commit,
+                                path: row.try_get("script_path").map_err(db_err)?,
+                            })
+                        })
+                        .transpose()?,
                 });
             }
         }
 
         Ok(tasks)
+    }
+
+    pub async fn pending_release(
+        &self,
+        agent_id: Uuid,
+        labels: &Labels,
+        ready: &[String],
+    ) -> CsResult<Option<String>> {
+        let sql = format!("SELECT r.script_commit FROM job_runs r JOIN jobs j ON j.id = r.job_id
+            WHERE r.status = 'queued' AND r.script_commit IS NOT NULL AND {LEASE_ELIGIBILITY}
+            AND r.script_commit NOT IN (SELECT value FROM json_each(?)) ORDER BY r.queued_at LIMIT 1");
+        sqlx::query_scalar(&sql)
+            .bind(agent_id.to_string())
+            .bind(labels_to_json(labels)?)
+            .bind(serde_json::to_string(ready).map_err(CsError::internal)?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn release(&self, commit: &str) -> CsResult<Option<ReleaseManifest>> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT manifest FROM script_releases WHERE commit_id = ?")
+                .bind(commit)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        raw.map(|s| serde_json::from_str(&s).map_err(CsError::internal))
+            .transpose()
+    }
+
+    pub async fn active_release(&self) -> CsResult<Option<ReleaseManifest>> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT s.manifest FROM script_publications p
+             JOIN script_releases s ON s.commit_id = p.commit_id WHERE p.scope = ?
+             ORDER BY p.id DESC LIMIT 1",
+        )
+        .bind(&self.script_scope)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        raw.map(|s| serde_json::from_str(&s).map_err(CsError::internal))
+            .transpose()
+    }
+
+    pub async fn publish(&self, manifest: &ReleaseManifest) -> CsResult<Publication> {
+        let mut transaction = self.pool.begin().await.map_err(db_err)?;
+        let commit = &manifest.version.id;
+        let json = serde_json::to_string(manifest).map_err(CsError::internal)?;
+        sqlx::query(
+            "INSERT INTO script_releases (commit_id, manifest) VALUES (?, ?)
+            ON CONFLICT(commit_id) DO NOTHING",
+        )
+        .bind(commit)
+        .bind(json)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db_err)?;
+        let published_at = Utc::now();
+        sqlx::query(
+            "INSERT INTO script_publications (commit_id, published_at, scope) VALUES (?, ?, ?)",
+        )
+        .bind(commit)
+        .bind(to_ts(published_at))
+        .bind(&self.script_scope)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db_err)?;
+        transaction.commit().await.map_err(db_err)?;
+        Ok(Publication {
+            commit: commit.clone(),
+            published_at,
+        })
+    }
+
+    pub async fn publications(&self) -> CsResult<Vec<Publication>> {
+        let rows = sqlx::query(
+            "SELECT commit_id, published_at FROM script_publications WHERE scope = ? ORDER BY id DESC LIMIT 100",
+        )
+        .bind(&self.script_scope)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter()
+            .map(|row| {
+                Ok(Publication {
+                    commit: row.try_get("commit_id").map_err(db_err)?,
+                    published_at: parse_ts(
+                        &row.try_get::<String, _>("published_at").map_err(db_err)?,
+                    )?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn published_here(&self, id: &str) -> CsResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM script_publications WHERE scope = ? AND commit_id = ?)",
+        )
+        .bind(&self.script_scope)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn snapshot(&self, id: Option<&str>) -> CsResult<Option<ReleaseManifest>> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT manifest FROM script_snapshots WHERE scope = ? AND (? IS NULL OR version_id = ?)
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&self.script_scope)
+        .bind(id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        raw.map(|s| serde_json::from_str(&s).map_err(CsError::internal))
+            .transpose()
+    }
+
+    pub async fn save_snapshot(
+        &self,
+        manifest: &ReleaseManifest,
+        parent: Option<&str>,
+        message: &str,
+        changes: &[ScriptChange],
+    ) -> CsResult<()> {
+        let result = sqlx::query(
+            "INSERT INTO script_snapshots (scope, version_id, manifest, message, changes)
+             SELECT ?, ?, ?, ?, ? WHERE (SELECT version_id FROM script_snapshots WHERE scope = ?
+                ORDER BY seq DESC LIMIT 1) IS ?",
+        )
+        .bind(&self.script_scope)
+        .bind(&manifest.version.id)
+        .bind(serde_json::to_string(manifest).map_err(CsError::internal)?)
+        .bind(message)
+        .bind(serde_json::to_string(changes).map_err(CsError::internal)?)
+        .bind(&self.script_scope)
+        .bind(parent)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(CsError::conflict("快照版本已变化，请重新检查清单"));
+        }
+        Ok(())
+    }
+
+    pub async fn snapshot_history(
+        &self,
+        path: Option<&str>,
+        before: Option<&str>,
+    ) -> CsResult<Vec<(GitVersion, Option<ScriptChangeKind>)>> {
+        let rows = sqlx::query(
+            "SELECT manifest -> '$.version' AS version, message, changed.value ->> '$.kind' AS kind
+             FROM script_snapshots s LEFT JOIN json_each(s.changes) changed
+                ON changed.value ->> '$.path' = ?
+             WHERE s.scope = ? AND (? IS NULL OR changed.value IS NOT NULL)
+               AND (? IS NULL OR s.seq < (SELECT seq FROM script_snapshots WHERE scope = s.scope AND version_id = ?))
+             ORDER BY s.seq DESC LIMIT 101",
+        )
+        .bind(path)
+        .bind(&self.script_scope)
+        .bind(path)
+        .bind(before)
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(|row| {
+                let mut version: GitVersion =
+                    serde_json::from_str(row.try_get("version").map_err(db_err)?)
+                        .map_err(CsError::internal)?;
+                version.summary = row.try_get("message").map_err(db_err)?;
+                let kind: Option<String> = row.try_get("kind").map_err(db_err)?;
+                let kind = kind
+                    .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+                    .transpose()
+                    .map_err(CsError::internal)?;
+                Ok((version, kind))
+            })
+            .collect()
     }
 
     pub async fn finish_run(&self, result: &TaskResultRequest) -> CsResult<()> {
@@ -603,6 +827,7 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
         name: row.try_get("name").map_err(db_err)?,
         description: row.try_get("description").map_err(db_err)?,
         command: row.try_get("command").map_err(db_err)?,
+        script_path: row.try_get("script_path").map_err(db_err)?,
         working_dir,
         agent_ids: serde_json::from_str(&agent_ids).map_err(CsError::internal)?,
         schedule_kind: ScheduleKind::from_str(&schedule_kind).map_err(CsError::internal)?,
@@ -626,6 +851,7 @@ fn row_to_run(row: &SqliteRow) -> CsResult<JobRun> {
         id: parse_uuid(&row.try_get::<String, _>("id").map_err(db_err)?)?,
         job_id: parse_uuid(&row.try_get::<String, _>("job_id").map_err(db_err)?)?,
         job_name: row.try_get("job_name").map_err(db_err)?,
+        script_commit: row.try_get("script_commit").map_err(db_err)?,
         agent_id: agent_id.map(|raw| parse_uuid(&raw)).transpose()?,
         status: RunStatus::from_str(&status).map_err(CsError::internal)?,
         trigger: TriggerKind::from_str(&trigger).map_err(CsError::internal)?,

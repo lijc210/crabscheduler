@@ -49,6 +49,27 @@ pub async fn poll(
     state.store.heartbeat_agent(request.agent_id).await?;
 
     let capacity = request.capacity.clamp(1, 64);
+    let supports_releases = state.config.script_release_enabled && request.ready_releases.is_some();
+    let ready = request
+        .ready_releases
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| cs_core::release::is_hex(id, 40))
+        .take(256)
+        .collect::<Vec<_>>();
+    let ready = if supports_releases {
+        ready.as_slice()
+    } else {
+        &[]
+    };
+    let pending_release = if supports_releases {
+        state
+            .store
+            .pending_release(agent.id, &agent.labels, ready)
+            .await?
+    } else {
+        None
+    };
     let tasks = state
         .store
         .lease_runs(
@@ -56,6 +77,7 @@ pub async fn poll(
             &agent.labels,
             capacity,
             state.config.agent_lease_secs,
+            ready,
         )
         .await?;
 
@@ -67,7 +89,10 @@ pub async fn poll(
         );
     }
 
-    Ok(Json(PollResponse { tasks }))
+    Ok(Json(PollResponse {
+        tasks,
+        pending_release,
+    }))
 }
 
 /// Store the outcome of a leased run.

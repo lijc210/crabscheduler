@@ -45,6 +45,10 @@ impl ScriptStore {
             dir: self.display_root(),
             items: Vec::new(),
             directories: Vec::new(),
+            release_enabled: false,
+            version_source: None,
+            released_version: None,
+            released_scripts: Vec::new(),
         };
         let mut pending = vec![(self.root.clone(), String::new(), 0)];
         while let Some((path, parent, depth)) = pending.pop() {

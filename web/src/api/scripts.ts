@@ -1,4 +1,4 @@
-import type { ScriptDetail, ScriptListResponse } from '@/types'
+import type { GitVersion, Publication, ScriptChanges, ScriptCommitRequest, ScriptDetail, ScriptListResponse, ScriptReleaseOverview } from '@/types'
 
 import { api } from './client'
 
@@ -12,4 +12,13 @@ export const scriptsApi = {
   save: (name: string, content: string) => api.put<ScriptDetail>(scriptUrl(name), { content }),
   create: (name: string) => api.post<ScriptDetail>('/scripts', { name }),
   createDirectory: (name: string) => api.post<{ name: string }>('/script-directories', { name }),
+  history: (path?: string, before?: string) => {
+    const query = new URLSearchParams()
+    if (path) query.set('path', path)
+    if (before) query.set('before', before)
+    return api.get<ScriptReleaseOverview>(`/script-releases${query.size ? `?${query}` : ''}`)
+  },
+  publish: (commit: string) => api.post<Publication>('/script-releases', { commit }),
+  changes: () => api.get<ScriptChanges>('/script-commits'),
+  commit: (request: ScriptCommitRequest) => api.post<GitVersion>('/script-commits', request),
 }

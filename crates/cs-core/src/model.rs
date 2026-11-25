@@ -189,6 +189,8 @@ pub struct Job {
     pub description: String,
     /// Shell command executed by the agent.
     pub command: String,
+    #[serde(default)]
+    pub script_path: Option<String>,
     pub working_dir: Option<String>,
     /// Eligible agents. An empty list allows any agent that meets the label requirements.
     #[serde(default)]
@@ -213,6 +215,8 @@ pub struct JobRun {
     pub job_id: Uuid,
     /// Denormalised for list views; filled by the store via a join.
     pub job_name: Option<String>,
+    #[serde(default)]
+    pub script_commit: Option<String>,
     pub agent_id: Option<Uuid>,
     pub status: RunStatus,
     pub trigger: TriggerKind,

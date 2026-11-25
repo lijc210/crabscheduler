@@ -39,6 +39,7 @@ pub async fn create(
         name: request.name.trim().to_owned(),
         description: request.description.trim().to_owned(),
         command: request.command,
+        script_path: request.script_path,
         working_dir: normalize_optional(request.working_dir),
         agent_ids: request
             .agent_ids
@@ -54,6 +55,9 @@ pub async fn create(
     };
 
     validate_job(&job)?;
+    if job.script_path.is_some() && !state.config.script_release_enabled {
+        return Err(ApiError::conflict("脚本版本发布未启用"));
+    }
     state.store.insert_job(&job).await?;
     tracing::info!(job = %job.name, id = %job.id, "job created");
 
@@ -83,6 +87,12 @@ pub async fn update(
     }
     if let Some(command) = request.command {
         job.command = command;
+    }
+    if let Some(path) = request.script_path {
+        if path.is_some() && !state.config.script_release_enabled {
+            return Err(ApiError::conflict("脚本版本发布未启用"));
+        }
+        job.script_path = path;
     }
     if let Some(working_dir) = request.working_dir {
         job.working_dir = normalize_optional(Some(working_dir));
@@ -226,7 +236,13 @@ fn validate_job(job: &Job) -> CsResult<()> {
     if job.name.trim().is_empty() {
         return Err(CsError::validation("job name must not be empty"));
     }
-    if job.command.trim().is_empty() {
+    if let Some(path) = &job.script_path {
+        if !cs_core::release::valid_path(path) || job.working_dir.is_some() {
+            return Err(CsError::validation(
+                "发布脚本需要有效的相对路径，工作目录固定为版本根目录",
+            ));
+        }
+    } else if job.command.trim().is_empty() {
         return Err(CsError::validation("job command must not be empty"));
     }
     if job.max_concurrency < 1 {

@@ -33,6 +33,18 @@ pub struct Config {
     #[arg(long, env = "CS_SCRIPTS_DIR", default_value = "scripts")]
     pub scripts_dir: PathBuf,
 
+    /// Enable script versions and releases for a trusted console.
+    #[arg(long, env = "CS_SCRIPT_RELEASE_ENABLED", default_value_t = false)]
+    pub script_release_enabled: bool,
+
+    /// Persistent content-addressed storage for published scripts.
+    #[arg(
+        long,
+        env = "CS_SCRIPT_RELEASE_DIR",
+        default_value = "data/script-releases"
+    )]
+    pub script_release_dir: PathBuf,
+
     /// How long an agent owns a run before the lease is considered expired.
     #[arg(long, env = "CS_AGENT_LEASE_SECS", default_value_t = 120)]
     pub agent_lease_secs: i64,

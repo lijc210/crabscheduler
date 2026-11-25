@@ -47,7 +47,7 @@
               {{ job.name }}
             </router-link>
             <div class="text-caption text-medium-emphasis mono text-truncate">
-              {{ scriptLabel(job.command) }}
+              {{ job.scriptPath || scriptLabel(job.command) }}
             </div>
             <div v-if="job.description" class="text-caption text-medium-emphasis">
               {{ job.description }}

@@ -4,6 +4,7 @@ pub mod auth;
 pub mod dashboard;
 pub mod jobs;
 pub mod runs;
+mod script_releases;
 pub mod scripts;
 
 use axum::extract::State;
@@ -40,9 +41,31 @@ pub fn router(state: AppState) -> Router {
         .route("/agent/heartbeat", post(heartbeat))
         .route("/agent/poll", post(poll))
         .route("/agent/runs/result", post(submit_result))
+        .route(
+            "/agent/script-releases/{commit}",
+            get(script_releases::manifest),
+        )
+        .route(
+            "/agent/script-releases/{commit}/blobs/{hash}",
+            get(script_releases::blob),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_agent_token,
+        ));
+
+    let release_routes = Router::new()
+        .route(
+            "/script-releases",
+            get(script_releases::history).post(script_releases::publish),
+        )
+        .route(
+            "/script-commits",
+            get(script_releases::changes).post(script_releases::commit),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_script_releases,
         ));
 
     let api = Router::new()
@@ -67,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .route("/agents", get(agents::list))
         .route("/agents/{id}", delete(agents::remove))
         .merge(agent_routes)
+        .merge(release_routes)
         // Unknown API paths must not fall through to the SPA index.html.
         .fallback(api_not_found)
         .with_state(state.clone());

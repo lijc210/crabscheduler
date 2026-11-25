@@ -1,0 +1,216 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context};
+use cs_core::release::{
+    is_hex, sha256, valid_path, ReleaseFile, ReleaseManifest, MAX_FILE_BYTES, MAX_RELEASE_BYTES,
+    MAX_RELEASE_FILES,
+};
+use tokio::fs;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
+
+pub fn supported(server_url: &str) -> bool {
+    cfg!(unix)
+        && reqwest::Url::parse(server_url).is_ok_and(|url| {
+            url.username().is_empty()
+                && url.password().is_none()
+                && (url.scheme() == "https"
+                    || (url.scheme() == "http"
+                        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
+        })
+}
+
+pub async fn install(
+    client: &reqwest::Client,
+    server_url: &str,
+    root: &Path,
+    commit: &str,
+) -> anyhow::Result<PathBuf> {
+    ensure!(
+        supported(server_url) && is_hex(commit, 40),
+        "invalid release source or version"
+    );
+    let endpoint = format!("/api/v1/agent/script-releases/{commit}");
+    let bytes = crate::client::download(client, server_url, &endpoint, 8 * 1024 * 1024).await?;
+    let manifest: ReleaseManifest = serde_json::from_slice(&bytes)?;
+    validate(&manifest, commit)?;
+
+    let root = {
+        fs::create_dir_all(root).await?;
+        fs::canonicalize(root).await?
+    };
+    let blobs = root.join("blobs");
+    let versions = root.join("versions");
+    fs::create_dir_all(&blobs).await?;
+    fs::create_dir_all(&versions).await?;
+    let destination = versions.join(commit);
+    if fs::symlink_metadata(&destination).await.is_ok() {
+        verify(&destination, &manifest).await.context("cached release is damaged; stop the agent and remove that version directory before retrying")?;
+        return Ok(destination);
+    }
+
+    let staging = versions.join(format!(".{commit}-{}", Uuid::new_v4()));
+    fs::create_dir(&staging).await?;
+    let result = assemble(client, server_url, &endpoint, &blobs, &staging, &manifest).await;
+    let result = match result {
+        Ok(()) => fs::rename(&staging, &destination).await.map_err(Into::into),
+        Err(err) => Err(err),
+    };
+    if result.is_err() {
+        let _ = fs::remove_dir_all(staging).await;
+    }
+    result?;
+    Ok(destination)
+}
+
+fn validate(manifest: &ReleaseManifest, commit: &str) -> anyhow::Result<()> {
+    ensure!(
+        manifest.version.id == commit && manifest.files.len() <= MAX_RELEASE_FILES,
+        "unexpected release manifest"
+    );
+    let mut paths = HashSet::new();
+    let mut total = 0;
+    for file in &manifest.files {
+        ensure!(
+            valid_path(&file.path)
+                && is_hex(&file.sha256, 64)
+                && file.size <= MAX_FILE_BYTES as u64
+                && paths.insert(&file.path),
+            "invalid or duplicate release entry"
+        );
+        total += file.size;
+        ensure!(
+            total <= MAX_RELEASE_BYTES,
+            "release exceeds total size limit"
+        );
+    }
+    Ok(())
+}
+
+async fn verify(root: &Path, manifest: &ReleaseManifest) -> anyhow::Result<()> {
+    // Compare the actual tree rather than following paths through symlinked parents.
+    let expected: std::collections::HashMap<_, _> = manifest
+        .files
+        .iter()
+        .map(|f| (root.join(&f.path), f))
+        .collect();
+    ensure!(
+        fs::symlink_metadata(root).await?.is_dir(),
+        "not a release directory"
+    );
+    let mut remaining = expected.len();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let kind = entry.file_type().await?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                let path = entry.path();
+                let file = expected
+                    .get(&path)
+                    .context("unexpected file in release directory")?;
+                ensure!(
+                    kind.is_file() && checked_bytes(&path, file).await.is_ok(),
+                    "release file is invalid"
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = entry.metadata().await?.permissions().mode();
+                    ensure!(
+                        (mode & 0o111 != 0) == file.executable,
+                        "release file mode changed"
+                    );
+                }
+                remaining -= 1;
+            }
+        }
+    }
+    ensure!(remaining == 0, "release files are missing");
+    Ok(())
+}
+
+async fn assemble(
+    client: &reqwest::Client,
+    server_url: &str,
+    endpoint: &str,
+    blobs: &Path,
+    staging: &Path,
+    manifest: &ReleaseManifest,
+) -> anyhow::Result<()> {
+    for file in &manifest.files {
+        let cached = blobs.join(&file.sha256);
+        let bytes = match checked_bytes(&cached, file).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let path = format!("{endpoint}/blobs/{}", file.sha256);
+                let bytes =
+                    crate::client::download(client, server_url, &path, file.size as usize).await?;
+                ensure!(
+                    matches_file(&bytes, file),
+                    "downloaded release file failed verification: {}",
+                    file.path
+                );
+                let temp = blobs.join(format!(".{}", Uuid::new_v4()));
+                if let Err(err) = cache_bytes(&temp, &cached, &bytes).await {
+                    let _ = fs::remove_file(temp).await;
+                    return Err(err.into());
+                }
+                bytes
+            }
+        };
+        let path = staging.join(&file.path);
+        fs::create_dir_all(path.parent().context("missing release file parent")?).await?;
+        let mut handle = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .await?;
+        handle.write_all(&bytes).await?;
+        handle.flush().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if file.executable { 0o555 } else { 0o444 };
+            handle
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+                .await?;
+        }
+        handle.sync_all().await?;
+    }
+    Ok(())
+}
+
+async fn cache_bytes(temp: &Path, cached: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut handle = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(temp)
+        .await?;
+    handle.write_all(bytes).await?;
+    handle.sync_all().await?;
+    drop(handle);
+    fs::rename(temp, cached).await
+}
+
+async fn checked_bytes(path: &Path, file: &ReleaseFile) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        fs::symlink_metadata(path).await?.is_file(),
+        "not a regular file"
+    );
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .await?
+        .take(file.size + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(matches_file(&bytes, file), "release checksum mismatch");
+    Ok(bytes)
+}
+
+fn matches_file(bytes: &[u8], file: &ReleaseFile) -> bool {
+    bytes.len() as u64 == file.size && sha256(bytes) == file.sha256
+}

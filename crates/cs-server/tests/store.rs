@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
 use cs_core::model::{Job, RunStatus, ScheduleKind, TriggerKind};
+use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 use cs_server::store::{RunFilter, Store};
 use uuid::Uuid;
 
@@ -18,6 +19,7 @@ fn sample_job() -> Job {
         name: "test-job".to_owned(),
         description: String::new(),
         command: "echo hi".to_owned(),
+        script_path: None,
         working_dir: None,
         agent_ids: Vec::new(),
         schedule_kind: ScheduleKind::Manual,
@@ -29,6 +31,97 @@ fn sample_job() -> Job {
         created_at: now,
         updated_at: now,
     }
+}
+
+#[tokio::test]
+async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
+    let unscoped = Store::connect("sqlite::memory:").await.unwrap();
+    let store = unscoped.clone().with_script_scope("test-scripts".into());
+    let mut job = sample_job();
+    job.command.clear();
+    job.script_path = Some("bin/run.sh".to_owned());
+    job.max_concurrency = 3;
+    store.insert_job(&job).await.unwrap();
+    assert!(store.create_run(job.id, TriggerKind::Manual).await.is_err());
+
+    let mut package = ReleaseManifest {
+        version: GitVersion {
+            id: "a".repeat(40),
+            summary: "first".to_owned(),
+            author: "test".to_owned(),
+            committed_at: Utc::now(),
+        },
+        files: vec![ReleaseFile {
+            path: "bin/run.sh".to_owned(),
+            sha256: sha256(b""),
+            size: 0,
+            executable: true,
+        }],
+    };
+    // Legacy records have no scope and remain downloadable, but are not active anywhere.
+    let legacy = unscoped.publish(&package).await.unwrap().commit;
+    assert!(store.release(&legacy).await.unwrap().is_some());
+    assert!(store.active_release().await.unwrap().is_none());
+    assert!(store.publications().await.unwrap().is_empty());
+    assert!(store.create_run(job.id, TriggerKind::Manual).await.is_err());
+
+    let first = store.publish(&package).await.unwrap().commit;
+    let first_run = store
+        .create_run(job.id, TriggerKind::Manual)
+        .await
+        .unwrap()
+        .unwrap();
+    package.version.id = "b".repeat(40);
+    let second = store.publish(&package).await.unwrap().commit;
+    let second_run = store
+        .create_run(job.id, TriggerKind::Manual)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_run.script_commit.as_deref(), Some(first.as_str()));
+    assert_eq!(second_run.script_commit.as_deref(), Some(second.as_str()));
+
+    let labels = BTreeMap::new();
+    let agent = store
+        .register_agent(&AgentRegisterRequest {
+            name: "release-agent".to_owned(),
+            hostname: "host".to_owned(),
+            os: "test".to_owned(),
+            arch: "test".to_owned(),
+            version: "0".to_owned(),
+            labels: labels.clone(),
+            capacity: 2,
+        })
+        .await
+        .unwrap();
+    assert!(store
+        .lease_runs(agent, &labels, 2, 60, &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.pending_release(agent, &labels, &[]).await.unwrap(),
+        Some(first.clone())
+    );
+    let assigned = store
+        .lease_runs(agent, &labels, 2, 60, &[second])
+        .await
+        .unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].run_id, second_run.id);
+    assert_eq!(
+        assigned[0].released_script.as_ref().unwrap().path,
+        "bin/run.sh"
+    );
+    let old = store.release(&first).await.unwrap().unwrap();
+    store.publish(&old).await.unwrap();
+    let republished = store
+        .create_run(job.id, TriggerKind::Manual)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(republished.script_commit, Some(first));
+    assert_eq!(store.publications().await.unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -66,7 +159,7 @@ async fn job_run_lifecycle() {
         .expect("agent registered");
 
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, 60)
+        .lease_runs(agent_id, &BTreeMap::new(), 4, 60, &[])
         .await
         .expect("lease succeeds");
     assert_eq!(tasks.len(), 1);
@@ -77,7 +170,7 @@ async fn job_run_lifecycle() {
 
     // While the run is leased, a second poll must not hand it out again.
     assert!(store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, 60)
+        .lease_runs(agent_id, &BTreeMap::new(), 4, 60, &[])
         .await
         .expect("poll succeeds")
         .is_empty());
@@ -145,19 +238,28 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
             .unwrap();
     }
 
-    let tasks = store.lease_runs(other, &job.labels, 1, 60).await.unwrap();
+    let tasks = store
+        .lease_runs(other, &job.labels, 1, 60, &[])
+        .await
+        .unwrap();
     assert!(tasks.is_empty(), "unselected agents must not claim the job");
     assert!(
         store
-            .lease_runs(first, &BTreeMap::new(), 1, 60)
+            .lease_runs(first, &BTreeMap::new(), 1, 60, &[])
             .await
             .unwrap()
             .is_empty(),
         "legacy label filters still apply"
     );
 
-    let first_tasks = store.lease_runs(first, &job.labels, 1, 60).await.unwrap();
-    let second_tasks = store.lease_runs(second, &job.labels, 1, 60).await.unwrap();
+    let first_tasks = store
+        .lease_runs(first, &job.labels, 1, 60, &[])
+        .await
+        .unwrap();
+    let second_tasks = store
+        .lease_runs(second, &job.labels, 1, 60, &[])
+        .await
+        .unwrap();
     assert_eq!(first_tasks.len(), 1);
     assert_eq!(second_tasks.len(), 1);
     assert_eq!(first_tasks[0].job_id, job.id);
@@ -198,7 +300,7 @@ async fn ineligible_runs_do_not_block_later_eligible_runs() {
         .unwrap()
         .unwrap();
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, 60)
+        .lease_runs(agent, &BTreeMap::new(), 1, 60, &[])
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);

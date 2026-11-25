@@ -4,6 +4,8 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod scheduler;
+mod script_releases;
+mod script_snapshots;
 pub mod scripts;
 pub mod state;
 pub mod store;

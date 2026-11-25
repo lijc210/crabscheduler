@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use cs_core::api::{
     AgentRegisterRequest, AgentRegisterResponse, HeartbeatRequest, PollRequest, PollResponse,
-    TaskAssignment, TaskResultRequest,
+    TaskResultRequest,
 };
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Response};
@@ -18,6 +18,7 @@ pub fn build(token: &str) -> anyhow::Result<Client> {
 
     Client::builder()
         .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("cs-agent/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
@@ -53,14 +54,36 @@ pub async fn poll(
     server_url: &str,
     agent_id: Uuid,
     capacity: i64,
-) -> anyhow::Result<Vec<TaskAssignment>> {
+    ready_releases: Option<Vec<String>>,
+) -> anyhow::Result<PollResponse> {
     let response = client
         .post(endpoint(server_url, "/api/v1/agent/poll"))
-        .json(&PollRequest { agent_id, capacity })
+        .json(&PollRequest {
+            agent_id,
+            capacity,
+            ready_releases,
+        })
         .send()
         .await?;
-    let body: PollResponse = ensure_success(response).await?.json().await?;
-    Ok(body.tasks)
+    Ok(ensure_success(response).await?.json().await?)
+}
+
+pub(crate) async fn download(
+    client: &Client,
+    server_url: &str,
+    path: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut response = ensure_success(client.get(endpoint(server_url, path)).send().await?).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "release response exceeds size limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 pub async fn submit_result(
