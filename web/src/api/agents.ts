@@ -7,5 +7,5 @@ export const agentsApi = {
   heartbeatPolicy: () => api.get<AgentHeartbeatPolicy>('/agents/heartbeat-policy'),
   setAcceptsTasks: (id: string, acceptsTasks: boolean) =>
     api.patch<void>(`/agents/${id}`, { acceptsTasks }),
-  remove: (id: string) => api.delete(`/agents/${id}`),
+  retire: (id: string) => api.delete(`/agents/${id}`),
 }

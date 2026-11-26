@@ -48,10 +48,6 @@ pub(super) struct Access {
 }
 
 impl Access {
-    pub(super) fn is_admin(&self) -> bool {
-        self.identity.is_admin
-    }
-
     fn allows(&self, id: &str) -> bool {
         self.identity.is_admin || self.workspace_ids.iter().any(|allowed| allowed == id)
     }
@@ -235,7 +231,7 @@ fn login_required() -> ApiError {
     ApiError::unauthorized("请先登录")
 }
 
-pub(super) fn forbidden() -> ApiError {
+fn forbidden() -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "forbidden", "此操作仅限管理员")
 }
 

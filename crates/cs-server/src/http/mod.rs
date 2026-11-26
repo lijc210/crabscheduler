@@ -108,11 +108,9 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         .route("/agents/heartbeat-policy", get(agents::heartbeat_policy))
         .route(
             "/agents/{id}",
-            delete(agents::remove).merge(
-                axum::routing::patch(agents::update)
-                    .layer(DefaultBodyLimit::max(4096))
-                    .layer(middleware::from_fn(console::require_admin)),
-            ),
+            delete(agents::retire)
+                .merge(axum::routing::patch(agents::update).layer(DefaultBodyLimit::max(4096)))
+                .layer(middleware::from_fn(console::require_admin)),
         )
         .merge(release_routes)
         .route_layer(middleware::from_fn_with_state(

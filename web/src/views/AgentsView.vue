@@ -17,6 +17,7 @@
     <div v-show="showPolicy" id="agent-policy" class="w-100">
       <div class="page-subtitle">脚本发布后，节点下次联系服务端时自动拉取</div>
       <div class="page-subtitle">停止接收新任务不影响节点心跳，已领取的任务仍会执行并回传结果。</div>
+      <div class="page-subtitle">节点退役时，先在部署端停止 Agent，等节点显示离线后再到「更多操作」清理记录。</div>
       <template v-if="heartbeatPolicy">
         <div class="page-subtitle">
           Agent 上报间隔：{{ heartbeatPolicy.pollIntervalSecs }} 秒（服务端统一配置）
@@ -52,7 +53,7 @@
         <th scope="col">并发容量</th>
         <th scope="col">Agent 版本</th>
         <th scope="col">标签</th>
-        <th scope="col">操作</th>
+        <th v-if="isAdmin" scope="col">操作</th>
       </tr>
     </thead>
     <tbody role="rowgroup">
@@ -97,15 +98,8 @@
           <span v-if="agent.label" class="agent-display-label">{{ agent.label }}</span>
           <span v-else class="text-medium-emphasis">无</span>
         </td>
-        <td role="cell">
-          <div class="d-flex align-center flex-wrap ga-1">
-            <v-btn v-if="isAdmin" :icon="agent.acceptsTasks ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
-              variant="text" size="small" :color="agent.acceptsTasks ? 'warning' : 'primary'"
-              :aria-label="`${agentAction(agent)}：${agent.name}`" :title="agentAction(agent)"
-              @click="toggleTarget = agent" />
-            <v-btn v-if="canRemove(agent)" icon="mdi-delete-outline" variant="text" size="small" color="error"
-              :aria-label="`移除节点 ${agent.name}`" title="移除节点" @click="removeTarget = agent" />
-          </div>
+        <td v-if="isAdmin" role="cell" data-label="操作">
+          <AgentActionsMenu :agent="agent" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
         </td>
       </tr>
     </tbody>
@@ -138,19 +132,7 @@
                 {{ agent.hostname }} · {{ agent.os }}/{{ agent.arch }}
               </div>
             </div>
-            <v-tooltip v-if="canRemove(agent)" text="移除节点" location="top">
-              <template #activator="{ props: tooltipProps }">
-                <v-btn
-                  v-bind="tooltipProps"
-                  icon="mdi-delete-outline"
-                  variant="text"
-                  size="small"
-                  color="error"
-                  :aria-label="`移除节点 ${agent.name}`"
-                  @click="removeTarget = agent"
-                />
-              </template>
-            </v-tooltip>
+            <AgentActionsMenu v-if="isAdmin" :agent="agent" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
           </div>
 
           <v-divider class="my-4" />
@@ -210,12 +192,6 @@
             <span v-else class="text-medium-emphasis">无</span>
           </div>
         </v-card-text>
-        <v-card-actions v-if="isAdmin" class="px-5 pb-4 pt-0">
-          <v-spacer />
-          <v-btn :prepend-icon="agent.acceptsTasks ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
-            variant="tonal" :color="agent.acceptsTasks ? 'warning' : 'primary'"
-            @click="toggleTarget = agent">{{ agentAction(agent) }}</v-btn>
-        </v-card-actions>
       </v-card>
     </v-col>
   </v-row>
@@ -254,17 +230,18 @@
     </v-card>
   </v-dialog>
 
-  <v-dialog v-model="removeOpen" max-width="440">
+  <v-dialog v-model="retireOpen" max-width="440" :persistent="retiring">
     <v-card>
-      <v-card-title class="pt-5 px-6">移除节点</v-card-title>
-      <v-card-text class="px-6">
-        确认移除 <strong>{{ removeTarget?.name }}</strong>？
-        该节点需要重新注册后才能继续认领任务。
+      <v-card-title class="pt-5 px-6">清理退役节点</v-card-title>
+      <v-card-text class="px-6 break-anywhere">
+        <v-alert v-if="retireError" type="error" variant="tonal" class="mb-3" role="alert">{{ retireError }}</v-alert>
+        <p>确认 <strong>{{ retireTarget?.name }}</strong> 已在部署端停止且不会重新上线？</p>
+        <p class="mt-2">此操作只清理当前工作空间的注册记录，保留历史执行和日志，不会停止 Agent。</p>
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="removing" @click="removeTarget = null">取消</v-btn>
-        <v-btn color="error" :loading="removing" @click="confirmRemove">移除</v-btn>
+        <v-btn variant="text" :disabled="retiring" @click="retireTarget = null">取消</v-btn>
+        <v-btn color="error" :loading="retiring" :disabled="loading" @click="confirmRetire">清理记录</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -283,7 +260,8 @@
 import { computed, reactive, ref } from 'vue'
 
 import { agentsApi } from '@/api'
-import { canWriteWorkspace, isAdmin } from '@/api/auth'
+import { isAdmin } from '@/api/auth'
+import AgentActionsMenu from '@/components/AgentActionsMenu.vue'
 import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
@@ -308,8 +286,9 @@ function releaseState(status: AgentReleaseStatus) {
   return releaseStates[status] ?? releaseStates.not_ready
 }
 
-const removeTarget = ref<Agent | null>(null)
-const removing = ref(false)
+const retireTarget = ref<Agent | null>(null)
+const retiring = ref(false)
+const retireError = ref('')
 const toggleTarget = ref<Agent | null>(null)
 const updating = ref(false)
 
@@ -317,8 +296,10 @@ function agentAction(agent: Agent) {
   return agent.acceptsTasks ? '停止接收新任务' : '恢复接收任务'
 }
 
-function canRemove(agent: Agent) {
-  return isAdmin.value || (canWriteWorkspace.value && agent.acceptsTasks)
+function openRetire(agent: Agent) {
+  if (agent.status !== 'offline') return
+  retireError.value = ''
+  retireTarget.value = agent
 }
 
 const snackbar = reactive({
@@ -327,10 +308,10 @@ const snackbar = reactive({
   color: 'success',
 })
 
-const removeOpen = computed({
-  get: () => removeTarget.value !== null,
+const retireOpen = computed({
+  get: () => retireTarget.value !== null,
   set: (value: boolean) => {
-    if (!value) removeTarget.value = null
+    if (!value && !retiring.value) retireTarget.value = null
   },
 })
 
@@ -366,18 +347,20 @@ async function reload() {
   ])
 }
 
-async function confirmRemove() {
-  if (!removeTarget.value) return
-  removing.value = true
+async function confirmRetire() {
+  const target = retireTarget.value
+  if (!target || retiring.value || loading.value) return
+  retireError.value = ''
+  retiring.value = true
   try {
-    await agentsApi.remove(removeTarget.value.id)
-    removeTarget.value = null
+    await agentsApi.retire(target.id)
+    retireTarget.value = null
     await load()
-    notify('节点已移除')
+    notify('退役节点记录已清理')
   } catch (err) {
-    notify(err instanceof Error ? err.message : String(err), 'error')
+    retireError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    removing.value = false
+    retiring.value = false
   }
 }
 
@@ -400,7 +383,7 @@ async function confirmToggle() {
   }
 }
 
-const refreshSecs = useAutoRefresh('agents', reload, () => !loading.value && !removing.value && !updating.value)
+const refreshSecs = useAutoRefresh('agents', reload, () => !loading.value && !retiring.value && !updating.value)
 </script>
 
 <style scoped>

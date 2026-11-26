@@ -1,13 +1,11 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::{Extension, Json};
+use axum::Json;
 use cs_core::api::{AgentHeartbeatPolicy, AgentOverview, UpdateAgentRequest};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::state::AppState;
-
-use super::console::{self, Access};
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<AgentOverview>>, ApiError> {
     Ok(Json(state.store.list_agents().await?))
@@ -29,16 +27,11 @@ pub(super) async fn update(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn remove(
+pub(super) async fn retire(
     State(state): State<AppState>,
-    Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let id = parse_id(&id)?;
-    if !state.store.delete_agent(id, access.is_admin()).await? {
-        state.store.get_agent(id).await?;
-        return Err(console::forbidden());
-    }
+    state.store.delete_retired_agent(parse_id(&id)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

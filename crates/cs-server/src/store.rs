@@ -1040,14 +1040,47 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_agent(&self, id: Uuid, allow_disabled: bool) -> CsResult<bool> {
-        let result = sqlx::query("DELETE FROM agents WHERE id = ? AND (accepts_tasks = 1 OR ?)")
-            .bind(id.to_string())
-            .bind(allow_disabled)
-            .execute(&self.pool)
+    pub async fn delete_retired_agent(&self, id: Uuid) -> CsResult<()> {
+        // Serialize the checks and deletion with heartbeats, claims and job edits.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        Ok(result.rows_affected() != 0)
+        let id = id.to_string();
+        let (offline, running, bound): (bool, bool, bool) = sqlx::query_as(
+            "SELECT status = 'offline',
+                EXISTS (SELECT 1 FROM job_runs r WHERE r.agent_id = a.id AND r.status = 'running'),
+                EXISTS (SELECT 1 FROM jobs j, json_each(j.agent_ids) candidate WHERE candidate.value = a.id)
+             FROM agents a WHERE a.id = ?",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| CsError::not_found(format!("agent `{id}` not found")))?;
+        if !offline {
+            return Err(CsError::conflict(
+                "请先停止 Agent，等待节点显示离线后再清理",
+            ));
+        }
+        if running {
+            return Err(CsError::conflict(
+                "节点仍有未完成的执行，请等待执行结束后再清理",
+            ));
+        }
+        if bound {
+            return Err(CsError::conflict(
+                "仍有任务绑定此节点，请先修改任务的候选节点",
+            ));
+        }
+        sqlx::query("DELETE FROM agents WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn mark_stale_agents(&self, now: DateTime<Utc>, offline_secs: i64) -> CsResult<u64> {

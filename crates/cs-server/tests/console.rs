@@ -438,7 +438,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         S::NO_CONTENT,
     )
     .await;
-    send(&app, "DELETE", &node, Value::Null, &member, S::NO_CONTENT).await;
+    send(&app, "DELETE", &node, Value::Null, &member, S::FORBIDDEN).await;
 
     let job = json!({"name":"test job","command":"echo ok","scheduleKind":"manual"});
     let jobs = "/workspaces/ops/jobs";

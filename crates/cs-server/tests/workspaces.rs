@@ -80,7 +80,7 @@ fn batch(capacity: usize, workspaces: Value) -> Value {
 }
 
 #[tokio::test]
-async fn stopping_an_agent_only_blocks_new_leases_and_persists_per_workspace() {
+async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     use StatusCode as S;
 
     let temp = tempfile::tempdir().unwrap();
@@ -123,6 +123,11 @@ async fn stopping_an_agent_only_blocks_new_leases_and_persists_per_workspace() {
         true
     );
     assert_eq!(get(&app, "/agents").await[0]["status"], "online");
+    let removal = call(&app, "DELETE", &node, Value::Null, S::CONFLICT).await;
+    assert!(removal["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("等待节点显示离线"));
     // Exercise the database guard even without the HTTP polling fast path.
     assert!(store
         .lease_runs(id.parse().unwrap(), &Default::default(), 1, 60, &[])
@@ -134,6 +139,11 @@ async fn stopping_an_agent_only_blocks_new_leases_and_persists_per_workspace() {
         .await
         .unwrap();
     assert_eq!(get(&app, "/agents").await[0]["status"], "offline");
+    let removal = call(&app, "DELETE", &node, Value::Null, S::CONFLICT).await;
+    assert!(removal["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("未完成的执行"));
     assert_eq!(
         post(&app, "/agent/poll", json!({"agentId":id}), S::OK).await["tasks"],
         json!([])
@@ -155,6 +165,7 @@ async fn stopping_an_agent_only_blocks_new_leases_and_persists_per_workspace() {
     drop(store);
 
     let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let store = states["default"].store.clone();
     let app = console_app(catalog, states).await;
     let reply = post(&app, "/agent/contact", batch(1, json!([{}])), S::OK).await;
     assert_eq!(reply["workspaces"][0]["agentId"], id);
@@ -177,6 +188,36 @@ async fn stopping_an_agent_only_blocks_new_leases_and_persists_per_workspace() {
     )
     .await;
     assert_eq!(reply["workspaces"][0]["tasks"][0]["runId"], queued["runId"]);
+
+    post(
+        &app,
+        "/agent/runs/result",
+        json!({"runId":queued["runId"],"agentId":id,"status":"succeeded","output":"done"}),
+        S::NO_CONTENT,
+    )
+    .await;
+    store
+        .mark_stale_agents(chrono::Utc::now() + chrono::Duration::minutes(3), 90)
+        .await
+        .unwrap();
+    assert_eq!(get(&app, "/agents").await[0]["acceptsTasks"], true);
+    let removal = call(&app, "DELETE", &node, Value::Null, S::CONFLICT).await;
+    assert!(removal["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("任务绑定"));
+    let job_path = format!("/jobs/{}", job["id"].as_str().unwrap());
+    call(&app, "PATCH", &job_path, json!({"agentIds":[]}), S::OK).await;
+    call(&app, "DELETE", &node, Value::Null, S::NO_CONTENT).await;
+    call(&app, "DELETE", &node, Value::Null, S::NOT_FOUND).await;
+    assert_eq!(get(&app, "/agents").await, json!([]));
+    assert_eq!(
+        get(&app, "/workspaces/ops/agents").await[0]["id"],
+        initial["workspaces"][1]["agentId"]
+    );
+    let completed = get(&app, &queued_path).await;
+    assert_eq!(completed["status"], "succeeded");
+    assert_eq!(completed["output"], "done");
 }
 
 #[tokio::test]
