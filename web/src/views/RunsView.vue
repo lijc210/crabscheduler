@@ -1,12 +1,10 @@
 <template>
   <div class="page-header">
     <div>
-      <div class="page-title">执行记录</div>
+      <h1 class="page-title">执行记录</h1>
       <div class="page-subtitle">所有任务的运行历史，点击行查看输出详情</div>
     </div>
-    <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="load">
-      刷新
-    </v-btn>
+    <RefreshIntervalSelect v-model="refreshSecs" />
   </div>
 
   <v-alert
@@ -31,7 +29,7 @@
         density="compact"
         variant="outlined"
         hide-details
-        style="max-width: 280px; min-width: 200px"
+        class="run-filter run-filter-job"
       />
       <v-select
         v-model="filterStatus"
@@ -42,13 +40,13 @@
         density="compact"
         variant="outlined"
         hide-details
-        style="max-width: 200px; min-width: 160px"
+        class="run-filter"
       />
     </v-card-text>
   </v-card>
 
   <v-card class="surface-card">
-    <v-table density="comfortable" hover>
+    <ResponsiveTable label="执行记录列表">
       <thead>
         <tr>
           <th class="text-left">任务</th>
@@ -60,38 +58,48 @@
           <th class="text-left">退出码</th>
         </tr>
       </thead>
-      <tbody>
+      <tbody role="rowgroup">
         <tr
           v-for="run in runs"
           :key="run.id"
           class="hover-row"
+          role="row"
+          tabindex="0"
           @click="openRun(run)"
+          @keydown.enter.self="openRun(run)"
         >
-          <td>
+          <td role="cell">
             <router-link
               :to="`/jobs/${run.jobId}`"
               class="text-decoration-none font-weight-medium"
+              @click.stop
             >
               {{ run.jobName ?? run.jobId }}
             </router-link>
             <div class="text-caption text-medium-emphasis mono">{{ run.id.slice(0, 8) }}</div>
           </td>
-          <td><StatusChip :status="run.status" /></td>
-          <td class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
-          <td class="mono text-caption text-medium-emphasis">
+          <td role="cell" data-label="状态"><StatusChip :status="run.status" /></td>
+          <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
+          <td role="cell" data-label="节点" class="mono text-caption text-medium-emphasis">
             {{ run.agentId?.slice(0, 8) ?? '—' }}
           </td>
-          <td class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
-          <td class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
-          <td class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
+          <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
+          <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
+          <td role="cell" data-label="退出码" class="mono text-medium-emphasis">
+            <div>
+              <span>{{ run.exitCode ?? '—' }}</span>
+              <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
+                @click.stop="openRun(run)">查看输出</v-btn>
+            </div>
+          </td>
         </tr>
-        <tr v-if="!loading && runs.length === 0">
-          <td colspan="7">
+        <tr v-if="!loading && runs.length === 0" role="row">
+          <td colspan="7" role="cell">
             <div class="empty-hint">没有符合条件的执行记录。</div>
           </td>
         </tr>
       </tbody>
-    </v-table>
+    </ResponsiveTable>
 
     <v-card-actions class="px-5 pb-4">
       <span class="text-caption text-medium-emphasis">
@@ -100,6 +108,7 @@
       <v-spacer />
       <v-btn
         icon="mdi-chevron-left"
+        aria-label="上一页"
         variant="text"
         size="small"
         :disabled="offset === 0"
@@ -107,6 +116,7 @@
       />
       <v-btn
         icon="mdi-chevron-right"
+        aria-label="下一页"
         variant="text"
         size="small"
         :disabled="offset + limit >= total"
@@ -122,8 +132,11 @@
 import { computed, onMounted, ref, watch } from 'vue'
 
 import { jobsApi, runsApi } from '@/api'
+import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
+import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import type { JobRun, JobView, RunStatus } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'
 
@@ -160,7 +173,10 @@ const jobOptions = computed(() => [
   ...jobs.value.map((job) => ({ title: job.name, value: job.id })),
 ])
 
+let requestId = 0
+
 async function load() {
+  const id = ++requestId
   loading.value = true
   error.value = null
   try {
@@ -170,12 +186,13 @@ async function load() {
       limit,
       offset: offset.value,
     })
+    if (id !== requestId) return
     runs.value = result.items
     total.value = result.total
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
+    if (id === requestId) error.value = err instanceof Error ? err.message : String(err)
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -204,8 +221,26 @@ watch([filterJob, filterStatus], () => {
   void load()
 })
 
-onMounted(() => {
-  void loadJobs()
-  void load()
-})
+onMounted(loadJobs)
+const refreshSecs = useAutoRefresh('runs', load, () => !loading.value)
 </script>
+
+<style scoped>
+.run-filter {
+  flex: 1 1 160px;
+  max-width: 200px;
+  min-width: 0;
+}
+
+.run-filter-job {
+  flex-basis: 200px;
+  max-width: 280px;
+}
+
+@media (max-width: 599.98px) {
+  .run-filter {
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+</style>

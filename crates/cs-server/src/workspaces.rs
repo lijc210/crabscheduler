@@ -1,0 +1,185 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use anyhow::{Context, Result};
+use cs_core::api::{valid_workspace_id, WorkspaceCatalog};
+use sqlx::sqlite::SqliteConnectOptions;
+
+use crate::{state::AppState, store::Store, Config};
+
+pub type Workspaces = BTreeMap<String, AppState>;
+
+pub(crate) fn catalog(default_id: String, states: &Workspaces) -> WorkspaceCatalog {
+    WorkspaceCatalog {
+        default_id,
+        ids: states.keys().cloned().collect(),
+        git_repositories: states
+            .iter()
+            .map(|(id, state)| (id.clone(), state.is_git_repository))
+            .collect(),
+    }
+}
+
+fn configured_dirs(value: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let text = value.to_str().context("CS_SCRIPTS_DIR must be UTF-8")?;
+    if !text.trim_start().starts_with(['{', '[']) {
+        return Ok(BTreeMap::from([("default".into(), value.to_owned())]));
+    }
+    // Visit entries directly so duplicate IDs are rejected instead of silently overwritten.
+    struct Directories;
+    impl<'de> serde::de::Visitor<'de> for Directories {
+        type Value = BTreeMap<String, PathBuf>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object mapping workspace IDs to script directories")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut dirs = BTreeMap::new();
+            while let Some((id, path)) = map.next_entry::<String, PathBuf>()? {
+                if !valid_workspace_id(&id) || path.as_os_str().is_empty() {
+                    return Err(serde::de::Error::custom(format!(
+                        "invalid workspace entry `{id}`"
+                    )));
+                }
+                if dirs.insert(id, path).is_some() {
+                    return Err(serde::de::Error::custom("duplicate workspace ID"));
+                }
+            }
+            Ok(dirs)
+        }
+    }
+    use serde::Deserializer;
+    let mut parser = serde_json::Deserializer::from_str(text);
+    let dirs = parser
+        .deserialize_map(Directories)
+        .context("invalid CS_SCRIPTS_DIR")?;
+    parser.end()?;
+    anyhow::ensure!(!dirs.is_empty(), "configure at least one workspace");
+    Ok(dirs)
+}
+
+fn ensure_private_storage(
+    path: &Path,
+    roots: &BTreeMap<String, PathBuf>,
+    web: Option<&Path>,
+) -> Result<()> {
+    // Resolve existing symlinks even when the target file or directory is not created yet.
+    let resolved = path
+        .ancestors()
+        .find_map(|ancestor| {
+            let canonical = std::fs::canonicalize(ancestor).ok()?;
+            Some(canonical.join(path.strip_prefix(ancestor).ok()?))
+        })
+        .context("could not resolve workspace storage path")?;
+    anyhow::ensure!(
+        !roots
+            .values()
+            .any(|root| resolved.starts_with(root) || root.starts_with(&resolved)),
+        "workspace databases and logs must be outside all script directories"
+    );
+    anyhow::ensure!(
+        !web.is_some_and(|web| resolved.starts_with(web) || web.starts_with(&resolved)),
+        "workspace databases and logs must not overlap the web directory"
+    );
+    Ok(())
+}
+
+pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
+    let dirs = configured_dirs(&config.scripts_dir)?;
+    let mut roots = BTreeMap::new();
+    for (id, dir) in &dirs {
+        if dirs.len() == 1 && !config.script_release_enabled && dir == &config.scripts_dir {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        let root = tokio::fs::canonicalize(dir).await.with_context(|| {
+            format!(
+                "workspace `{id}` script directory `{}` must exist",
+                dir.display()
+            )
+        })?;
+        anyhow::ensure!(root.is_dir(), "workspace `{id}` must point to a directory");
+        anyhow::ensure!(
+            !roots
+                .values()
+                .any(|other: &PathBuf| other.starts_with(&root) || root.starts_with(other)),
+            "workspace `{id}` overlaps another script directory"
+        );
+        roots.insert(id.clone(), root);
+    }
+    if config.script_release_enabled {
+        anyhow::ensure!(
+            config.agent_token != "dev-agent-token-change-me" && config.agent_token.len() >= 16,
+            "script releases require a non-default CS_AGENT_TOKEN of at least 16 characters"
+        );
+        tokio::fs::create_dir_all(&config.script_release_dir).await?;
+        let releases = tokio::fs::canonicalize(&config.script_release_dir).await?;
+        anyhow::ensure!(
+            !roots.values().any(|root| releases.starts_with(root)),
+            "CS_SCRIPT_RELEASE_DIR must be outside all script directories"
+        );
+        if let Ok(web) = tokio::fs::canonicalize(&config.web_dir).await {
+            anyhow::ensure!(
+                !releases.starts_with(web),
+                "CS_SCRIPT_RELEASE_DIR must not be served as static content"
+            );
+        }
+    }
+    let db_options = SqliteConnectOptions::from_str(&config.database_url)?;
+    let primary_path = db_options.get_filename();
+    let memory = primary_path == Path::new(":memory:");
+    let web = std::fs::canonicalize(&config.web_dir).ok();
+    let storage = if !memory {
+        let primary_path = std::path::absolute(primary_path)?;
+        let mut storage = primary_path.as_os_str().to_owned();
+        storage.push(".workspaces");
+        let storage = PathBuf::from(storage);
+        for path in [
+            &primary_path,
+            &storage,
+            &crate::run_logs::directory(&primary_path),
+        ] {
+            ensure_private_storage(path, &roots, web.as_deref())?;
+        }
+        Some(storage)
+    } else {
+        None
+    };
+
+    let mut paths = BTreeMap::new();
+    for (id, root) in &roots {
+        paths.insert(
+            id.clone(),
+            root.to_str()
+                .context("script directory must be UTF-8")?
+                .to_owned(),
+        );
+    }
+    let primary = Store::connect(&config.database_url).await?;
+    let default_id = primary.bind_workspaces(&paths).await?;
+    let runtime_config = crate::runtime_settings::RuntimeConfig::load(primary.clone()).await?;
+    let mut states = Workspaces::new();
+    for (id, root) in &roots {
+        let store = if id == &default_id {
+            primary.clone()
+        } else if let Some(storage) = &storage {
+            let db = storage.join(format!("{id}.sqlite"));
+            ensure_private_storage(&db, &roots, web.as_deref())?;
+            ensure_private_storage(&crate::run_logs::directory(&db), &roots, web.as_deref())?;
+            tokio::fs::create_dir_all(storage).await?;
+            Store::connect_workspace(&db).await?
+        } else {
+            Store::connect("sqlite::memory:").await?
+        };
+        let mut scoped = config.clone();
+        scoped.scripts_dir = root.clone();
+        let release_root = config.script_release_enabled.then(|| root.clone());
+        states.insert(
+            id.clone(),
+            AppState::new(store, scoped, release_root, runtime_config.clone())?,
+        );
+    }
+    Ok((catalog(default_id, &states), states))
+}

@@ -43,12 +43,26 @@ export interface JobRun {
   attempt: number
   exitCode: number | null
   output: string | null
+  stderr: string | null
   error: string | null
   durationMs: number | null
   queuedAt: string
   startedAt: string | null
   finishedAt: string | null
   leaseExpiresAt: string | null
+}
+
+export interface ConsoleIdentity {
+  username: string
+  isAdmin: boolean
+  canWrite: boolean
+}
+
+export interface ConsoleUser {
+  username: string
+  enabled: boolean
+  canWrite: boolean
+  workspaceIds: string[]
 }
 
 export interface Agent {
@@ -59,10 +73,37 @@ export interface Agent {
   arch: string
   version: string
   labels: Labels
+  label: string
   capacity: number
   status: AgentStatus
+  acceptsTasks: boolean
   lastHeartbeatAt: string
   registeredAt: string
+}
+
+export type AgentReleaseStatus = 'ready' | 'not_ready' | 'failed'
+
+export interface AgentOverview extends Agent {
+  scriptRelease: { versionId: string; status: AgentReleaseStatus } | null
+  localScriptRelease: { versionId: string; publishedAt: string; summary: string } | null
+}
+
+export interface AgentHeartbeatPolicy {
+  pollIntervalSecs: number
+  checkIntervalSecs: number
+  offlineAfterSecs: number
+}
+
+export interface RuntimeSettings {
+  agentHeartbeat: AgentHeartbeatPolicy
+  logCapture: LogCapturePolicy
+  updatedAt: string | null
+}
+
+export interface LogCapturePolicy {
+  headLines: number
+  tailLines: number
+  maxStreamKiB: number
 }
 
 export interface Page<T> {
@@ -165,3 +206,8 @@ export interface CreateJobInput {
 }
 
 export type UpdateJobInput = Partial<CreateJobInput>
+export interface WorkspaceCatalog {
+  defaultId: string | null
+  ids: string[]
+  gitRepositories: Record<string, boolean | null>
+}

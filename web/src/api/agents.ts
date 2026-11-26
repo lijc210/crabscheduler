@@ -1,8 +1,11 @@
-import type { Agent } from '@/types'
+import type { AgentHeartbeatPolicy, AgentOverview } from '@/types'
 
 import { api } from './client'
 
 export const agentsApi = {
-  list: () => api.get<Agent[]>('/agents'),
+  list: () => api.get<AgentOverview[]>('/agents'),
+  heartbeatPolicy: () => api.get<AgentHeartbeatPolicy>('/agents/heartbeat-policy'),
+  setAcceptsTasks: (id: string, acceptsTasks: boolean) =>
+    api.patch<void>(`/agents/${id}`, { acceptsTasks }),
   remove: (id: string) => api.delete(`/agents/${id}`),
 }

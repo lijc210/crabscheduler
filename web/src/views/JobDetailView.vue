@@ -1,7 +1,6 @@
 <template>
   <div class="d-flex align-center ga-2 mb-3">
-    <v-btn icon="mdi-arrow-left" variant="text" size="small" to="/jobs" />
-    <span class="text-caption text-medium-emphasis">返回任务列表</span>
+    <v-btn prepend-icon="mdi-arrow-left" variant="text" size="small" to="/jobs">返回任务列表</v-btn>
   </div>
 
   <v-alert
@@ -17,9 +16,9 @@
 
   <template v-if="job">
     <div class="page-header">
-      <div>
+      <div class="break-anywhere">
         <div class="d-flex align-center ga-3 flex-wrap">
-          <span class="page-title">{{ job.name }}</span>
+          <h1 class="page-title">{{ job.name }}</h1>
           <v-chip
             :color="job.enabled ? 'success' : 'grey'"
             size="small"
@@ -36,6 +35,7 @@
       </div>
       <div class="d-flex ga-2 flex-wrap">
         <v-btn
+          v-if="canWriteWorkspace"
           variant="tonal"
           prepend-icon="mdi-play"
           :loading="triggering"
@@ -43,7 +43,7 @@
         >
           立即运行
         </v-btn>
-        <v-btn variant="tonal" prepend-icon="mdi-pencil" @click="formOpen = true">
+        <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-pencil" @click="formOpen = true">
           编辑
         </v-btn>
         <v-btn
@@ -55,6 +55,7 @@
           刷新
         </v-btn>
         <v-btn
+          v-if="canWriteWorkspace"
           color="error"
           variant="text"
           prepend-icon="mdi-delete"
@@ -73,7 +74,7 @@
           </v-card-title>
           <v-card-text class="px-5">
             <pre class="code-block mono">{{ job.scriptPath || job.command }}</pre>
-            <div class="text-caption text-medium-emphasis mt-3">
+            <div class="text-caption text-medium-emphasis mt-3 break-anywhere">
               工作目录：
               <span class="mono">{{ job.workingDir || '（Agent 默认目录）' }}</span>
             </div>
@@ -154,7 +155,7 @@
         <v-chip size="small" variant="tonal">共 {{ totalRuns }} 次</v-chip>
       </v-card-title>
 
-      <v-table density="comfortable" hover>
+      <ResponsiveTable label="任务运行历史">
         <thead>
           <tr>
             <th class="text-left">状态</th>
@@ -165,29 +166,36 @@
             <th class="text-left">节点</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody role="rowgroup">
           <tr
             v-for="run in runs"
             :key="run.id"
             class="hover-row"
+            role="row"
+            tabindex="0"
             @click="openRun(run)"
+            @keydown.enter.self="openRun(run)"
           >
-            <td><StatusChip :status="run.status" /></td>
-            <td class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
-            <td class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
-            <td class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
-            <td class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
-            <td class="mono text-caption text-medium-emphasis">
-              {{ run.agentId?.slice(0, 8) ?? '—' }}
+            <td role="cell" data-label="状态"><StatusChip :status="run.status" /></td>
+            <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
+            <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
+            <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
+            <td role="cell" data-label="退出码" class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
+            <td role="cell" data-label="节点" class="mono text-caption text-medium-emphasis">
+              <div>
+                {{ run.agentId?.slice(0, 8) ?? '—' }}
+                <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
+                  @click.stop="openRun(run)">查看输出</v-btn>
+              </div>
             </td>
           </tr>
-          <tr v-if="!loading && runs.length === 0">
-            <td colspan="6">
+          <tr v-if="!loading && runs.length === 0" role="row">
+            <td colspan="6" role="cell">
               <div class="empty-hint">该任务还没有运行记录。</div>
             </td>
           </tr>
         </tbody>
-      </v-table>
+      </ResponsiveTable>
 
       <v-card-actions v-if="totalRuns > runLimit" class="px-5 pb-4">
         <span class="text-caption text-medium-emphasis">
@@ -196,6 +204,7 @@
         <v-spacer />
         <v-btn
           icon="mdi-chevron-left"
+          aria-label="上一页"
           variant="text"
           size="small"
           :disabled="runOffset === 0"
@@ -203,6 +212,7 @@
         />
         <v-btn
           icon="mdi-chevron-right"
+          aria-label="下一页"
           variant="text"
           size="small"
           :disabled="runOffset + runLimit >= totalRuns"
@@ -246,7 +256,9 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { agentsApi, jobsApi } from '@/api'
+import { canWriteWorkspace } from '@/api/auth'
 import JobFormDialog from '@/components/JobFormDialog.vue'
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
 import type { JobRun, JobView } from '@/types'
@@ -391,5 +403,11 @@ onMounted(() => {
 .info-label {
   color: var(--app-faint);
   flex-shrink: 0;
+}
+
+.info-row > :last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: end;
 }
 </style>

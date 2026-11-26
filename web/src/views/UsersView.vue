@@ -1,0 +1,155 @@
+<template>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">用户管理</h1>
+      <div class="page-subtitle">为普通用户设置只读或读写权限，并选择允许访问的工作空间。</div>
+    </div>
+    <v-btn color="primary" prepend-icon="mdi-account-plus-outline" :disabled="loading || !!error" @click="open('create')">新建用户</v-btn>
+  </div>
+
+  <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">
+    {{ error }} <v-btn variant="text" @click="load">重试</v-btn>
+  </v-alert>
+  <v-progress-linear v-if="loading" indeterminate color="primary" />
+  <v-card v-else class="surface-card">
+    <v-card-text v-if="users.length === 0">还没有普通用户。</v-card-text>
+    <v-list v-else lines="two" class="bg-transparent">
+      <v-list-item v-for="user in users" :key="user.username" :title="user.username"
+        :subtitle="`${user.enabled ? '已启用' : '已停用'} · ${user.canWrite ? '读写' : '只读'}`">
+        <div class="text-caption text-medium-emphasis break-anywhere">
+          {{ user.workspaceIds.length ? `工作空间：${user.workspaceIds.join('、')}` : '未授权工作空间' }}
+        </div>
+        <template #append>
+          <v-menu>
+            <template #activator="{ props }">
+              <v-btn v-bind="props" icon="mdi-dots-vertical" variant="text" :aria-label="`${user.username} 的操作`" />
+            </template>
+            <v-list>
+              <v-list-item title="编辑权限" @click="open('grants', user)" />
+              <v-list-item title="重置密码" @click="open('password', user)" />
+              <v-list-item :title="user.enabled ? '停用账号' : '启用账号'" @click="open('toggle', user)" />
+              <v-list-item title="删除账号" @click="open('remove', user)" />
+            </v-list>
+          </v-menu>
+        </template>
+      </v-list-item>
+    </v-list>
+  </v-card>
+
+  <v-dialog :model-value="!!operation" max-width="480" :persistent="busy"
+    @update:model-value="value => { if (!value) close() }">
+    <v-card>
+      <v-form @submit.prevent="save">
+        <v-card-title>{{ title }}</v-card-title>
+        <v-card-text>
+          <v-alert v-if="dialogError" type="error" variant="tonal" class="mb-4" role="alert">{{ dialogError }}</v-alert>
+          <v-text-field v-if="operation === 'create'" v-model="username" label="用户名" autocomplete="off"
+            required maxlength="64" variant="outlined" />
+          <p v-if="target" class="mb-3 break-anywhere">用户：{{ target.username }}</p>
+          <v-text-field v-if="operation === 'create' || operation === 'password'" v-model="password" label="新密码"
+            type="password" autocomplete="new-password" required maxlength="256" variant="outlined"
+             hint="12–256 字节" persistent-hint />
+          <template v-if="operation === 'create' || operation === 'grants'">
+            <v-select v-model="canWrite" label="权限" :items="roles" variant="outlined" class="mt-4" />
+            <v-select v-model="workspaceIds" :items="availableIds" label="授权工作空间" multiple chips
+              closable-chips variant="outlined" hint="未选择空间时，该账号不能访问任何空间。" persistent-hint />
+            <p v-if="canWrite" class="text-caption mt-3">读写用户可修改任务和脚本，并在执行节点运行命令。请仅授予可信人员。</p>
+            <p v-if="operation === 'grants'" class="text-caption mt-2">保存后，该用户需要重新登录。</p>
+          </template>
+          <p v-if="operation === 'remove'">删除后无法恢复，该用户的已登录会话也会失效。</p>
+          <p v-if="operation === 'toggle' && target?.enabled">停用后，此用户无法登录，已有会话也会失效。</p>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn :disabled="busy" @click="close">取消</v-btn>
+          <v-btn type="submit" :color="operation === 'remove' ? 'error' : 'primary'" :loading="busy">确认</v-btn>
+        </v-card-actions>
+      </v-form>
+    </v-card>
+  </v-dialog>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+
+import { usersApi } from '@/api/auth'
+import { globalApi } from '@/api/client'
+import type { ConsoleUser, WorkspaceCatalog } from '@/types'
+
+type Operation = 'create' | 'grants' | 'password' | 'toggle' | 'remove'
+const users = ref<ConsoleUser[]>([])
+const loading = ref(true)
+const error = ref('')
+const operation = ref<Operation | null>(null)
+const target = ref<ConsoleUser>()
+const username = ref('')
+const password = ref('')
+const canWrite = ref(false)
+const workspaceIds = ref<string[]>([])
+const availableIds = ref<string[]>([])
+const roles = [{ title: '只读', value: false }, { title: '读写', value: true }]
+const dialogError = ref('')
+const busy = ref(false)
+
+const title = computed(() => {
+  if (operation.value === 'create') return '新建用户'
+  if (operation.value === 'grants') return '编辑权限'
+  if (operation.value === 'password') return '重置密码'
+  if (operation.value === 'remove') return '删除账号'
+  return target.value?.enabled ? '停用账号' : '启用账号'
+})
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    const [list, catalog] = await Promise.all([usersApi.list(), globalApi.get<WorkspaceCatalog>('/workspaces')])
+    users.value = list
+    availableIds.value = catalog.ids
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '读取用户失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+function open(action: Operation, user?: ConsoleUser) {
+  target.value = user
+  username.value = ''
+  password.value = ''
+  canWrite.value = user?.canWrite ?? false
+  workspaceIds.value = user?.workspaceIds.filter(id => availableIds.value.includes(id)) ?? []
+  dialogError.value = ''
+  operation.value = action
+}
+
+function close() {
+  if (busy.value) return
+  operation.value = null
+  password.value = ''
+}
+
+async function save() {
+  const user = target.value
+  if (busy.value || !operation.value || (operation.value !== 'create' && !user)) return
+  busy.value = true
+  dialogError.value = ''
+  try {
+    const grants = { canWrite: canWrite.value, workspaceIds: workspaceIds.value }
+    if (operation.value === 'create') await usersApi.create(username.value, password.value, grants)
+    else if (user && operation.value === 'grants') await usersApi.update(user.username, grants)
+    else if (user && operation.value === 'password') await usersApi.update(user.username, { password: password.value })
+    else if (user && operation.value === 'toggle') await usersApi.update(user.username, { enabled: !user.enabled })
+    else if (user) await usersApi.remove(user.username)
+    operation.value = null
+    password.value = ''
+    await load()
+  } catch (err) {
+    dialogError.value = err instanceof Error ? err.message : '用户操作失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+onMounted(load)
+</script>

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+argon2 = "0.5"
 axum = { workspace = true }
 cap-std = "3.4"
 cap-fs-ext = "3.4"
@@ -22,6 +23,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
@@ -33,7 +35,6 @@ libc = "0.2"
 
 [dev-dependencies]
 cs-agent = { path = "../cs-agent" }
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

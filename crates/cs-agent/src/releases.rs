@@ -27,11 +27,27 @@ pub async fn install(
     root: &Path,
     commit: &str,
 ) -> anyhow::Result<PathBuf> {
+    install_in(client, server_url, root, commit, None).await
+}
+
+pub async fn install_in(
+    client: &reqwest::Client,
+    server_url: &str,
+    root: &Path,
+    commit: &str,
+    workspace: Option<&str>,
+) -> anyhow::Result<PathBuf> {
     ensure!(
         supported(server_url) && is_hex(commit, 40),
         "invalid release source or version"
     );
-    let endpoint = format!("/api/v1/agent/script-releases/{commit}");
+    let prefix = if let Some(id) = workspace {
+        ensure!(cs_core::api::valid_workspace_id(id), "invalid workspace ID");
+        format!("/api/v1/workspaces/{id}")
+    } else {
+        "/api/v1".into()
+    };
+    let endpoint = format!("{prefix}/agent/script-releases/{commit}");
     let bytes = crate::client::download(client, server_url, &endpoint, 8 * 1024 * 1024).await?;
     let manifest: ReleaseManifest = serde_json::from_slice(&bytes)?;
     validate(&manifest, commit)?;

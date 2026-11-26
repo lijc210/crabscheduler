@@ -1,0 +1,16 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!web/
+!web/package.json
+!web/package-lock.json
+!web/index.html
+!web/env.d.ts
+!web/tsconfig.json
+!web/vite.config.ts
+!web/src/
+!web/src/**
+**/.env
+**/.env.*

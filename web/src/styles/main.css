@@ -65,6 +65,7 @@ body {
 }
 
 .page-title {
+  margin: 0;
   font-size: 1.35rem;
   font-weight: 700;
   letter-spacing: 0.01em;
@@ -87,6 +88,11 @@ body {
 
 .hover-row:hover {
   background: var(--app-hover);
+}
+
+.hover-row:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
 }
 
 .code-block {
@@ -131,6 +137,7 @@ body {
 
 .stat-icon {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   width: 42px;
@@ -154,6 +161,130 @@ body {
 .section-title {
   font-size: 0.95rem;
   font-weight: 600;
+}
+
+.break-anywhere {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.responsive-table .v-table__wrapper {
+  min-width: 0;
+}
+
+.responsive-table .mobile-run-action {
+  display: none;
+}
+
+@media (max-width: 959.98px) {
+  .responsive-table > .v-table__wrapper > table,
+  .responsive-table tbody {
+    display: block;
+  }
+
+  /* Keep column headers available to assistive technology. */
+  .responsive-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .responsive-table > .v-table__wrapper > table > tbody > tr {
+    display: block;
+    padding: 10px 14px;
+  }
+
+  .responsive-table tbody > tr + tr {
+    border-top: 1px solid var(--app-border);
+  }
+
+  .responsive-table > .v-table__wrapper > table > tbody > tr[role='row'] > td {
+    display: block;
+    height: auto;
+    max-width: none;
+    padding: 4px 0;
+    border: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .responsive-table > .v-table__wrapper > table > tbody > tr > td[data-label] {
+    display: grid;
+    grid-template-columns: minmax(0, 7.25rem) minmax(0, 1fr);
+    align-items: start;
+    gap: 8px;
+  }
+
+  .responsive-table td[data-label]::before {
+    content: attr(data-label);
+    content: attr(data-label) / "";
+    color: var(--app-muted);
+    font-family: Roboto, sans-serif;
+    font-size: 0.78rem;
+  }
+
+  .responsive-table td[data-label] > .v-chip {
+    justify-self: start;
+  }
+
+  .app-content .v-btn:not(.v-btn--size-x-small),
+  .v-dialog .v-card-actions .v-btn {
+    min-height: 48px;
+  }
+
+  .app-content .v-btn--icon {
+    min-width: 48px;
+  }
+
+  .responsive-table .v-switch {
+    margin-block: -6px;
+  }
+
+  .responsive-table .mobile-run-action {
+    display: grid;
+    width: fit-content;
+  }
+}
+
+@media (max-width: 599.98px) {
+  .page-header {
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  .v-dialog:not(.v-dialog--fullscreen) > .v-overlay__content {
+    width: calc(100% - 16px);
+    max-width: calc(100% - 16px);
+    max-height: calc(100% - 16px);
+    margin: 8px;
+  }
+
+  .app-content .v-card-actions,
+  .v-dialog .v-card-actions {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .v-dialog .v-card-title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .v-dialog--fullscreen > .v-overlay__content > .v-card > .v-card-actions {
+    border-top: 1px solid var(--app-border);
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+
+  /* iOS zooms focused inputs when their font is smaller than 16px. */
+  .app-content .v-field input,
+  .app-content .v-field textarea,
+  .v-dialog .v-field input,
+  .v-dialog .v-field textarea {
+    font-size: 16px;
+  }
 }
 
 a {

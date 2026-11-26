@@ -1,13 +1,10 @@
 <template>
   <div class="page-header">
     <div>
-      <div class="page-title">任务管理</div>
+      <h1 class="page-title">任务管理</h1>
       <div class="page-subtitle">定义调度规则与执行命令，任务由在线节点认领执行</div>
     </div>
-    <div class="d-flex ga-2">
-      <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="load">
-        刷新
-      </v-btn>
+    <div v-if="canWriteWorkspace" class="d-flex ga-2">
       <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreate">
         新建任务
       </v-btn>
@@ -26,7 +23,7 @@
   </v-alert>
 
   <v-card class="surface-card">
-    <v-table density="comfortable" hover>
+    <ResponsiveTable label="任务列表">
       <thead>
         <tr>
           <th class="text-left">任务</th>
@@ -37,9 +34,9 @@
           <th class="text-right">操作</th>
         </tr>
       </thead>
-      <tbody>
-        <tr v-for="job in jobs" :key="job.id">
-          <td style="max-width: 420px">
+      <tbody role="rowgroup">
+        <tr v-for="job in jobs" :key="job.id" role="row">
+          <td role="cell" class="job-name-cell">
             <router-link
               :to="`/jobs/${job.id}`"
               class="text-decoration-none font-weight-medium"
@@ -53,35 +50,38 @@
               {{ job.description }}
             </div>
           </td>
-          <td>
-            <v-chip size="small" variant="tonal" color="secondary" label>
-              {{ scheduleLabel(job.scheduleKind) }}
-            </v-chip>
-            <div class="text-caption text-medium-emphasis mt-1 mono">
-              {{ job.scheduleExpr || '—' }}
+          <td role="cell" data-label="调度">
+            <div>
+              <v-chip size="small" variant="tonal" color="secondary" label>
+                {{ scheduleLabel(job.scheduleKind) }}
+              </v-chip>
+              <div class="text-caption text-medium-emphasis mt-1 mono">
+                {{ job.scheduleExpr || '—' }}
+              </div>
             </div>
           </td>
-          <td>
+          <td role="cell" data-label="启用">
             <v-switch
               :model-value="job.enabled"
               color="primary"
               density="compact"
               hide-details
-              :disabled="pendingId === job.id"
+              :aria-label="`启用任务 ${job.name}`"
+              :disabled="!canWriteWorkspace || pendingId === job.id"
               @update:model-value="(value) => toggleEnabled(job, value === true)"
             />
           </td>
-          <td class="text-medium-emphasis">
-            <template v-if="job.enabled">
+          <td role="cell" data-label="下次运行" class="text-medium-emphasis">
+            <div v-if="job.enabled">
               <div>{{ formatDateTime(job.nextRunAt) }}</div>
               <div class="text-caption">{{ formatRelative(job.nextRunAt) }}</div>
-            </template>
-            <template v-else>已暂停</template>
+            </div>
+            <span v-else>已暂停</span>
           </td>
-          <td class="text-medium-emphasis">
+          <td role="cell" data-label="并发 / 超时" class="text-medium-emphasis">
             {{ job.maxConcurrency }} / {{ job.timeoutSecs }}s
           </td>
-          <td class="text-right">
+          <td role="cell" class="text-right">
             <v-tooltip text="查看任务计划" location="top">
               <template #activator="{ props: tooltipProps }">
                 <v-btn
@@ -94,7 +94,7 @@
                 />
               </template>
             </v-tooltip>
-            <v-tooltip text="立即运行" location="top">
+            <v-tooltip v-if="canWriteWorkspace" text="立即运行" location="top">
               <template #activator="{ props: tooltipProps }">
                 <v-btn
                   v-bind="tooltipProps"
@@ -102,23 +102,25 @@
                   variant="text"
                   size="small"
                   color="primary"
+                  aria-label="立即运行"
                   :loading="pendingId === job.id"
                   @click="trigger(job)"
                 />
               </template>
             </v-tooltip>
-            <v-tooltip text="编辑" location="top">
+            <v-tooltip v-if="canWriteWorkspace" text="编辑" location="top">
               <template #activator="{ props: tooltipProps }">
                 <v-btn
                   v-bind="tooltipProps"
                   icon="mdi-pencil-outline"
                   variant="text"
                   size="small"
+                  aria-label="编辑任务"
                   @click="openEdit(job)"
                 />
               </template>
             </v-tooltip>
-            <v-tooltip text="删除" location="top">
+            <v-tooltip v-if="canWriteWorkspace" text="删除" location="top">
               <template #activator="{ props: tooltipProps }">
                 <v-btn
                   v-bind="tooltipProps"
@@ -126,26 +128,27 @@
                   variant="text"
                   size="small"
                   color="error"
+                  aria-label="删除任务"
                   @click="deleteTarget = job"
                 />
               </template>
             </v-tooltip>
           </td>
         </tr>
-        <tr v-if="!loading && jobs.length === 0">
-          <td colspan="6">
+        <tr v-if="!loading && jobs.length === 0" role="row">
+          <td colspan="6" role="cell">
             <div class="empty-hint">
               <v-icon icon="mdi-calendar-plus" size="40" class="mb-3" />
               <div class="text-subtitle-1 mb-1">还没有任务</div>
-              <div class="mb-4">创建第一个任务，让调度器替你跑起来。</div>
-              <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreate">
+              <div v-if="canWriteWorkspace" class="mb-4">创建第一个任务，让调度器替你跑起来。</div>
+              <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">
                 新建任务
               </v-btn>
             </div>
           </td>
         </tr>
       </tbody>
-    </v-table>
+    </ResponsiveTable>
   </v-card>
 
   <JobFormDialog v-model="formOpen" :job="editingJob" @saved="handleSaved" />
@@ -215,7 +218,9 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 
 import { jobsApi } from '@/api'
+import { canWriteWorkspace } from '@/api/auth'
 import JobFormDialog from '@/components/JobFormDialog.vue'
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import type { JobSchedulePreview, JobView } from '@/types'
 import { formatDateTime, formatRelative, scheduleLabel, scheduleText, scriptLabel } from '@/utils/format'
 
@@ -347,3 +352,16 @@ onMounted(() => {
   void load()
 })
 </script>
+
+<style scoped>
+.job-name-cell {
+  max-width: 420px;
+}
+
+@media (max-width: 959.98px) {
+  .job-name-cell .text-truncate {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}
+</style>

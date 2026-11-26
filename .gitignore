@@ -7,6 +7,7 @@
 *.db
 *.db-shm
 *.db-wal
+*.run-logs/
 
 # Frontend
 web/node_modules
@@ -17,6 +18,8 @@ web/coverage
 # Env / editor / OS
 .env
 .env.local
+.env.server
+.env.agent
 .DS_Store
 .idea
 .vscode/*

@@ -1,18 +1,11 @@
 <template>
   <div class="page-header">
     <div>
-      <div class="page-title">调度总览</div>
-      <div class="page-subtitle">任务、节点与近期执行情况 · 每 5 秒自动刷新</div>
+      <h1 class="page-title">调度总览</h1>
+      <div class="page-subtitle">任务、节点与近期执行情况</div>
     </div>
-    <div class="d-flex ga-2">
-      <v-btn
-        variant="tonal"
-        prepend-icon="mdi-refresh"
-        :loading="loading"
-        @click="load()"
-      >
-        刷新
-      </v-btn>
+    <div class="d-flex align-center flex-wrap ga-2">
+      <RefreshIntervalSelect v-model="refreshSecs" />
       <v-btn color="primary" prepend-icon="mdi-calendar-clock" to="/jobs">
         管理任务
       </v-btn>
@@ -51,16 +44,16 @@
   />
 
   <v-row>
-    <v-col v-for="stat in stats" :key="stat.label" cols="12" sm="6" lg="3">
+    <v-col v-for="stat in stats" :key="stat.label" cols="6" lg="3">
       <v-card class="stat-card">
-        <v-card-text class="pa-5">
-          <div class="d-flex align-start justify-space-between ga-4">
+        <v-card-text class="pa-3 pa-sm-5">
+          <div class="d-flex align-start justify-space-between ga-2 ga-sm-4">
             <div>
               <div class="stat-label mb-2">{{ stat.label }}</div>
               <div class="stat-value">{{ stat.value }}</div>
               <div class="text-caption text-medium-emphasis mt-2">{{ stat.hint }}</div>
             </div>
-            <span class="stat-icon">
+            <span class="stat-icon d-none d-sm-inline-flex">
               <v-icon :icon="stat.icon" :color="stat.color" size="22" />
             </span>
           </div>
@@ -80,7 +73,7 @@
           </v-btn>
         </v-card-title>
 
-        <v-table density="comfortable" hover>
+        <ResponsiveTable label="最近运行">
           <thead>
             <tr>
               <th class="text-left">任务</th>
@@ -90,30 +83,39 @@
               <th class="text-left">入队时间</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             <tr
               v-for="run in recentRuns"
               :key="run.id"
               class="hover-row"
+              role="row"
+              tabindex="0"
               @click="openRun(run)"
+              @keydown.enter.self="openRun(run)"
             >
-              <td>
+              <td role="cell">
                 <div class="font-weight-medium">{{ run.jobName ?? '—' }}</div>
               </td>
-              <td><StatusChip :status="run.status" /></td>
-              <td class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
-              <td class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
-              <td class="text-medium-emphasis">{{ formatRelative(run.queuedAt) }}</td>
+              <td role="cell" data-label="状态"><StatusChip :status="run.status" /></td>
+              <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
+              <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
+              <td role="cell" data-label="入队时间" class="text-medium-emphasis">
+                <div>
+                  {{ formatRelative(run.queuedAt) }}
+                  <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
+                    @click.stop="openRun(run)">查看输出</v-btn>
+                </div>
+              </td>
             </tr>
-            <tr v-if="!loading && recentRuns.length === 0">
-              <td colspan="5">
+            <tr v-if="!loading && recentRuns.length === 0" role="row">
+              <td colspan="5" role="cell">
                 <div class="empty-hint">
                   还没有执行记录。创建任务后，手动触发或等待调度器分发。
                 </div>
               </td>
             </tr>
           </tbody>
-        </v-table>
+        </ResponsiveTable>
       </v-card>
     </v-col>
 
@@ -180,11 +182,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 
 import { dashboardApi, runsApi } from '@/api'
+import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
+import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import type { DashboardSummary, JobRun } from '@/types'
 import { formatDuration, formatRelative, triggerLabel } from '@/utils/format'
 
@@ -195,8 +200,6 @@ const error = ref<string | null>(null)
 
 const selectedRun = ref<JobRun | null>(null)
 const runDialogOpen = ref(false)
-
-let timer: number | undefined
 
 async function load() {
   loading.value = true
@@ -254,14 +257,5 @@ const stats = computed(() => {
   ]
 })
 
-onMounted(() => {
-  void load()
-  timer = window.setInterval(() => {
-    void load()
-  }, 5000)
-})
-
-onUnmounted(() => {
-  if (timer) window.clearInterval(timer)
-})
+const refreshSecs = useAutoRefresh('dashboard', load, () => !loading.value)
 </script>

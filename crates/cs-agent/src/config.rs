@@ -8,6 +8,10 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Clone, Parser)]
 #[command(name = "cs-agent", version, about = "Crabscheduler executor node")]
 pub struct Config {
+    /// Comma-separated workspace IDs. Omit to connect to the server's default workspace.
+    #[arg(long, env = "CS_AGENT_WORKSPACES", value_delimiter = ',')]
+    pub workspaces: Vec<String>,
+
     /// Base URL of the control plane.
     #[arg(long, env = "CS_SERVER_URL", default_value = "http://127.0.0.1:8080")]
     pub server_url: String,
@@ -32,17 +36,17 @@ pub struct Config {
     #[arg(long, env = "CS_AGENT_NAME", default_value_t = default_agent_name())]
     pub name: String,
 
-    /// Comma separated `key=value` pairs, e.g. `env=dev,zone=local`.
+    /// Comma-separated scheduling labels, e.g. `env=dev,zone=local`.
     #[arg(long, env = "CS_AGENT_LABELS", default_value = "")]
     pub labels: String,
 
-    /// Maximum number of concurrent tasks on this node.
-    #[arg(long, env = "CS_AGENT_CAPACITY", default_value_t = 4)]
-    pub capacity: usize,
+    /// Display label shown as-is in the console.
+    #[arg(long, env = "CS_AGENT_LABEL", default_value = "")]
+    pub label: String,
 
-    /// Delay between queue polls, in milliseconds.
-    #[arg(long, env = "CS_AGENT_POLL_INTERVAL_MS", default_value_t = 2000)]
-    pub poll_interval_ms: u64,
+    /// Maximum number of concurrent tasks on this node.
+    #[arg(long, default_value_t = 4)]
+    pub capacity: usize,
 
     /// Tracing filter, e.g. `info` or `debug`.
     #[arg(long, env = "CS_LOG", default_value = "info")]

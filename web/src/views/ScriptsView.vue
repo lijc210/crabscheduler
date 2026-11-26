@@ -1,14 +1,11 @@
 <template>
   <div class="page-header">
     <div>
-      <div class="page-title">脚本管理</div>
-      <div class="page-subtitle">读取并编辑脚本目录下的文件，保存后立即写回磁盘</div>
+      <h1 class="page-title">脚本管理</h1>
+      <div class="page-subtitle">{{ canWriteWorkspace ? '读取并编辑脚本目录下的文件，保存后立即写回磁盘' : '查看脚本目录下的文件' }}</div>
     </div>
     <div class="d-flex flex-wrap ga-2">
-      <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="reload">
-        刷新
-      </v-btn>
-      <v-btn v-if="releaseEnabled" variant="tonal" prepend-icon="mdi-source-commit"
+      <v-btn v-if="canWriteWorkspace && releaseEnabled" variant="tonal" prepend-icon="mdi-source-commit"
         :color="dirty || changedPaths.length ? 'warning' : undefined" :disabled="saving || creating" @click="openCommit">
         提交版本
         <v-chip v-if="dirty || changedPaths.length" class="ms-2" size="x-small" color="warning" variant="flat">
@@ -16,12 +13,12 @@
         </v-chip>
       </v-btn>
       <v-btn v-if="releaseEnabled" variant="tonal" prepend-icon="mdi-source-branch" @click="openVersions()">
-        版本与发布
+        {{ canWriteWorkspace ? '版本与发布' : '版本历史' }}
       </v-btn>
-      <v-btn variant="tonal" prepend-icon="mdi-folder-plus-outline" @click="openCreate('directory')">
+      <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-folder-plus-outline" @click="openCreate('directory')">
         新建目录
       </v-btn>
-      <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreate('script')">新建脚本</v-btn>
+      <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate('script')">新建脚本</v-btn>
     </div>
   </div>
 
@@ -43,49 +40,55 @@
           <span class="section-title">脚本目录</span>
           <v-spacer />
           <v-chip size="x-small" variant="tonal" color="secondary">{{ scripts.length }}</v-chip>
+          <v-btn v-if="compact && activeName" size="small" variant="text" aria-controls="script-directory"
+            :aria-expanded="directoryOpen" :append-icon="directoryOpen ? 'mdi-chevron-up' : 'mdi-chevron-down'"
+            :aria-label="directoryOpen ? '收起脚本目录' : '展开脚本目录'"
+            @click="directoryOpen = !directoryOpen">{{ directoryOpen ? '收起' : '展开' }}</v-btn>
         </v-card-title>
-        <div class="dir-path px-4 pb-3 mono text-caption">{{ dir || '尚未配置脚本目录' }}</div>
-        <v-divider />
+        <div v-show="!compact || !activeName || directoryOpen" id="script-directory">
+          <div class="dir-path px-4 pb-3 mono text-caption">{{ dir || '尚未配置脚本目录' }}</div>
+          <v-divider />
 
-        <v-progress-linear v-if="loading" indeterminate color="primary" height="2" />
+          <v-progress-linear v-if="loading" indeterminate color="primary" height="2" />
 
-        <v-list v-if="visibleEntries.length" nav density="compact" class="py-1" role="group" aria-label="脚本文件与目录">
-          <v-list-item
-            v-for="entry in visibleEntries"
-            :key="entry.name"
-            tag="button"
-            type="button"
-            role="button"
-            link
-            class="w-100 text-left"
-            :aria-label="baseName(entry.name)"
-            :active="entry.script ? entry.name === activeName : entry.name === currentDirectory"
-            :aria-expanded="entry.script ? undefined : expanded.has(entry.name)"
-            :style="{ paddingInlineStart: `${8 + entry.depth * 12}px` }"
-            color="primary"
-            @click="entry.script ? selectScript(entry.name) : toggleDirectory(entry.name)"
-          >
-            <template #prepend>
-              <v-icon
-                v-if="!entry.script"
-                :icon="expanded.has(entry.name) ? 'mdi-chevron-down' : 'mdi-chevron-right'"
-                size="16"
-              />
-              <v-icon
-                :icon="entry.script ? 'mdi-file-code-outline'
-                  : expanded.has(entry.name) ? 'mdi-folder-open-outline' : 'mdi-folder-outline'"
-                size="18"
-              />
-            </template>
-            <v-list-item-title class="mono" :title="entry.name">{{ baseName(entry.name) }}</v-list-item-title>
-            <v-list-item-subtitle v-if="entry.script">
-              {{ formatBytes(entry.script.size) }} · {{ formatRelative(entry.script.modifiedAt) }}
-            </v-list-item-subtitle>
-          </v-list-item>
-        </v-list>
+          <v-list v-if="visibleEntries.length" nav density="compact" class="py-1 script-tree" role="group" aria-label="脚本文件与目录">
+            <v-list-item
+              v-for="entry in visibleEntries"
+              :key="entry.name"
+              tag="button"
+              type="button"
+              role="button"
+              link
+              class="w-100 text-left"
+              :aria-label="baseName(entry.name)"
+              :active="entry.script ? entry.name === activeName : entry.name === currentDirectory"
+              :aria-expanded="entry.script ? undefined : expanded.has(entry.name)"
+              :style="{ paddingInlineStart: `min(${8 + entry.depth * 12}px, 32%)` }"
+              color="primary"
+              @click="entry.script ? selectScript(entry.name) : toggleDirectory(entry.name)"
+            >
+              <template #prepend>
+                <v-icon
+                  v-if="!entry.script"
+                  :icon="expanded.has(entry.name) ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+                  size="16"
+                />
+                <v-icon
+                  :icon="entry.script ? 'mdi-file-code-outline'
+                    : expanded.has(entry.name) ? 'mdi-folder-open-outline' : 'mdi-folder-outline'"
+                  size="18"
+                />
+              </template>
+              <v-list-item-title class="mono" :title="entry.name">{{ baseName(entry.name) }}</v-list-item-title>
+              <v-list-item-subtitle v-if="entry.script">
+                {{ formatBytes(entry.script.size) }} · {{ formatRelative(entry.script.modifiedAt) }}
+              </v-list-item-subtitle>
+            </v-list-item>
+          </v-list>
 
-        <div v-else class="empty-hint text-caption">
-          {{ loading ? '正在读取脚本目录…' : '这里还没有文件，点击「新建目录」或「新建脚本」开始。' }}
+          <div v-else class="empty-hint text-caption">
+            {{ loading ? '正在读取脚本目录…' : '这里还没有文件。' }}
+          </div>
         </div>
       </v-card>
     </v-col>
@@ -93,9 +96,9 @@
     <v-col cols="12" md="8" lg="9">
       <v-card class="surface-card editor-card">
         <template v-if="activeName">
-          <v-card-title class="px-5 pt-4 d-flex align-center flex-wrap ga-2">
+          <v-card-title class="px-4 px-sm-5 pt-4 d-flex align-center flex-wrap ga-2 text-wrap">
             <v-icon icon="mdi-file-code-outline" size="18" />
-            <span class="mono">{{ activeName }}</span>
+            <span ref="editorHeading" tabindex="-1" class="mono break-anywhere editor-heading">{{ activeName }}</span>
             <v-chip v-if="dirty" size="x-small" color="warning" variant="tonal">未保存</v-chip>
             <v-btn v-if="releaseEnabled" size="small" variant="text" @click="openVersions(activeName)">脚本版本</v-btn>
             <v-spacer />
@@ -104,19 +107,23 @@
             </span>
           </v-card-title>
 
-          <v-card-text class="px-5 pt-2 pb-0" @keydown="handleKeydown">
+          <v-card-text class="px-4 px-sm-5 pt-2" @keydown="canWriteWorkspace && handleKeydown($event)">
             <v-textarea
               v-model="content"
+              :readonly="!canWriteWorkspace"
               class="script-editor mono"
               variant="outlined"
-              rows="20"
+              :rows="compact ? 12 : 20"
               no-resize
               hide-details
               spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              aria-label="脚本内容"
             />
           </v-card-text>
 
-          <v-card-actions class="px-5 py-4">
+          <v-card-actions v-if="canWriteWorkspace" class="px-5 py-4">
             <v-btn variant="text" prepend-icon="mdi-undo" :disabled="!dirty" @click="resetContent">
               还原
             </v-btn>
@@ -138,8 +145,8 @@
 
         <div v-else class="empty-editor">
           <v-icon icon="mdi-file-document-edit-outline" size="44" class="mb-3 text-medium-emphasis" />
-          <div class="text-medium-emphasis">从左侧选择一个脚本开始编辑</div>
-          <div class="text-caption text-medium-emphasis mt-1">
+          <div class="text-medium-emphasis">从脚本目录选择一个文件{{ canWriteWorkspace ? '开始编辑' : '查看内容' }}</div>
+          <div v-if="canWriteWorkspace" class="text-caption text-medium-emphasis mt-1">
             可新建目录整理脚本，也可以直接在根目录新建脚本。
           </div>
         </div>
@@ -227,14 +234,19 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useDisplay } from 'vuetify'
 
 import { scriptsApi } from '@/api'
+import { canWriteWorkspace } from '@/api/auth'
 import ScriptReleaseDialog from '@/components/ScriptReleaseDialog.vue'
 import type { ScriptChanges, ScriptSummary, ScriptVersionSource } from '@/types'
 import { formatBytes, formatDateTime, formatRelative } from '@/utils/format'
 import { scriptChangeLabels } from '@/utils/scriptVersions'
 
 const scripts = ref<ScriptSummary[]>([])
+const { smAndDown: compact } = useDisplay()
+const directoryOpen = ref(false)
+const editorHeading = ref<HTMLElement | null>(null)
 const directories = ref<string[]>([])
 const expanded = ref(new Set<string>())
 const currentDirectory = ref('')
@@ -419,13 +431,6 @@ async function loadList(): Promise<void> {
   }
 }
 
-async function reload(): Promise<void> {
-  await loadList()
-  if (activeName.value && !scripts.value.some((s) => s.name === activeName.value)) {
-    error.value = `脚本 ${activeName.value} 已不在目录中`
-  }
-}
-
 async function loadScript(name: string): Promise<void> {
   error.value = null
   try {
@@ -442,8 +447,22 @@ async function loadScript(name: string): Promise<void> {
 }
 
 function selectScript(name: string): void {
-  if (name === activeName.value) return
-  withUnsavedGuard(() => loadScript(name))
+  if (name === activeName.value) {
+    void showMobileEditor()
+    return
+  }
+  withUnsavedGuard(async () => {
+    await loadScript(name)
+    if (activeName.value === name) await showMobileEditor()
+  })
+}
+
+async function showMobileEditor() {
+  if (!compact.value) return
+  directoryOpen.value = false
+  await nextTick()
+  editorHeading.value?.focus({ preventScroll: true })
+  editorHeading.value?.scrollIntoView({ block: 'start' })
 }
 
 function withUnsavedGuard(action: () => void | Promise<void>): void {
@@ -528,6 +547,7 @@ async function createEntry(): Promise<void> {
       await loadList()
       currentDirectory.value = created.name
       expandPath(parentPath(created.name))
+      directoryOpen.value = true
       savedMessage.value = `已创建目录 ${created.name}`
     } else {
       const detail = await scriptsApi.create(path)
@@ -538,6 +558,7 @@ async function createEntry(): Promise<void> {
       await loadList()
       currentDirectory.value = parentPath(detail.name)
       expandPath(currentDirectory.value)
+      directoryOpen.value = false
       savedMessage.value = `已创建脚本 ${detail.name}`
     }
     createOpen.value = false
@@ -624,5 +645,25 @@ onBeforeUnmount(() => {
   min-height: 420px;
   padding: 40px 20px;
   text-align: center;
+}
+
+.editor-heading {
+  scroll-margin-top: 68px;
+}
+
+@media (max-width: 959.98px) {
+  .script-tree {
+    max-height: min(44vh, 24rem);
+    overflow: auto;
+  }
+
+  .script-tree :deep(.v-list-item) {
+    min-height: 48px;
+  }
+
+  .empty-editor {
+    min-height: 180px;
+    padding-block: 24px;
+  }
 }
 </style>

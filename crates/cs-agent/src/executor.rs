@@ -1,21 +1,27 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use cs_core::api::{TaskAssignment, TaskResultRequest};
+use cs_core::api::{
+    LogCapturePolicy, TaskAssignment, TaskResultRequest, MAX_AGENT_BATCH_RESULT_BYTES,
+    MAX_LOG_CAPTURE_LINES, MAX_LOG_STREAM_KIB,
+};
 use cs_core::model::RunStatus;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
-/// Upper bound for each captured stream so a noisy job cannot exhaust memory.
-const MAX_STREAM_BYTES: usize = 256 * 1024;
+// Both streams of one run must fit in a single batch, even with many escaped
+// characters. Leave room for result metadata and truncation markers.
+const MAX_STREAM_WIRE_BYTES: usize = (MAX_AGENT_BATCH_RESULT_BYTES - 64 * 1024) / 2;
 
 /// Execute one assignment and translate the outcome into a result payload.
 pub async fn execute(
     agent_id: Uuid,
     task: &TaskAssignment,
     release: Option<&Path>,
+    log_capture: LogCapturePolicy,
 ) -> TaskResultRequest {
     let started = Instant::now();
     let timeout = Duration::from_secs(task.timeout_secs.clamp(1, 86_400) as u64);
@@ -41,6 +47,8 @@ pub async fn execute(
     };
     command
         .env_remove("CS_AGENT_TOKEN")
+        .env_remove("CS_ADMIN_USERNAME")
+        .env_remove("CS_ADMIN_PASSWORD")
         .env_remove("CS_SCRIPT_PUBLISH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -61,8 +69,8 @@ pub async fn execute(
         }
     };
 
-    let stdout_task = tokio::spawn(read_stream(child.stdout.take()));
-    let stderr_task = tokio::spawn(read_stream(child.stderr.take()));
+    let stdout_task = tokio::spawn(read_stream(child.stdout.take(), log_capture));
+    let stderr_task = tokio::spawn(read_stream(child.stderr.take(), log_capture));
 
     let (status, exit_code, error) = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) if status.success() => (RunStatus::Succeeded, status.code(), None),
@@ -104,7 +112,8 @@ pub async fn execute(
         agent_id,
         status,
         exit_code,
-        output: Some(combine_output(stdout, stderr)),
+        output: (!stdout.is_empty()).then_some(stdout),
+        stderr: (!stderr.is_empty()).then_some(stderr),
         error,
         duration_ms: Some(duration_ms),
     }
@@ -126,55 +135,190 @@ fn build_command(script: &str) -> Command {
     }
 }
 
-/// Drain a pipe completely, keeping at most [`MAX_STREAM_BYTES`] of it.
+/// Drain a pipe completely, retaining only the configured head, tail and bytes.
 ///
 /// Draining matters: if we stopped reading a full pipe the child would block
 /// and never hit its timeout.
-async fn read_stream<R>(reader: Option<R>) -> String
+async fn read_stream<R>(reader: Option<R>, policy: LogCapturePolicy) -> String
 where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin,
 {
     let Some(mut reader) = reader else {
         return String::new();
     };
 
-    let mut collected = Vec::with_capacity(8 * 1024);
-    let mut truncated = false;
+    let mut capture = StreamCapture::new(
+        policy,
+        policy.max_stream_kib.clamp(1, MAX_LOG_STREAM_KIB) as usize * 1024,
+    );
     let mut chunk = [0u8; 8 * 1024];
 
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(read) => {
-                let remaining = MAX_STREAM_BYTES.saturating_sub(collected.len());
-                if remaining == 0 {
-                    truncated = true;
-                    continue;
-                }
-                let keep = read.min(remaining);
-                collected.extend_from_slice(&chunk[..keep]);
-                if keep < read {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
+    while let Ok(read) = reader.read(&mut chunk).await {
+        if read == 0 {
+            break;
+        }
+        capture.push(&chunk[..read]);
+    }
+    capture.finish()
+}
+
+struct StreamCapture {
+    head_limit: usize,
+    tail_limit: usize,
+    head_bytes: usize,
+    tail_bytes: usize,
+    head: Vec<u8>,
+    head_lines: u64,
+    tail: VecDeque<Vec<u8>>,
+    tail_size: usize,
+    line: VecDeque<u8>,
+    pending: bool,
+    lines: u64,
+    bytes_truncated: bool,
+}
+
+impl StreamCapture {
+    fn new(policy: LogCapturePolicy, bytes: usize) -> Self {
+        let head_limit = policy.head_lines.min(MAX_LOG_CAPTURE_LINES) as usize;
+        let tail_limit = policy.tail_lines.min(MAX_LOG_CAPTURE_LINES) as usize;
+        let head_bytes = match (head_limit, tail_limit) {
+            (0, _) => 0,
+            (_, 0) => bytes,
+            _ => bytes / 2,
+        };
+        Self {
+            head_limit,
+            tail_limit,
+            head_bytes,
+            tail_bytes: bytes - head_bytes,
+            head: Vec::new(),
+            head_lines: 0,
+            tail: VecDeque::new(),
+            tail_size: 0,
+            line: VecDeque::new(),
+            pending: false,
+            lines: 0,
+            bytes_truncated: false,
         }
     }
 
-    let mut text = String::from_utf8_lossy(&collected).into_owned();
-    if truncated {
-        text.push_str("\n… [output truncated]");
+    fn push(&mut self, bytes: &[u8]) {
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            self.pending = true;
+            if self.lines < self.head_limit as u64 {
+                let room = self.head_bytes - self.head.len() - self.line.len();
+                let keep = part.len().min(room);
+                self.line.extend(&part[..keep]);
+                self.bytes_truncated |= keep < part.len();
+            } else if self.tail_limit > 0 {
+                let part_len = part.len().min(self.tail_bytes);
+                let discard = (self.line.len() + part_len).saturating_sub(self.tail_bytes);
+                self.line.drain(..discard);
+                self.line.extend(&part[part.len() - part_len..]);
+                self.bytes_truncated |= discard > 0 || part_len < part.len();
+            }
+            if part.ends_with(b"\n") {
+                self.end_line();
+            }
+        }
     }
-    text
+
+    fn end_line(&mut self) {
+        if self.lines < self.head_limit as u64 {
+            if !self.line.is_empty() {
+                self.head_lines += 1;
+                self.head.extend(self.line.drain(..));
+            }
+        } else if !self.line.is_empty() {
+            let size = self.line.len();
+            if self.tail.len() == self.tail_limit {
+                self.tail_size -= self.tail.pop_front().expect("tail is full").len();
+            }
+            while self.tail_size + size > self.tail_bytes {
+                self.tail_size -= self
+                    .tail
+                    .pop_front()
+                    .expect("tail exceeds byte budget")
+                    .len();
+                self.bytes_truncated = true;
+            }
+            self.tail.push_back(std::mem::take(&mut self.line).into());
+            self.tail_size += size;
+        }
+        self.lines += 1;
+        self.pending = false;
+    }
+
+    fn finish(mut self) -> String {
+        if self.head_limit == 0 && self.tail_limit == 0 {
+            return String::new();
+        }
+        if self.pending {
+            self.end_line();
+        }
+        let tail: Vec<u8> = self.tail.iter().flatten().copied().collect();
+        let head = String::from_utf8_lossy(&self.head);
+        let tail = String::from_utf8_lossy(&tail);
+        let (head, tail, wire_truncated) = fit_wire_budget(&head, &tail, MAX_STREAM_WIRE_BYTES);
+        let mut text = head.to_owned();
+        let omitted = self.lines - self.head_lines - self.tail.len() as u64;
+        if omitted > 0 {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("… [省略 {omitted} 行]\n"));
+        }
+        if !tail.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(tail);
+        if self.bytes_truncated {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("… [达到字节上限，部分内容已截断]");
+        }
+        if wire_truncated {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("… [达到回传大小上限，部分内容已截断]");
+        }
+        text
+    }
 }
 
-fn combine_output(stdout: String, stderr: String) -> String {
-    match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => stdout,
-        (true, false) => stderr,
-        (false, false) => format!("{stdout}\n[stderr]\n{stderr}"),
+fn json_char_bytes(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => ch.len_utf8(),
     }
+}
+
+fn fit_wire_budget<'a>(head: &'a str, tail: &'a str, limit: usize) -> (&'a str, &'a str, bool) {
+    if head.len() + tail.len() <= limit / 6 {
+        return (head, tail, false);
+    }
+    let head_size = head.chars().map(json_char_bytes).sum::<usize>();
+    let tail_size = tail.chars().map(json_char_bytes).sum::<usize>();
+    if head_size + tail_size <= limit {
+        return (head, tail, false);
+    }
+    let mut head_room = head_size.min(limit / 2);
+    let tail_room = tail_size.min(limit - head_room);
+    head_room = limit - tail_room;
+    let edge_bytes = |chars: &mut dyn Iterator<Item = char>, mut room: usize| {
+        chars
+            .map_while(|ch| {
+                room = room.checked_sub(json_char_bytes(ch))?;
+                Some(ch.len_utf8())
+            })
+            .sum::<usize>()
+    };
+    let prefix_end = edge_bytes(&mut head.chars(), head_room);
+    let suffix_start = tail.len() - edge_bytes(&mut tail.chars().rev(), tail_room);
+    (&head[..prefix_end], &tail[suffix_start..], true)
 }
 
 fn failure(
@@ -189,7 +333,173 @@ fn failure(
         status: RunStatus::Failed,
         exit_code: None,
         output: None,
+        stderr: None,
         error: Some(error),
         duration_ms: Some(started.elapsed().as_millis() as i64),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture(policy: LogCapturePolicy, bytes: usize, chunks: &[&[u8]]) -> String {
+        let mut capture = StreamCapture::new(policy, bytes);
+        for chunk in chunks {
+            capture.push(chunk);
+        }
+        capture.finish()
+    }
+
+    #[test]
+    fn head_and_tail_do_not_overlap_and_keep_incomplete_final_line() {
+        let policy = LogCapturePolicy {
+            head_lines: 1,
+            tail_lines: 2,
+            ..LogCapturePolicy::default()
+        };
+        assert_eq!(capture(policy, 1024, &[b"A\nB\nC"]), "A\nB\nC");
+        assert_eq!(
+            capture(policy, 1024, &[b"A\r", b"\n\nC\n", b"D"]),
+            "A\r\n… [省略 1 行]\nC\nD"
+        );
+    }
+
+    #[test]
+    fn supports_disabling_either_end_and_keeps_both_ends_of_large_output() {
+        let disabled = LogCapturePolicy {
+            head_lines: 0,
+            tail_lines: 0,
+            ..LogCapturePolicy::default()
+        };
+        assert_eq!(capture(disabled, 64, &[b"line\n"]), "");
+        let tail_only = LogCapturePolicy {
+            tail_lines: 1,
+            ..disabled
+        };
+        assert_eq!(
+            capture(tail_only, 64, &[b"first\nlast"]),
+            "… [省略 1 行]\nlast"
+        );
+        let head_only = LogCapturePolicy {
+            head_lines: 1,
+            ..disabled
+        };
+        assert_eq!(
+            capture(head_only, 64, &[b"first\nlast"]),
+            "first\n… [省略 1 行]\n"
+        );
+        let long = capture(
+            LogCapturePolicy {
+                head_lines: 1,
+                tail_lines: 1,
+                ..LogCapturePolicy::default()
+            },
+            16,
+            &[
+                b"head01234567890\n",
+                b"abcdefghijklmnopqrstuvwxyz",
+                b"TAIL!\n",
+            ],
+        );
+        assert!(long.starts_with("head0123\n"));
+        assert!(long.contains("TAIL!\n… [达到字节上限"));
+    }
+
+    #[tokio::test]
+    async fn stream_limit_defaults_to_256_kib_and_accepts_ten_mib() {
+        let max_bytes = 10 * 1024 * 1024;
+        let log = "a".repeat(max_bytes + 100);
+        let policy = LogCapturePolicy {
+            tail_lines: 0,
+            ..LogCapturePolicy::default()
+        };
+        let output = read_stream(Some(log.as_bytes()), policy).await;
+        assert_eq!(output.lines().next().unwrap().len(), 256 * 1024);
+        let full = read_stream(
+            Some(log.as_bytes()),
+            LogCapturePolicy {
+                max_stream_kib: 10240,
+                ..policy
+            },
+        )
+        .await;
+        assert_eq!(full.lines().next().unwrap().len(), max_bytes);
+        assert!(!full.contains("达到回传大小上限"));
+        let data = serde_json::to_vec(&[&full, &full]).unwrap();
+        assert!(data.len() < MAX_AGENT_BATCH_RESULT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn escape_heavy_streams_still_fit_in_a_single_result() {
+        let log = format!(
+            "head{}\ntail{}end",
+            "\0".repeat(2_100_000),
+            "\0".repeat(2_100_000)
+        );
+        let policy = LogCapturePolicy {
+            head_lines: 1,
+            tail_lines: 1,
+            max_stream_kib: MAX_LOG_STREAM_KIB,
+        };
+        let output = read_stream(Some(log.as_bytes()), policy).await;
+        assert!(output.starts_with("head"));
+        assert!(output.contains("end\n… [达到回传大小上限"));
+        let data = serde_json::to_vec(&[&output, &output]).unwrap();
+        assert!(data.len() < MAX_AGENT_BATCH_RESULT_BYTES - 1024);
+    }
+
+    #[tokio::test]
+    async fn each_stream_captures_its_own_default_head_and_tail() {
+        let source = |stream| {
+            (1..=1200)
+                .map(|line| format!("{stream}:{line}\n"))
+                .collect::<String>()
+        };
+        let (stdout, stderr) = (source("out"), source("err"));
+        let policy = LogCapturePolicy::default();
+        let (out, err) = tokio::join!(
+            read_stream(Some(stdout.as_bytes()), policy),
+            read_stream(Some(stderr.as_bytes()), policy)
+        );
+        for (text, stream) in [(out, "out"), (err, "err")] {
+            let lines = text.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), 1101);
+            assert_eq!(lines[99], format!("{stream}:100"));
+            assert_eq!(lines[100], "… [省略 100 行]");
+            assert_eq!(lines[101], format!("{stream}:201"));
+            assert_eq!(lines[1100], format!("{stream}:1200"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn execution_returns_distinct_streams_and_failure_diagnostic() {
+        let task = TaskAssignment {
+            run_id: Uuid::new_v4(),
+            job_id: Uuid::new_v4(),
+            job_name: "test".into(),
+            command: "printf 'a1\\na2\\na3\\n'; printf 'b1\\nb2\\nb3\\n' >&2; exit 5".into(),
+            working_dir: None,
+            timeout_secs: 5,
+            labels: Default::default(),
+            released_script: None,
+        };
+        let result = execute(
+            Uuid::new_v4(),
+            &task,
+            None,
+            LogCapturePolicy {
+                head_lines: 1,
+                tail_lines: 1,
+                ..LogCapturePolicy::default()
+            },
+        )
+        .await;
+        assert_eq!(result.output.as_deref(), Some("a1\n… [省略 1 行]\na3\n"));
+        assert_eq!(result.stderr.as_deref(), Some("b1\n… [省略 1 行]\nb3\n"));
+        assert_eq!(result.status, RunStatus::Failed);
+        assert_eq!(result.exit_code, Some(5));
+        assert!(result.error.is_some());
     }
 }

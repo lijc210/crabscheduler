@@ -10,9 +10,16 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod common;
+
+async fn console_app(state: AppState) -> Router {
+    let auth = common::auth(&state.store).await;
+    common::authenticated(http::router(state, auth)).await
+}
+
 const TOKEN: &str = "isolated-script-version-test";
 
-fn application(store: &Store, root: &Path, blobs: &Path) -> AppState {
+async fn application(store: &Store, root: &Path, blobs: &Path) -> AppState {
     let config = Config {
         bind: "127.0.0.1:0".into(),
         database_url: "sqlite::memory:".into(),
@@ -22,10 +29,18 @@ fn application(store: &Store, root: &Path, blobs: &Path) -> AppState {
         script_release_enabled: true,
         script_release_dir: blobs.into(),
         agent_lease_secs: 120,
-        agent_offline_secs: 90,
         log: "info".into(),
     };
-    AppState::new(store.clone(), config, Some(root.canonicalize().unwrap())).unwrap()
+    let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
+        .await
+        .unwrap();
+    AppState::new(
+        store.clone(),
+        config,
+        Some(root.canonicalize().unwrap()),
+        runtime_config,
+    )
+    .unwrap()
 }
 
 async fn call(app: &Router, method: &str, path: &str, body: Value, status: StatusCode) -> Value {
@@ -43,6 +58,12 @@ async fn call(app: &Router, method: &str, path: &str, body: Value, status: Statu
         .await
         .unwrap();
     let actual = response.status();
+    if actual.is_success() && matches!(path, "/agent/poll" | "/agent/heartbeat") {
+        assert_eq!(
+            response.headers()[cs_core::api::AGENT_POLL_INTERVAL_HEADER],
+            "30"
+        );
+    }
     let raw = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(
         actual,
@@ -50,7 +71,11 @@ async fn call(app: &Router, method: &str, path: &str, body: Value, status: Statu
         "{method} {path}: {}",
         String::from_utf8_lossy(&raw)
     );
-    serde_json::from_slice(&raw).unwrap()
+    if raw.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&raw).unwrap()
+    }
 }
 
 async fn get(app: &Router, path: &str) -> Value {
@@ -134,6 +159,166 @@ fn script(path: &Path, content: &str) {
 }
 
 #[tokio::test]
+async fn agent_contacts_advertise_current_release_and_report_failures() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("scripts");
+    fs::create_dir(&root).unwrap();
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    let state = application(&store, &root, &base.path().join("blobs")).await;
+    let app = console_app(state.clone()).await;
+    assert_eq!(
+        get(&app, "/agents/heartbeat-policy").await,
+        json!({"pollIntervalSecs":30, "checkIntervalSecs":1, "offlineAfterSecs":90})
+    );
+    let registration = json!({"name":"node", "hostname":"test", "os":"unix", "arch":"test",
+        "version":"test", "capacity":1});
+    let registered = call(
+        &app,
+        "POST",
+        "/agent/register",
+        registration.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    let agent = &registered["agentId"];
+    assert!(get(&app, "/agents").await[0]["scriptRelease"].is_null());
+    let no_release = call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(no_release["currentRelease"].is_null());
+
+    let mut manifest = cs_core::release::ReleaseManifest {
+        version: cs_core::release::GitVersion {
+            id: "a".repeat(40),
+            summary: "first".into(),
+            author: String::new(),
+            committed_at: chrono::Utc::now(),
+        },
+        files: vec![],
+    };
+    let first = state.store.publish(&manifest).await.unwrap();
+    assert_eq!(
+        get(&app, "/agents").await[0]["scriptRelease"],
+        json!({"versionId":first.commit,"status":"not_ready"})
+    );
+    call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":["invalid"]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&app, "/agents").await[0]["scriptRelease"],
+        json!({"versionId":first.commit,"status":"not_ready"})
+    );
+    call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[manifest.version.id]}),
+        StatusCode::OK,
+    )
+    .await;
+    // Legacy heartbeat omits the release arrays and must not erase the last report.
+    call(
+        &app,
+        "POST",
+        "/agent/heartbeat",
+        json!({"agentId":agent}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let nodes = get(&app, "/agents").await;
+    assert_eq!(
+        nodes[0]["scriptRelease"],
+        json!({"versionId":first.commit,"status":"ready"})
+    );
+    assert_eq!(nodes[0]["localScriptRelease"]["versionId"], first.commit);
+    assert_eq!(nodes[0]["localScriptRelease"]["summary"], "first");
+    let published_at = nodes[0]["localScriptRelease"]["publishedAt"]
+        .as_str()
+        .unwrap();
+    let published_at = chrono::DateTime::parse_from_rfc3339(published_at).unwrap();
+    assert_eq!(
+        published_at.timestamp_millis(),
+        first.published_at.timestamp_millis()
+    );
+
+    manifest.version.id = "b".repeat(40);
+    manifest.version.summary = "second".into();
+    state.store.publish(&manifest).await.unwrap();
+    assert_eq!(
+        get(&app, "/agents").await[0]["scriptRelease"],
+        json!({"versionId":manifest.version.id,"status":"not_ready"})
+    );
+    let compatibility = call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(compatibility["pendingRelease"].is_null());
+    assert!(compatibility["currentRelease"].is_null());
+    let heartbeat = call(&app, "POST", "/agent/heartbeat",
+        json!({"agentId":agent,"readyReleases":[first.commit],"failedReleases":[manifest.version.id]}),
+        StatusCode::OK).await;
+    assert_eq!(heartbeat["pendingRelease"], manifest.version.id);
+    let overview = get(&app, "/agents").await;
+    assert_eq!(overview[0]["scriptRelease"]["status"], "failed");
+    assert_eq!(overview[0]["localScriptRelease"]["versionId"], first.commit);
+    let poll = call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[first.commit]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(poll["pendingRelease"].is_null());
+    assert_eq!(poll["currentRelease"], manifest.version.id);
+    assert_eq!(poll["tasks"], json!([]));
+
+    let report = json!({"agentId":agent,"readyReleases":[manifest.version.id,first.commit],"failedReleases":[]});
+    call(
+        &app,
+        "POST",
+        "/agent/heartbeat",
+        report,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(
+        get(&app, "/agents").await[0]["scriptRelease"]["status"],
+        "ready"
+    );
+    assert_eq!(
+        get(&app, "/agents").await[0]["localScriptRelease"]["summary"],
+        "second"
+    );
+    call(
+        &app,
+        "POST",
+        "/agent/register",
+        registration,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&app, "/agents").await[0]["scriptRelease"]["status"],
+        "not_ready"
+    );
+}
+
+#[tokio::test]
 async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     let base = tempfile::tempdir().unwrap();
     git2::Repository::init(base.path()).unwrap();
@@ -144,10 +329,10 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
         fs::create_dir(dir).unwrap();
     }
     let store = Store::connect("sqlite::memory:").await.unwrap();
-    let state = application(&store, &root, &blobs);
-    let app = http::router(state.clone());
-    let other_state = application(&store, &other, &blobs);
-    let other_app = http::router(other_state.clone());
+    let state = application(&store, &root, &blobs).await;
+    let app = console_app(state.clone()).await;
+    let other_state = application(&store, &other, &blobs).await;
+    let other_app = console_app(other_state.clone()).await;
     assert_eq!(get(&app, "/scripts").await["versionSource"], "snapshot");
     assert_eq!(get(&app, "/scripts").await["releasedVersion"], Value::Null);
 
@@ -253,7 +438,32 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     // The directory need not even exist while publishing a saved snapshot.
     fs::rename(&root, base.path().join("moved")).unwrap();
     publish(&app, second_id, StatusCode::CREATED).await;
+    let agent = call(
+        &app,
+        "POST",
+        "/agent/register",
+        json!({"name":"pinned", "hostname":"test", "os":"unix", "arch":"test", "version":"test", "capacity":1}),
+        StatusCode::OK,
+    )
+    .await;
+    let report = json!({"agentId":agent["agentId"],"readyReleases":[]});
+    let poll = call(&app, "POST", "/agent/poll", report.clone(), StatusCode::OK).await;
+    assert_eq!(poll["pendingRelease"], first_id);
+    assert_eq!(poll["currentRelease"], second_id);
+    assert_eq!(poll["tasks"], json!([]));
+    let other_poll = call(
+        &other_app,
+        "POST",
+        "/agent/poll",
+        report.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(other_poll["pendingRelease"], first_id);
+    assert!(other_poll["currentRelease"].is_null());
     publish(&app, first_id, StatusCode::CREATED).await;
+    let poll = call(&app, "POST", "/agent/poll", report, StatusCode::OK).await;
+    assert_eq!(poll["currentRelease"], first_id);
     assert_eq!(
         get(&app, "/script-releases").await["publications"][0]["commit"],
         first_id
@@ -279,7 +489,7 @@ async fn an_independent_git_worktree_keeps_the_git_flow() {
         .set_str("user.email", "test@example.invalid")
         .unwrap();
     let store = Store::connect("sqlite::memory:").await.unwrap();
-    let app = http::router(application(&store, &root, &blobs));
+    let app = console_app(application(&store, &root, &blobs).await).await;
     assert_eq!(get(&app, "/scripts").await["versionSource"], "git");
     script(&root.join("run.sh"), "#!/bin/sh\necho hello");
     let stale = get(&app, "/script-commits").await;

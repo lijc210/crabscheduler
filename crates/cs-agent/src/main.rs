@@ -1,212 +1,329 @@
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
 use cs_agent::{client, config, executor, releases};
-use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
-use tokio::sync::Semaphore;
+use cs_core::api::{
+    valid_workspace_id, AgentContactRequest, AgentRegisterRequest, AgentReleaseReport,
+    TaskResultRequest, WorkspaceContact, WorkspaceContactResponse,
+    DEFAULT_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_BATCH_RESULT_BYTES,
+    MAX_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_WORKSPACES,
+};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tokio::time::Instant;
+use tracing::{info, warn};
 use uuid::Uuid;
+
+const FLUSH_WINDOW: Duration = Duration::from_millis(150);
+type Install = JoinHandle<(String, anyhow::Result<PathBuf>)>;
+
+struct ReleaseFailure {
+    commit: String,
+    retry_at: Instant,
+    delay: Duration,
+}
+
+#[derive(Default)]
+struct Workspace {
+    id: Option<String>,
+    agent_id: Option<Uuid>,
+    ready: VecDeque<(String, PathBuf)>,
+    failed: VecDeque<ReleaseFailure>,
+    installing: Option<Install>,
+    results: VecDeque<TaskResultRequest>,
+}
+
+impl Workspace {
+    async fn collect_install(&mut self) {
+        if !self
+            .installing
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            return;
+        }
+        let Some(handle) = self.installing.take() else {
+            return;
+        };
+        match handle.await {
+            Ok((commit, Ok(path))) => {
+                info!(workspace = ?self.id, %commit, "script version ready");
+                self.failed.retain(|failure| failure.commit != commit);
+                self.ready.push_front((commit, path));
+                self.ready.truncate(256);
+            }
+            Ok((commit, Err(err))) => {
+                warn!(workspace = ?self.id, %commit, error = %err, "script version sync failed");
+                let previous = self
+                    .failed
+                    .iter()
+                    .position(|failure| failure.commit == commit)
+                    .and_then(|pos| self.failed.remove(pos));
+                let delay = previous.map_or(Duration::from_secs(10), |failure| {
+                    (failure.delay * 2).min(Duration::from_secs(300))
+                });
+                self.failed.push_front(ReleaseFailure {
+                    commit,
+                    retry_at: Instant::now() + delay,
+                    delay,
+                });
+                self.failed.truncate(256);
+            }
+            Err(err) => warn!(workspace = ?self.id, error = %err, "script sync worker failed"),
+        }
+    }
+
+    fn schedule_install(
+        &mut self,
+        http: &reqwest::Client,
+        config: &config::Config,
+        reply: &WorkspaceContactResponse,
+    ) {
+        if self.installing.is_some() || !releases::supported(&config.server_url) {
+            return;
+        }
+        let candidate = reply
+            .poll
+            .pending_release
+            .iter()
+            .chain(&reply.poll.current_release)
+            .find(|commit| {
+                !self.ready.iter().any(|(id, _)| id == *commit)
+                    && !self.failed.iter().any(|failure| {
+                        &failure.commit == *commit && Instant::now() < failure.retry_at
+                    })
+            });
+        if let Some(commit) = candidate.cloned() {
+            let http = http.clone();
+            let url = config.server_url.clone();
+            let workspace = self.id.clone();
+            let mut root = config.release_dir.clone();
+            if let Some(id) = &workspace {
+                root = root.join("workspaces").join(id);
+            }
+            self.installing = Some(tokio::spawn(async move {
+                let result =
+                    releases::install_in(&http, &url, &root, &commit, workspace.as_deref()).await;
+                (commit, result)
+            }));
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    if let Err(error) = dotenvy::from_filename(".env.agent") {
+        anyhow::ensure!(
+            error.not_found(),
+            "unable to load .env.agent; check its permissions and format"
+        );
+    }
     let config = config::Config::parse();
     config::init_tracing(&config.log);
-
-    let labels = config::parse_labels(&config.labels)?;
+    let mut seen = HashSet::new();
+    anyhow::ensure!(
+        config.workspaces.len() <= MAX_AGENT_WORKSPACES
+            && config
+                .workspaces
+                .iter()
+                .all(|id| valid_workspace_id(id) && seen.insert(id)),
+        "invalid or duplicate ID in CS_AGENT_WORKSPACES"
+    );
+    let mut workspaces: Vec<_> = config
+        .workspaces
+        .iter()
+        .map(|id| Workspace {
+            id: Some(id.clone()),
+            ..Workspace::default()
+        })
+        .collect();
+    if workspaces.is_empty() {
+        workspaces.push(Workspace::default());
+    }
     let http = client::build(&config.token)?;
-
+    let capacity = config.capacity.clamp(1, 256);
     let registration = AgentRegisterRequest {
         name: config.name.clone(),
         hostname: config::hostname(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        labels: labels.clone(),
-        capacity: config.capacity.max(1) as i64,
+        labels: config::parse_labels(&config.labels)?,
+        label: config.label.clone(),
+        capacity: capacity as i64,
     };
-
-    let mut agent_id = register_with_retry(&http, &config, &registration).await?;
-    info!(
-        %agent_id,
-        name = %config.name,
-        hostname = %registration.hostname,
-        os = %registration.os,
-        arch = %registration.arch,
-        capacity = config.capacity,
-        "agent registered"
-    );
-
-    let semaphore = Arc::new(Semaphore::new(config.capacity.max(1)));
-    let poll_interval = Duration::from_millis(config.poll_interval_ms.clamp(250, 60_000));
-    let mut ticker = tokio::time::interval(poll_interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let supports_releases = releases::supported(&config.server_url);
-    let mut ready: VecDeque<(String, PathBuf)> = VecDeque::new();
-    let mut installing: Option<JoinHandle<(String, anyhow::Result<PathBuf>)>> = None;
-    let mut next_install = tokio::time::Instant::now();
+    let (completed_tx, mut completed_rx) = mpsc::channel::<(usize, TaskResultRequest)>(capacity);
+    let mut running = 0usize;
+    let mut cursor = 0;
+    let mut interval = Duration::from_secs(DEFAULT_AGENT_POLL_INTERVAL_SECS);
+    let mut retry = Duration::from_secs(1);
+    let mut next_poll = Instant::now();
+    let mut next_request = Instant::now();
+    let mut flush_at: Option<Instant> = None;
+    let mut shutdown: Option<Instant> = None;
 
     loop {
+        let pending: usize = workspaces
+            .iter()
+            .map(|workspace| workspace.results.len())
+            .sum();
+        if shutdown.is_some() && pending == 0 && running == 0 {
+            break;
+        }
+        let due = flush_at
+            .map_or(next_poll, |flush| next_poll.min(flush))
+            .max(next_request);
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("shutdown signal received, waiting for in-flight tasks");
+            _ = tokio::signal::ctrl_c(), if shutdown.is_none() => {
+                info!("shutdown requested, draining tasks and results");
+                shutdown = Some(Instant::now() + Duration::from_secs(30));
+                continue;
+            }
+            _ = tokio::time::sleep_until(shutdown.unwrap_or(due)), if shutdown.is_some() => {
+                warn!(running, pending, "shutdown drain timed out");
                 break;
             }
-            _ = ticker.tick() => {}
-        }
-
-        if installing.as_ref().is_some_and(JoinHandle::is_finished) {
-            if let Some(handle) = installing.take() {
-                match handle.await {
-                    Ok((commit, Ok(path))) => {
-                        info!(%commit, "script version ready");
-                        ready.push_front((commit, path));
-                        ready.truncate(256);
-                    }
-                    Ok((commit, Err(err))) => {
-                        warn!(%commit, error = %err, "script version sync failed");
-                        next_install = tokio::time::Instant::now() + Duration::from_secs(10);
-                    }
-                    Err(err) => warn!(error = %err, "script sync worker failed"),
-                }
+            Some((index, result)) = completed_rx.recv() => {
+                running -= 1;
+                workspaces[index].results.push_back(result);
+                flush_at.get_or_insert(Instant::now() + FLUSH_WINDOW);
+                continue;
             }
+            _ = tokio::time::sleep_until(due) => {}
         }
 
-        let available = semaphore.available_permits();
-        if available == 0 {
-            // All slots are busy with long-running tasks; keep the node online.
-            if let Err(err) = client::heartbeat(&http, &config.server_url, agent_id).await {
-                warn!(error = %err, "heartbeat failed");
+        let periodic = Instant::now() >= next_poll;
+        let order: Vec<_> = (0..workspaces.len())
+            .map(|i| (cursor + i) % workspaces.len())
+            .collect();
+        let mut result_count = 0;
+        let mut result_bytes = 0;
+        let mut entries = Vec::with_capacity(workspaces.len());
+        for &index in &order {
+            let ws = &mut workspaces[index];
+            ws.collect_install().await;
+            let mut results = Vec::new();
+            for result in &ws.results {
+                if result_count == MAX_AGENT_BATCH_RESULTS {
+                    break;
+                }
+                let bytes = serde_json::to_vec(result)?.len();
+                if result_bytes + bytes > MAX_AGENT_BATCH_RESULT_BYTES {
+                    break;
+                }
+                result_bytes += bytes;
+                result_count += 1;
+                results.push(result.clone());
             }
-            continue;
-        }
-
-        let versions = supports_releases.then(|| ready.iter().map(|(id, _)| id.clone()).collect());
-        match client::poll(
-            &http,
-            &config.server_url,
-            agent_id,
-            available as i64,
-            versions,
-        )
-        .await
-        {
-            Ok(response) => {
-                if let Some(commit) = response.pending_release.filter(|_| {
-                    supports_releases
-                        && installing.is_none()
-                        && tokio::time::Instant::now() >= next_install
-                }) {
-                    let http = http.clone();
-                    let server_url = config.server_url.clone();
-                    let root = config.release_dir.clone();
-                    installing = Some(tokio::spawn(async move {
-                        let result = releases::install(&http, &server_url, &root, &commit).await;
-                        (commit, result)
-                    }));
-                }
-                let tasks = response.tasks;
-                if tasks.is_empty() {
-                    continue;
-                }
-                info!(count = tasks.len(), "received assignments");
-
-                for task in tasks {
-                    let permit = match semaphore.clone().try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    };
-
-                    let http = http.clone();
-                    let server_url = config.server_url.clone();
-                    let release = task.released_script.as_ref().and_then(|script| {
-                        ready
+            entries.push(WorkspaceContact {
+                workspace_id: ws.id.clone(),
+                agent_id: ws.agent_id,
+                results,
+                releases: AgentReleaseReport {
+                    ready_releases: supports_releases
+                        .then(|| ws.ready.iter().map(|(id, _)| id.clone()).collect()),
+                    failed_releases: supports_releases.then(|| {
+                        ws.failed
                             .iter()
-                            .find(|(id, _)| id == &script.commit)
-                            .map(|(_, path)| path.clone())
-                    });
-                    tokio::spawn(async move {
-                        let result = executor::execute(agent_id, &task, release.as_deref()).await;
-                        if let Err(err) = report_result(&http, &server_url, &result).await {
-                            error!(
-                                run = %task.run_id,
-                                error = %err,
-                                "failed to report run result"
-                            );
-                        }
-                        drop(permit);
-                    });
+                            .map(|failure| failure.commit.clone())
+                            .collect()
+                    }),
+                },
+            });
+        }
+        let request = AgentContactRequest {
+            registration: registration.clone(),
+            capacity: if periodic && shutdown.is_none() {
+                capacity.saturating_sub(running + pending)
+            } else {
+                0
+            },
+            workspaces: entries,
+        };
+        let response = client::contact(&http, &config.server_url, &request).await;
+        let mut leased = 0;
+        let mut transient = false;
+        match response {
+            Ok(response) => {
+                retry = Duration::from_secs(1);
+                if (1..=MAX_AGENT_POLL_INTERVAL_SECS).contains(&response.poll_interval_secs) {
+                    interval = Duration::from_secs(response.poll_interval_secs);
                 }
+                for (index, reply) in order.iter().copied().zip(response.workspaces) {
+                    let ws = &mut workspaces[index];
+                    if ws.id.as_ref().is_some_and(|id| id != &reply.workspace_id) {
+                        continue;
+                    }
+                    if let Some(error) = &reply.error {
+                        warn!(workspace = %reply.workspace_id, %error, "workspace report failed");
+                    }
+                    for receipt in reply.results.iter() {
+                        if let Some(error) = &receipt.error {
+                            warn!(run = %receipt.run_id, %error, "result submission failed");
+                        }
+                        if receipt.final_receipt {
+                            ws.results.retain(|result| result.run_id != receipt.run_id);
+                        } else {
+                            transient = true;
+                        }
+                    }
+                    let Some(agent_id) = reply.agent_id else {
+                        continue;
+                    };
+                    if ws.agent_id != Some(agent_id) {
+                        info!(workspace = %reply.workspace_id, %agent_id, "agent registered");
+                    }
+                    ws.agent_id = Some(agent_id);
+                    if shutdown.is_none() {
+                        ws.schedule_install(&http, &config, &reply);
+                    }
+                    for task in reply.poll.tasks {
+                        if leased >= request.capacity {
+                            break;
+                        }
+                        leased += 1;
+                        running += 1;
+                        let tx = completed_tx.clone();
+                        let release = task.released_script.as_ref().and_then(|script| {
+                            ws.ready
+                                .iter()
+                                .find(|(id, _)| id == &script.commit)
+                                .map(|(_, path)| path.clone())
+                        });
+                        let log_capture = response.log_capture;
+                        tokio::spawn(async move {
+                            let result =
+                                executor::execute(agent_id, &task, release.as_deref(), log_capture)
+                                    .await;
+                            let _ = tx.send((index, result)).await;
+                        });
+                    }
+                }
+                if periodic {
+                    cursor = (cursor + 1) % workspaces.len();
+                    next_poll = Instant::now() + interval;
+                }
+                next_request = Instant::now();
+                let remaining: usize = workspaces.iter().map(|ws| ws.results.len()).sum();
+                // If no results were acknowledged, don't spin on a failing workspace.
+                flush_at = (remaining > 0).then(|| {
+                    Instant::now()
+                        + if transient || remaining >= pending {
+                            interval
+                        } else {
+                            FLUSH_WINDOW
+                        }
+                });
             }
             Err(err) => {
-                warn!(error = %err, "poll failed, retrying shortly");
-                // The server may have lost this agent (e.g. database reset).
-                match client::register(&http, &config.server_url, &registration).await {
-                    Ok(new_id) => agent_id = new_id,
-                    Err(register_err) => {
-                        warn!(error = %register_err, "re-registration failed");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                warn!(error = %err, retry_in = ?retry, "agent contact failed");
+                next_request = Instant::now() + retry;
+                retry = (retry * 2).min(interval);
             }
         }
     }
-
     Ok(())
 }
-
-async fn report_result(
-    http: &reqwest::Client,
-    server_url: &str,
-    result: &TaskResultRequest,
-) -> anyhow::Result<()> {
-    let mut last_error = None;
-
-    for attempt in 1..=3 {
-        match client::submit_result(http, server_url, result).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                warn!(
-                    run = %result.run_id,
-                    attempt,
-                    error = %err,
-                    "result submission failed"
-                );
-                last_error = Some(err);
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-    }
-
-    Err(last_error.expect("at least one attempt was made"))
-}
-
-async fn register_with_retry(
-    http: &reqwest::Client,
-    config: &config::Config,
-    registration: &AgentRegisterRequest,
-) -> anyhow::Result<Uuid> {
-    let mut delay = Duration::from_secs(1);
-
-    loop {
-        match client::register(http, &config.server_url, registration).await {
-            Ok(agent_id) => return Ok(agent_id),
-            Err(err) => {
-                warn!(error = %err, retry_in = ?delay, "registration failed");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        anyhow::bail!("shutdown requested while registering");
-                    }
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(Duration::from_secs(30));
-            }
-        }
-    }
-}
-use std::collections::VecDeque;
-use std::path::PathBuf;

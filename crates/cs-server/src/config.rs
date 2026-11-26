@@ -49,10 +49,6 @@ pub struct Config {
     #[arg(long, env = "CS_AGENT_LEASE_SECS", default_value_t = 120)]
     pub agent_lease_secs: i64,
 
-    /// An agent without a heartbeat for this long is reported as offline.
-    #[arg(long, env = "CS_AGENT_OFFLINE_SECS", default_value_t = 90)]
-    pub agent_offline_secs: i64,
-
     /// Tracing filter, e.g. `info`, `debug`, `cs_server=debug,tower_http=debug`.
     #[arg(long, env = "CS_LOG", default_value = "info")]
     pub log: String,

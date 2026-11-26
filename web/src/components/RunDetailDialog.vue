@@ -1,22 +1,23 @@
 <template>
-  <v-dialog v-model="open" max-width="880" scrollable>
+  <v-dialog v-model="open" max-width="880" :fullscreen="xs" scrollable aria-labelledby="run-detail-title">
     <v-card v-if="run">
-      <v-card-title class="d-flex align-center ga-3 pt-5 px-6">
-        <v-icon icon="mdi-history" color="primary" />
-        <span>执行详情</span>
+      <v-card-title class="run-detail-header d-flex align-center ga-2 ga-sm-3 pt-4 pt-sm-5 px-4 px-sm-6">
+        <v-icon icon="mdi-history" color="primary" class="d-none d-sm-inline-flex" />
+        <span id="run-detail-title">执行详情</span>
         <StatusChip :status="run.status" />
         <v-spacer />
         <v-btn
           icon="mdi-content-copy"
           variant="text"
           size="small"
+          aria-label="复制输出"
           :disabled="!run.output"
-          @click="copyOutput"
+          @click="copyOutput(run.output)"
         />
-        <v-btn icon="mdi-close" variant="text" size="small" @click="open = false" />
+        <v-btn icon="mdi-close" variant="text" size="small" aria-label="关闭执行详情" @click="open = false" />
       </v-card-title>
 
-      <v-card-text class="px-6">
+      <v-card-text class="px-4 px-sm-6 break-anywhere">
         <v-alert
           v-if="run.error"
           type="error"
@@ -35,6 +36,7 @@
                 v-if="run.jobId"
                 :to="`/jobs/${run.jobId}`"
                 class="text-decoration-none"
+                @click="open = false"
               >
                 {{ run.jobName ?? run.jobId }}
               </router-link>
@@ -66,18 +68,33 @@
               {{ formatDateTime(run.startedAt) }} → {{ formatDateTime(run.finishedAt) }}
             </div>
           </v-col>
-          <v-col cols="12" md="6">
+          <v-col cols="6" md="6">
             <div class="detail-label">耗时</div>
             <div class="detail-value">{{ formatDuration(run.durationMs) }}</div>
           </v-col>
-          <v-col cols="12" md="6">
+          <v-col cols="6" md="6">
             <div class="detail-label">退出码</div>
             <div class="detail-value mono">{{ run.exitCode ?? '—' }}</div>
           </v-col>
         </v-row>
 
-        <div class="detail-label mb-2">输出</div>
-        <pre class="code-block">{{ run.output || '（无输出）' }}</pre>
+        <div class="detail-label mb-2">标准输出 (stdout)</div>
+        <v-progress-linear v-if="loading" indeterminate color="primary" aria-label="正在读取执行日志" />
+        <v-alert v-else-if="loadError" type="error" variant="tonal" role="alert">
+          无法读取执行日志：{{ loadError }}
+          <v-btn variant="text" @click="reloadKey++">重试</v-btn>
+        </v-alert>
+        <template v-else>
+          <pre class="code-block">{{ run.output || '（无输出）' }}</pre>
+          <template v-if="run.stderr">
+            <div class="d-flex align-center justify-space-between ga-2 mt-4">
+              <div class="detail-label">标准错误 (stderr)</div>
+              <v-btn icon="mdi-content-copy" variant="text" size="small" aria-label="复制标准错误"
+                @click="copyOutput(run.stderr)" />
+            </div>
+            <pre class="code-block">{{ run.stderr }}</pre>
+          </template>
+        </template>
       </v-card-text>
 
       <v-card-actions class="px-6 pb-5">
@@ -93,12 +110,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useDisplay } from 'vuetify'
 
+import { runsApi } from '@/api'
 import type { JobRun } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'
 
 import StatusChip from './StatusChip.vue'
+
+const { xs } = useDisplay()
 
 const props = defineProps<{
   modelValue: boolean
@@ -110,16 +131,38 @@ const emit = defineEmits<{
 }>()
 
 const copied = ref(false)
+const detail = ref<JobRun | null>(null)
+const run = computed(() => detail.value ?? props.run)
+const loading = ref(false)
+const loadError = ref('')
+const reloadKey = ref(0)
 
 const open = computed({
   get: () => props.modelValue,
   set: (value: boolean) => emit('update:modelValue', value),
 })
 
-async function copyOutput() {
-  if (!props.run?.output) return
+watch([open, () => props.run?.id, reloadKey], async ([visible, id], _previous, onCleanup) => {
+  detail.value = null
+  loadError.value = ''
+  loading.value = Boolean(visible && id)
+  if (!visible || !id) return
+  let active = true
+  onCleanup(() => { active = false })
   try {
-    await navigator.clipboard.writeText(props.run.output)
+    const result = await runsApi.get(id)
+    if (active) detail.value = result
+  } catch (err) {
+    if (active) loadError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (active) loading.value = false
+  }
+}, { immediate: true })
+
+async function copyOutput(output: string | null) {
+  if (!output) return
+  try {
+    await navigator.clipboard.writeText(output)
     copied.value = true
   } catch {
     // Clipboard access can be denied; the output stays selectable.
@@ -140,5 +183,12 @@ async function copyOutput() {
   font-size: 0.85rem;
   margin-bottom: 10px;
   word-break: break-word;
+}
+
+@media (max-width: 599.98px) {
+  .run-detail-header :deep(.v-btn) {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 </style>

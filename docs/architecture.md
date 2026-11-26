@@ -131,7 +131,7 @@ erDiagram
 
 - 通过 `sh -c`（Windows 为 `cmd /C`）执行命令，`stdin` 关闭；
 - 使用 `tokio::time::timeout` 控制执行时长，超时后 `kill` 子进程；
-- stdout/stderr 分别异步读取，避免管道写满导致子进程阻塞；每个流最多保留 256 KB；
+- stdout/stderr 分别异步读取，避免管道写满导致子进程阻塞；每流保留的头尾行数与大小上限可运行时配置（默认头 100 行、尾 1000 行、256 KiB，大小上限最多可设为 10 MiB）；
 - 结果包含退出码、合并输出、错误摘要、耗时；
 - 主循环用 `Semaphore` 限制本地并发，容量与注册时上报的 `capacity` 一致。
 

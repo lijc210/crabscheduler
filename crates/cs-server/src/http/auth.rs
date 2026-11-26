@@ -37,28 +37,39 @@ pub async fn require_script_releases(
     }
     // Console mutations are same-origin. Proxies must preserve the public Host header.
     if request.method() == Method::POST {
-        if let Some(origin) = request.headers().get(header::ORIGIN) {
-            let origin = origin
-                .to_str()
-                .ok()
-                .and_then(|value| value.parse::<Uri>().ok());
-            let host = request
-                .headers()
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok());
-            if !origin.as_ref().is_some_and(|uri| {
-                matches!(uri.scheme_str(), Some("http" | "https"))
-                    && uri.authority().zip(host).is_some_and(|(authority, host)| {
-                        authority.as_str().eq_ignore_ascii_case(host)
-                    })
-            }) {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "不允许跨站提交或发布脚本",
-                ));
-            }
-        }
+        ensure_same_origin(&request)?;
     }
     Ok(next.run(request).await)
+}
+
+pub async fn require_same_origin(request: Request, next: Next) -> Result<Response, ApiError> {
+    ensure_same_origin(&request)?;
+    Ok(next.run(request).await)
+}
+
+pub(super) fn ensure_same_origin(request: &Request) -> Result<(), ApiError> {
+    if let Some(origin) = request.headers().get(header::ORIGIN) {
+        let origin = origin
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<Uri>().ok());
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        if !origin.as_ref().is_some_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https"))
+                && uri
+                    .authority()
+                    .zip(host)
+                    .is_some_and(|(authority, host)| authority.as_str().eq_ignore_ascii_case(host))
+        }) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "不允许跨站修改控制台数据",
+            ));
+        }
+    }
+    Ok(())
 }

@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use cs_core::api::{
-    AgentRegisterRequest, DashboardSummary, Page, ScriptChange, ScriptChangeKind, TaskAssignment,
-    TaskResultRequest,
+    AgentHeartbeatPolicy, AgentLocalScriptRelease, AgentOverview, AgentRegisterRequest,
+    AgentReleaseStatus, AgentScriptRelease, DashboardSummary, LogCapturePolicy, Page,
+    RuntimeSettings, ScriptChange, ScriptChangeKind, TaskAssignment, TaskResultRequest,
 };
 use cs_core::model::{
     Agent, AgentStatus, Job, JobRun, Labels, RunStatus, ScheduleKind, TriggerKind,
@@ -16,6 +17,8 @@ use cs_core::{CsError, CsResult};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
+
+use crate::run_logs::{EncodedLog, RunLogs};
 
 const JOB_COLUMNS: &str = "id, name, description, command, working_dir, agent_ids, schedule_kind, \
      schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path";
@@ -30,12 +33,15 @@ const LEASE_ELIGIBILITY: &str = "(json_array_length(j.agent_ids) = 0 OR EXISTS (
         WHERE available.key = required.key AND available.value = required.value
     )
 )";
+const AGENT_ACCEPTS_TASKS: &str =
+    "EXISTS (SELECT 1 FROM agents WHERE id = ? AND accepts_tasks = 1)";
 
 const RUN_COLUMNS: &str = "r.id, r.job_id, j.name AS job_name, r.agent_id, r.status, r.trigger, \
-     r.attempt, r.exit_code, r.output, r.error, r.duration_ms, r.queued_at, r.started_at, \
+     r.attempt, r.exit_code, r.duration_ms, r.queued_at, r.started_at, \
      r.finished_at, r.lease_expires_at, r.script_commit";
 
-const AGENT_COLUMNS: &str = "id, name, hostname, os, arch, version, labels, capacity, status, \
+const AGENT_COLUMNS: &str =
+    "id, name, hostname, os, arch, version, labels, label, capacity, status, accepts_tasks, \
      last_heartbeat_at, registered_at";
 
 /// Filters accepted by [`Store::list_runs`].
@@ -53,16 +59,84 @@ pub struct RunFilter {
 /// embedded migrations, so a fresh checkout only needs `cargo run`.
 #[derive(Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
     script_scope: Option<String>,
+    run_logs: RunLogs,
 }
 
 impl Store {
+    pub async fn runtime_settings(&self) -> CsResult<RuntimeSettings> {
+        let (poll, check, offline, head, tail, limit, updated): (
+            i32,
+            i32,
+            i32,
+            u32,
+            u32,
+            u32,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT poll_interval_secs, check_interval_secs, offline_after_secs, \
+                 log_head_lines, log_tail_lines, log_max_stream_kib, updated_at \
+                 FROM runtime_settings WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(RuntimeSettings {
+            agent_heartbeat: AgentHeartbeatPolicy {
+                poll_interval_secs: poll as u64,
+                check_interval_secs: check as u64,
+                offline_after_secs: i64::from(offline),
+            },
+            log_capture: LogCapturePolicy {
+                head_lines: head,
+                tail_lines: tail,
+                max_stream_kib: limit,
+            },
+            updated_at: updated.as_deref().map(parse_ts).transpose()?,
+        })
+    }
+
+    pub(crate) async fn save_runtime_settings(
+        &self,
+        mut settings: RuntimeSettings,
+    ) -> CsResult<RuntimeSettings> {
+        let policy = settings.agent_heartbeat;
+        let timestamp = to_ts(Utc::now());
+        sqlx::query(
+            "UPDATE runtime_settings SET poll_interval_secs = ?, check_interval_secs = ?, \
+             offline_after_secs = ?, log_head_lines = ?, log_tail_lines = ?, log_max_stream_kib = ?, \
+             updated_at = ? WHERE id = 1 RETURNING id",
+        )
+        .bind(policy.poll_interval_secs as i64)
+        .bind(policy.check_interval_secs as i64)
+        .bind(policy.offline_after_secs)
+        .bind(settings.log_capture.head_lines)
+        .bind(settings.log_capture.tail_lines)
+        .bind(settings.log_capture.max_stream_kib)
+        .bind(&timestamp)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        settings.updated_at = Some(parse_ts(&timestamp)?);
+        Ok(settings)
+    }
+
     pub async fn connect(database_url: &str) -> CsResult<Self> {
         ensure_parent_dir(database_url)?;
 
         let options = SqliteConnectOptions::from_str(database_url)
-            .map_err(|err| CsError::internal(format!("invalid database url: {err}")))?
+            .map_err(|err| CsError::internal(format!("invalid database url: {err}")))?;
+        Self::connect_options(options).await
+    }
+
+    pub async fn connect_workspace(path: &Path) -> CsResult<Self> {
+        Self::connect_options(SqliteConnectOptions::new().filename(path)).await
+    }
+
+    async fn connect_options(options: SqliteConnectOptions) -> CsResult<Self> {
+        let run_logs = RunLogs::new(options.get_filename())?;
+        let options = options
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5))
@@ -79,10 +153,114 @@ impl Store {
             .await
             .map_err(|err| CsError::internal(format!("failed to run migrations: {err}")))?;
 
-        Ok(Self {
+        let store = Self {
             pool,
             script_scope: None,
-        })
+            run_logs,
+        };
+        store.migrate_run_logs().await?;
+        Ok(store)
+    }
+
+    async fn migrate_run_logs(&self) -> CsResult<()> {
+        // Each batch is restart-safe: a log file is made durable before its SQLite text is
+        // cleared. A failed transaction can leave an unreferenced file, never a lost log.
+        loop {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(db_err)?;
+            let rows = sqlx::query(
+                "SELECT id, job_id, output, error FROM job_runs \
+                 WHERE output IS NOT NULL OR error IS NOT NULL ORDER BY id LIMIT 64",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let done = rows.is_empty();
+            for row in rows {
+                let id: String = row.try_get("id").map_err(db_err)?;
+                let job_id: String = row.try_get("job_id").map_err(db_err)?;
+                let output: Option<&str> = row.try_get("output").map_err(db_err)?;
+                let error: Option<&str> = row.try_get("error").map_err(db_err)?;
+                let log = EncodedLog::new(output, error, None)?;
+                let hash = log.as_ref().map(|log| log.hash.clone());
+                if let Some(log) = log {
+                    self.run_logs
+                        .write(parse_uuid(&job_id)?, parse_uuid(&id)?, log)
+                        .await?;
+                }
+                sqlx::query(
+                    "UPDATE job_runs SET log_hash = ?, output = NULL, error = NULL WHERE id = ?",
+                )
+                .bind(hash)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+            tx.commit().await.map_err(db_err)?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    pub async fn bind_workspaces(
+        &self,
+        roots: &BTreeMap<String, String>,
+    ) -> anyhow::Result<String> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT id FROM workspace_bindings WHERE is_default = 1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let default_id = stored.unwrap_or_else(|| {
+            if roots.contains_key("default") {
+                "default".into()
+            } else {
+                roots.keys().next().expect("at least one workspace").clone()
+            }
+        });
+        anyhow::ensure!(
+            roots.contains_key(&default_id),
+            "default workspace `{default_id}` must remain configured"
+        );
+        for (id, root) in roots {
+            let registered: Option<String> =
+                sqlx::query_scalar("SELECT script_root FROM workspace_bindings WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(registered) = registered {
+                anyhow::ensure!(
+                    &registered == root,
+                    "workspace `{id}` is already bound to `{registered}`, not `{root}`"
+                );
+            } else {
+                let owner: Option<String> =
+                    sqlx::query_scalar("SELECT id FROM workspace_bindings WHERE script_root = ?")
+                        .bind(root)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                anyhow::ensure!(
+                    owner.is_none(),
+                    "script directory `{root}` is already bound to workspace `{}`",
+                    owner.unwrap_or_default()
+                );
+                sqlx::query(
+                    "INSERT INTO workspace_bindings (id, script_root, is_default) VALUES (?, ?, ?)",
+                )
+                .bind(id)
+                .bind(root)
+                .bind(id == &default_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(default_id)
     }
 
     pub fn with_script_scope(mut self, scope: String) -> Self {
@@ -197,6 +375,9 @@ impl Store {
         if result.rows_affected() == 0 {
             return Err(CsError::not_found(format!("job `{id}` not found")));
         }
+        if let Err(err) = self.run_logs.remove_job(id).await {
+            tracing::warn!(job_id = %id, error = %err, "could not remove deleted job's logs");
+        }
         Ok(())
     }
 
@@ -250,7 +431,8 @@ impl Store {
 
     pub async fn get_run(&self, id: Uuid) -> CsResult<JobRun> {
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM job_runs r LEFT JOIN jobs j ON j.id = r.job_id WHERE r.id = ?"
+            "SELECT {RUN_COLUMNS}, r.lease_expired, r.log_hash FROM job_runs r \
+             LEFT JOIN jobs j ON j.id = r.job_id WHERE r.id = ?"
         );
         let row = sqlx::query(&sql)
             .bind(id.to_string())
@@ -258,7 +440,19 @@ impl Store {
             .await
             .map_err(db_err)?
             .ok_or_else(|| CsError::not_found(format!("run `{id}` not found")))?;
-        row_to_run(&row)
+        let mut run = row_to_run(&row)?;
+        if let Some(hash) = row
+            .try_get::<Option<String>, _>("log_hash")
+            .map_err(db_err)?
+        {
+            let log = self.run_logs.read(run.job_id, run.id, &hash).await?;
+            run.output = log.output;
+            run.error = log.error;
+            run.stderr = log.stderr;
+        } else if row.try_get::<bool, _>("lease_expired").map_err(db_err)? {
+            run.error = Some("lease expired before the agent reported a result".to_owned());
+        }
+        Ok(run)
     }
 
     pub async fn list_runs(&self, filter: &RunFilter) -> CsResult<Page<JobRun>> {
@@ -305,6 +499,7 @@ impl Store {
              j.timeout_secs, j.labels, r.script_path, r.script_commit
              FROM job_runs r JOIN jobs j ON j.id = r.job_id
              WHERE r.status = 'queued' AND {LEASE_ELIGIBILITY}
+               AND {AGENT_ACCEPTS_TASKS}
                AND (r.script_commit IS NULL OR r.script_commit IN (SELECT value FROM json_each(?)))
              ORDER BY r.queued_at ASC
              LIMIT ?",
@@ -312,6 +507,7 @@ impl Store {
         let candidates = sqlx::query(&select_sql)
             .bind(&agent_id)
             .bind(&agent_labels)
+            .bind(&agent_id)
             .bind(serde_json::to_string(ready_releases).map_err(CsError::internal)?)
             .bind(capacity.saturating_mul(8).max(capacity))
             .fetch_all(&self.pool)
@@ -320,7 +516,9 @@ impl Store {
 
         let claim_sql = format!(
             "UPDATE job_runs SET status = 'running', agent_id = ?, started_at = ?, \
-             lease_expires_at = ? WHERE id = ? AND status = 'queued' AND EXISTS (
+              lease_expires_at = ? WHERE id = ? AND status = 'queued'
+              AND {AGENT_ACCEPTS_TASKS}
+              AND EXISTS (
                  SELECT 1 FROM jobs j WHERE j.id = job_runs.job_id AND {LEASE_ELIGIBILITY}
              )"
         );
@@ -340,6 +538,7 @@ impl Store {
                 .bind(to_ts(now))
                 .bind(to_ts(now + chrono::Duration::seconds(lease_secs)))
                 .bind(run_id.to_string())
+                .bind(&agent_id)
                 .bind(&agent_id)
                 .bind(&agent_labels)
                 .execute(&self.pool)
@@ -556,6 +755,14 @@ impl Store {
     }
 
     pub async fn finish_run(&self, result: &TaskResultRequest) -> CsResult<()> {
+        self.finish_run_inner(result, false).await
+    }
+
+    pub async fn finish_run_once(&self, result: &TaskResultRequest) -> CsResult<()> {
+        self.finish_run_inner(result, true).await
+    }
+
+    async fn finish_run_inner(&self, result: &TaskResultRequest, retry_safe: bool) -> CsResult<()> {
         let status = match result.status {
             RunStatus::Succeeded | RunStatus::Failed | RunStatus::Timeout | RunStatus::Canceled => {
                 result.status
@@ -567,31 +774,57 @@ impl Store {
             }
         };
 
-        let update = sqlx::query(
-            "UPDATE job_runs SET status = ?, exit_code = ?, output = ?, error = ?, \
+        let log = EncodedLog::new(
+            result.output.as_deref(),
+            result.error.as_deref(),
+            result.stderr.as_deref(),
+        )?;
+        let hash = log.as_ref().map(|log| log.hash.as_str());
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Claim the result before touching disk, and expose it only after the file is durable.
+        let job_id: Option<String> = sqlx::query_scalar(
+            "UPDATE job_runs SET status = ?, exit_code = ?, log_hash = ?, output = NULL, error = NULL, \
              duration_ms = ?, finished_at = ?, lease_expires_at = NULL
-             WHERE id = ? AND agent_id = ? AND status = 'running'",
+             WHERE id = ? AND agent_id = ? AND status = 'running' RETURNING job_id",
         )
         .bind(status.as_str())
         .bind(result.exit_code)
-        .bind(&result.output)
-        .bind(&result.error)
+        .bind(hash)
         .bind(result.duration_ms)
         .bind(to_ts(Utc::now()))
         .bind(result.run_id.to_string())
         .bind(result.agent_id.to_string())
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        if update.rows_affected() == 1 {
+        if let Some(job_id) = job_id {
+            if let Some(log) = log {
+                self.run_logs
+                    .write(parse_uuid(&job_id)?, result.run_id, log)
+                    .await?;
+            }
+            tx.commit().await.map_err(db_err)?;
             return Ok(());
+        }
+
+        if retry_safe {
+            let accepted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM job_runs WHERE id = ? AND agent_id = ? AND status = ? \
+                 AND exit_code IS ? AND log_hash IS ? AND lease_expired = 0 AND duration_ms IS ?)",
+            )
+            .bind(result.run_id.to_string()).bind(result.agent_id.to_string()).bind(status.as_str())
+            .bind(result.exit_code).bind(hash).bind(result.duration_ms)
+            .fetch_one(&mut *tx).await.map_err(db_err)?;
+            if accepted {
+                return Ok(());
+            }
         }
 
         let existing: Option<String> =
             sqlx::query_scalar("SELECT status FROM job_runs WHERE id = ?")
                 .bind(result.run_id.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
 
@@ -610,11 +843,10 @@ impl Store {
     /// Fail runs whose agent stopped reporting before the lease expired.
     pub async fn expire_leases(&self, now: DateTime<Utc>) -> CsResult<u64> {
         let result = sqlx::query(
-            "UPDATE job_runs SET status = 'failed', error = ?, finished_at = ?, \
+            "UPDATE job_runs SET status = 'failed', lease_expired = 1, finished_at = ?, \
              lease_expires_at = NULL
              WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
         )
-        .bind("lease expired before the agent reported a result")
         .bind(to_ts(now))
         .bind(to_ts(now))
         .execute(&self.pool)
@@ -642,13 +874,14 @@ impl Store {
         if let Some(raw_id) = existing {
             let id = parse_uuid(&raw_id)?;
             sqlx::query(
-                "UPDATE agents SET os = ?, arch = ?, version = ?, labels = ?, capacity = ?, \
-                 status = 'online', last_heartbeat_at = ? WHERE id = ?",
+                "UPDATE agents SET os = ?, arch = ?, version = ?, labels = ?, label = ?, capacity = ?, \
+                 status = 'online', last_heartbeat_at = ?, ready_releases = NULL WHERE id = ?",
             )
             .bind(&request.os)
             .bind(&request.arch)
             .bind(&request.version)
             .bind(labels)
+            .bind(&request.label)
             .bind(request.capacity.max(1))
             .bind(&now)
             .bind(id.to_string())
@@ -660,8 +893,8 @@ impl Store {
 
         let id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO agents (id, name, hostname, os, arch, version, labels, capacity, status, \
-             last_heartbeat_at, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?)",
+            "INSERT INTO agents (id, name, hostname, os, arch, version, labels, label, capacity, \
+             status, last_heartbeat_at, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?)",
         )
         .bind(id.to_string())
         .bind(&request.name)
@@ -670,6 +903,7 @@ impl Store {
         .bind(&request.arch)
         .bind(&request.version)
         .bind(labels)
+        .bind(&request.label)
         .bind(request.capacity.max(1))
         .bind(&now)
         .bind(&now)
@@ -680,14 +914,35 @@ impl Store {
         Ok(id)
     }
 
-    pub async fn heartbeat_agent(&self, id: Uuid) -> CsResult<()> {
-        let result =
-            sqlx::query("UPDATE agents SET status = 'online', last_heartbeat_at = ? WHERE id = ?")
-                .bind(to_ts(Utc::now()))
-                .bind(id.to_string())
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
+    pub async fn record_agent_contact(
+        &self,
+        id: Uuid,
+        polled: bool,
+        ready: Option<&[String]>,
+        failed: Option<&[String]>,
+    ) -> CsResult<()> {
+        let json = |ids: Option<&[String]>| {
+            ids.map(serde_json::to_string)
+                .transpose()
+                .map_err(CsError::internal)
+        };
+        let ready_json = json(ready)?;
+        let result = sqlx::query(
+            "UPDATE agents SET status = 'online', last_heartbeat_at = ?,
+             ready_releases = CASE WHEN ? THEN ? ELSE ready_releases END,
+             failed_releases = CASE WHEN ? THEN ? ELSE failed_releases END,
+             local_release = COALESCE(?, local_release) WHERE id = ?",
+        )
+        .bind(to_ts(Utc::now()))
+        .bind(polled || ready.is_some())
+        .bind(&ready_json)
+        .bind(failed.is_some())
+        .bind(json(failed)?)
+        .bind(ready.and_then(|ids| ids.first()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
 
         if result.rows_affected() == 0 {
             return Err(CsError::not_found(format!(
@@ -695,6 +950,16 @@ impl Store {
             )));
         }
         Ok(())
+    }
+
+    pub async fn current_release_id(&self) -> CsResult<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT commit_id FROM script_publications WHERE scope = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&self.script_scope)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     pub async fn get_agent(&self, id: Uuid) -> CsResult<Agent> {
@@ -708,17 +973,63 @@ impl Store {
         row_to_agent(&row)
     }
 
-    pub async fn list_agents(&self) -> CsResult<Vec<Agent>> {
-        let sql = format!("SELECT {AGENT_COLUMNS} FROM agents ORDER BY last_heartbeat_at DESC");
+    pub async fn list_agents(&self) -> CsResult<Vec<AgentOverview>> {
+        let sql = format!(
+            "WITH active AS (SELECT commit_id FROM script_publications WHERE scope = ? ORDER BY id DESC LIMIT 1)
+             SELECT {AGENT_COLUMNS}, active.commit_id AS release_id, agents.local_release AS local_id,
+                    EXISTS (SELECT 1 FROM json_each(agents.ready_releases) WHERE value = active.commit_id) AS is_ready,
+                    EXISTS (SELECT 1 FROM json_each(agents.failed_releases) WHERE value = active.commit_id) AS failed,
+                    local.manifest ->> '$.version.summary' AS local_summary,
+                    (SELECT published_at FROM script_publications WHERE commit_id = local.commit_id
+                       ORDER BY id LIMIT 1) AS local_published_at
+             FROM agents LEFT JOIN active ON 1 = 1
+             LEFT JOIN script_releases local ON local.commit_id = agents.local_release
+             ORDER BY last_heartbeat_at DESC"
+        );
         let rows = sqlx::query(&sql)
+            .bind(&self.script_scope)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
-        rows.iter().map(row_to_agent).collect()
+        rows.iter()
+            .map(|row| {
+                let agent = row_to_agent(row)?;
+                let version_id: Option<String> = row.try_get("release_id").map_err(db_err)?;
+                let failed: bool = row.try_get("failed").map_err(db_err)?;
+                let ready: bool = row.try_get("is_ready").map_err(db_err)?;
+                let script_release = version_id.map(|version_id| AgentScriptRelease {
+                    version_id,
+                    status: if ready {
+                        AgentReleaseStatus::Ready
+                    } else if failed {
+                        AgentReleaseStatus::Failed
+                    } else {
+                        AgentReleaseStatus::NotReady
+                    },
+                });
+                let local_id: Option<String> = row.try_get("local_id").map_err(db_err)?;
+                let published_at: Option<String> =
+                    row.try_get("local_published_at").map_err(db_err)?;
+                let local_script_release = match (local_id, published_at) {
+                    (Some(version_id), Some(published_at)) => Some(AgentLocalScriptRelease {
+                        version_id,
+                        published_at: parse_ts(&published_at)?,
+                        summary: row.try_get("local_summary").map_err(db_err)?,
+                    }),
+                    _ => None,
+                };
+                Ok(AgentOverview {
+                    agent,
+                    script_release,
+                    local_script_release,
+                })
+            })
+            .collect()
     }
 
-    pub async fn delete_agent(&self, id: Uuid) -> CsResult<()> {
-        let result = sqlx::query("DELETE FROM agents WHERE id = ?")
+    pub async fn set_agent_accepts_tasks(&self, id: Uuid, accepts_tasks: bool) -> CsResult<()> {
+        let result = sqlx::query("UPDATE agents SET accepts_tasks = ? WHERE id = ?")
+            .bind(accepts_tasks)
             .bind(id.to_string())
             .execute(&self.pool)
             .await
@@ -727,6 +1038,16 @@ impl Store {
             return Err(CsError::not_found(format!("agent `{id}` not found")));
         }
         Ok(())
+    }
+
+    pub async fn delete_agent(&self, id: Uuid, allow_disabled: bool) -> CsResult<bool> {
+        let result = sqlx::query("DELETE FROM agents WHERE id = ? AND (accepts_tasks = 1 OR ?)")
+            .bind(id.to_string())
+            .bind(allow_disabled)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(result.rows_affected() != 0)
     }
 
     pub async fn mark_stale_agents(&self, now: DateTime<Utc>, offline_secs: i64) -> CsResult<u64> {
@@ -857,8 +1178,9 @@ fn row_to_run(row: &SqliteRow) -> CsResult<JobRun> {
         trigger: TriggerKind::from_str(&trigger).map_err(CsError::internal)?,
         attempt: row.try_get("attempt").map_err(db_err)?,
         exit_code: exit_code.map(|code| code as i32),
-        output: row.try_get("output").map_err(db_err)?,
-        error: row.try_get("error").map_err(db_err)?,
+        output: None,
+        stderr: None,
+        error: None,
         duration_ms: row.try_get("duration_ms").map_err(db_err)?,
         queued_at: parse_ts(&row.try_get::<String, _>("queued_at").map_err(db_err)?)?,
         started_at: parse_optional_ts(row.try_get("started_at").map_err(db_err)?)?,
@@ -877,8 +1199,10 @@ fn row_to_agent(row: &SqliteRow) -> CsResult<Agent> {
         arch: row.try_get("arch").map_err(db_err)?,
         version: row.try_get("version").map_err(db_err)?,
         labels: parse_labels(&row.try_get::<String, _>("labels").map_err(db_err)?)?,
+        label: row.try_get("label").map_err(db_err)?,
         capacity: row.try_get("capacity").map_err(db_err)?,
         status: AgentStatus::from_str(&status).map_err(CsError::internal)?,
+        accepts_tasks: row.try_get("accepts_tasks").map_err(db_err)?,
         last_heartbeat_at: parse_ts(
             &row.try_get::<String, _>("last_heartbeat_at")
                 .map_err(db_err)?,

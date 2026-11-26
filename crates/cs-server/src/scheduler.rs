@@ -21,8 +21,7 @@ struct ScheduleState {
 ///
 /// Once per second it:
 /// 1. refreshes the job list and queues runs whose schedule is due,
-/// 2. fails runs whose lease expired (agent crash / network partition),
-/// 3. flips agents without a recent heartbeat to `offline`.
+/// 2. fails runs whose lease expired (agent crash / network partition).
 pub struct Scheduler;
 
 impl Scheduler {
@@ -39,6 +38,32 @@ impl Scheduler {
                 ticker.tick().await;
                 if let Err(err) = tick(&state, &mut states).await {
                     error!(error = %err, "scheduler tick failed");
+                }
+            }
+        })
+    }
+
+    /// Check agent contact independently of job scheduling and lease expiry.
+    pub fn spawn_agent_offline_check(state: AppState) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut settings = state.runtime_config.subscribe();
+            loop {
+                let policy = settings.borrow_and_update().agent_heartbeat;
+                match state
+                    .store
+                    .mark_stale_agents(Utc::now(), policy.offline_after_secs)
+                    .await
+                {
+                    Ok(count) if count > 0 => {
+                        info!(count, "agents without heartbeat marked offline")
+                    }
+                    Ok(_) => {}
+                    Err(err) => error!(error = %err, "agent offline check failed"),
+                }
+                // A policy change wakes the checker, even during a long interval.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(policy.check_interval_secs)) => {}
+                    change = settings.changed() => if change.is_err() { break; },
                 }
             }
         })
@@ -114,14 +139,6 @@ async fn tick(state: &AppState, states: &mut HashMap<Uuid, ScheduleState>) -> Cs
     let expired = state.store.expire_leases(now).await?;
     if expired > 0 {
         warn!(count = expired, "expired leases marked as failed");
-    }
-
-    let offline = state
-        .store
-        .mark_stale_agents(now, state.config.agent_offline_secs)
-        .await?;
-    if offline > 0 {
-        info!(count = offline, "agents without heartbeat marked offline");
     }
 
     Ok(())

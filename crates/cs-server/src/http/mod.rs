@@ -1,25 +1,31 @@
 pub mod agent_api;
 pub mod agents;
 pub mod auth;
+mod console;
 pub mod dashboard;
 pub mod jobs;
 pub mod runs;
 mod script_releases;
 pub mod scripts;
+mod settings;
 
-use axum::extract::State;
-use axum::routing::{delete, get, post};
-use axum::{middleware, Json, Router};
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::routing::{delete, get, post, put};
+use axum::{middleware, Extension, Json, Router};
+use cs_core::api::{WorkspaceCatalog, MAX_AGENT_BATCH_BYTES};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::workspaces::Workspaces;
 
 use self::agent_api::{heartbeat, poll, register, submit_result};
+pub use self::console::ConsoleAuth;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PaginationQuery {
@@ -35,12 +41,17 @@ pub fn resolve_pagination(query: &PaginationQuery) -> (i64, i64) {
 }
 
 /// Build the complete application router.
-pub fn router(state: AppState) -> Router {
-    let agent_routes = Router::new()
-        .route("/agent/register", post(register))
-        .route("/agent/heartbeat", post(heartbeat))
-        .route("/agent/poll", post(poll))
-        .route("/agent/runs/result", post(submit_result))
+pub fn router(state: AppState, console: ConsoleAuth) -> Router {
+    let states = Workspaces::from([("default".into(), state)]);
+    workspace_router(
+        crate::workspaces::catalog("default".into(), &states),
+        states,
+        console,
+    )
+}
+
+fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id: String) -> Router {
+    let mut agent_routes = Router::new()
         .route(
             "/agent/script-releases/{commit}",
             get(script_releases::manifest),
@@ -48,11 +59,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/agent/script-releases/{commit}/blobs/{hash}",
             get(script_releases::blob),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_agent_token,
-        ));
+        );
+    if legacy {
+        agent_routes = agent_routes
+            .route("/agent/register", post(register))
+            .route("/agent/heartbeat", post(heartbeat))
+            .route("/agent/poll", post(poll))
+            .route("/agent/runs/result", post(submit_result));
+    }
+    let agent_routes = agent_routes.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::require_agent_token,
+    ));
 
     let release_routes = Router::new()
         .route(
@@ -68,8 +86,7 @@ pub fn router(state: AppState) -> Router {
             auth::require_script_releases,
         ));
 
-    let api = Router::new()
-        .route("/health", get(health))
+    Router::new()
         .route("/dashboard/summary", get(dashboard::summary))
         .route("/jobs", get(jobs::list).post(jobs::create))
         .route(
@@ -88,24 +105,115 @@ pub fn router(state: AppState) -> Router {
             get(scripts::get_one).put(scripts::update),
         )
         .route("/agents", get(agents::list))
-        .route("/agents/{id}", delete(agents::remove))
-        .merge(agent_routes)
+        .route("/agents/heartbeat-policy", get(agents::heartbeat_policy))
+        .route(
+            "/agents/{id}",
+            delete(agents::remove).merge(
+                axum::routing::patch(agents::update)
+                    .layer(DefaultBodyLimit::max(4096))
+                    .layer(middleware::from_fn(console::require_admin)),
+            ),
+        )
         .merge(release_routes)
-        // Unknown API paths must not fall through to the SPA index.html.
-        .fallback(api_not_found)
-        .with_state(state.clone());
+        .route_layer(middleware::from_fn_with_state(
+            (console, workspace_id),
+            console::require_workspace,
+        ))
+        .merge(agent_routes)
+        .with_state(state)
+}
+
+pub fn workspace_router(
+    catalog: WorkspaceCatalog,
+    states: Workspaces,
+    console: ConsoleAuth,
+) -> Router {
+    let default = states[&catalog.default_id].clone();
+    let batch = agent_api::BatchState {
+        default_id: catalog.default_id.clone(),
+        states: Arc::new(states),
+    };
+    let account_routes = Router::new()
+        .route(
+            "/auth/login",
+            post(console::login).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/auth/logout", post(console::logout))
+        .route_layer(middleware::from_fn(auth::require_same_origin))
+        .route("/auth/me", get(console::me))
+        .with_state(console.clone());
+    let user_routes = Router::new()
+        .route("/users", get(console::users).post(console::create))
+        .route(
+            "/users/{username}",
+            axum::routing::patch(console::update).delete(console::remove),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .route_layer(middleware::from_fn(console::require_admin))
+        .with_state(console.clone());
+    let console_routes = Router::new()
+        .route(
+            "/settings/agent-heartbeat",
+            get(settings::get)
+                .merge(put(settings::update).layer(middleware::from_fn(auth::require_same_origin)))
+                .with_state(default.clone()),
+        )
+        .route(
+            "/settings/log-capture",
+            put(settings::update_log_capture)
+                .layer(middleware::from_fn(auth::require_same_origin))
+                .with_state(default.clone()),
+        )
+        .route("/workspaces", get(console::workspaces))
+        .merge(user_routes)
+        .route_layer(middleware::from_fn_with_state(
+            console.clone(),
+            console::require_console,
+        ))
+        .layer(Extension(Arc::new(catalog)));
+    let mut api = scoped_api(
+        default.clone(),
+        true,
+        console.clone(),
+        batch.default_id.clone(),
+    )
+    .merge(console_routes)
+    .merge(account_routes)
+    .route("/health", get(health).with_state(default.clone()))
+    .merge(
+        Router::new()
+            .route(
+                "/agent/contact",
+                post(agent_api::contact).layer(DefaultBodyLimit::max(MAX_AGENT_BATCH_BYTES)),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                default.clone(),
+                auth::require_agent_token,
+            ))
+            .with_state(batch.clone()),
+    );
+    for (id, state) in batch.states.iter() {
+        api = api.nest(
+            &format!("/workspaces/{id}"),
+            scoped_api(state.clone(), false, console.clone(), id.clone()),
+        );
+    }
 
     let mut app = Router::new()
-        .nest("/api/v1", api)
-        .layer(CorsLayer::permissive())
+        // Unknown API paths must not fall through to the SPA index.html.
+        .nest(
+            "/api",
+            Router::new().nest("/v1", api).fallback(api_not_found),
+        )
         .layer(TraceLayer::new_for_http());
 
-    let index = state.config.web_dir.join("index.html");
+    let index = default.config.web_dir.join("index.html");
     if index.is_file() {
         // Any unmatched path is handed to the SPA so client-side routes such as
         // `/jobs` load the Vue app instead of returning 404.
-        app = app
-            .fallback_service(ServeDir::new(&state.config.web_dir).fallback(ServeFile::new(index)));
+        app = app.fallback_service(
+            ServeDir::new(&default.config.web_dir).fallback(ServeFile::new(index)),
+        );
     } else {
         app = app.route("/", get(root_hint));
     }

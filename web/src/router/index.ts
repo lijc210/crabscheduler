@@ -1,10 +1,18 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
+import { clearSession, consoleIdentity, initializeSession } from '@/api/auth'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
 
 const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior: (_to, _from, savedPosition) => savedPosition ?? { top: 0 },
   routes: [
+    {
+      path: '/login',
+      name: 'login',
+      component: () => import('@/views/LoginView.vue'),
+      meta: { title: '登录' },
+    },
     {
       path: '/',
       component: DefaultLayout,
@@ -45,10 +53,41 @@ const router = createRouter({
           component: () => import('@/views/AgentsView.vue'),
           meta: { title: '执行节点' },
         },
+        {
+          path: 'settings',
+          name: 'settings',
+          component: () => import('@/views/SettingsView.vue'),
+          meta: { title: '参数配置', global: true },
+        },
+        {
+          path: 'users',
+          name: 'users',
+          component: () => import('@/views/UsersView.vue'),
+          meta: { title: '用户管理', global: true, adminOnly: true },
+        },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
+})
+
+router.beforeEach(async (to) => {
+  try {
+    await initializeSession()
+  } catch {
+    // Keep the login form accessible when the server is temporarily unavailable.
+  }
+  if (to.name === 'login') return consoleIdentity.value ? { name: 'dashboard' } : true
+  if (!consoleIdentity.value) return { name: 'login', query: { next: to.fullPath } }
+  if (to.meta.adminOnly && !consoleIdentity.value.isAdmin) return { name: 'dashboard' }
+})
+
+window.addEventListener('cs-session-expired', () => {
+  clearSession()
+  const current = router.currentRoute.value
+  if (current.name !== 'login') {
+    void router.replace({ name: 'login', query: { next: current.fullPath } })
+  }
 })
 
 router.afterEach((to) => {

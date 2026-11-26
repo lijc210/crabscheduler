@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use cs_core::api::{
-    AgentRegisterRequest, AgentRegisterResponse, HeartbeatRequest, PollRequest, PollResponse,
-    TaskResultRequest,
+    AgentContactRequest, AgentContactResponse, AgentRegisterRequest, AgentRegisterResponse,
+    AgentReleaseReport, HeartbeatRequest, HeartbeatResponse, PollRequest, PollResponse,
+    TaskResultRequest, AGENT_POLL_INTERVAL_HEADER, MAX_AGENT_POLL_INTERVAL_SECS,
 };
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Response};
@@ -25,6 +26,19 @@ pub fn build(token: &str) -> anyhow::Result<Client> {
         .map_err(Into::into)
 }
 
+pub async fn contact(
+    client: &Client,
+    server_url: &str,
+    request: &AgentContactRequest,
+) -> anyhow::Result<AgentContactResponse> {
+    let response = client
+        .post(endpoint(server_url, "/api/v1/agent/contact"))
+        .json(request)
+        .send()
+        .await?;
+    Ok(ensure_success(response).await?.json().await?)
+}
+
 pub async fn register(
     client: &Client,
     server_url: &str,
@@ -39,14 +53,32 @@ pub async fn register(
     Ok(body.agent_id)
 }
 
-pub async fn heartbeat(client: &Client, server_url: &str, agent_id: Uuid) -> anyhow::Result<()> {
+pub async fn heartbeat(
+    client: &Client,
+    server_url: &str,
+    agent_id: Uuid,
+    releases: AgentReleaseReport,
+) -> anyhow::Result<(PollResponse, Option<Duration>)> {
     let response = client
         .post(endpoint(server_url, "/api/v1/agent/heartbeat"))
-        .json(&HeartbeatRequest { agent_id })
+        .json(&HeartbeatRequest { agent_id, releases })
         .send()
         .await?;
-    ensure_success(response).await?;
-    Ok(())
+    let response = ensure_success(response).await?;
+    let interval = poll_interval(&response);
+    let current_release = if response.status() == reqwest::StatusCode::NO_CONTENT {
+        None
+    } else {
+        Some(response.json::<HeartbeatResponse>().await?.pending_release)
+    };
+    Ok((
+        PollResponse {
+            tasks: Vec::new(),
+            pending_release: None,
+            current_release,
+        },
+        interval,
+    ))
 }
 
 pub async fn poll(
@@ -54,18 +86,33 @@ pub async fn poll(
     server_url: &str,
     agent_id: Uuid,
     capacity: i64,
-    ready_releases: Option<Vec<String>>,
-) -> anyhow::Result<PollResponse> {
+    releases: AgentReleaseReport,
+) -> anyhow::Result<(PollResponse, Option<Duration>)> {
     let response = client
         .post(endpoint(server_url, "/api/v1/agent/poll"))
         .json(&PollRequest {
             agent_id,
             capacity,
-            ready_releases,
+            releases,
         })
         .send()
         .await?;
-    Ok(ensure_success(response).await?.json().await?)
+    let response = ensure_success(response).await?;
+    let interval = poll_interval(&response);
+    Ok((response.json().await?, interval))
+}
+
+fn poll_interval(response: &Response) -> Option<Duration> {
+    let secs = response
+        .headers()
+        .get(AGENT_POLL_INTERVAL_HEADER)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    (1..=MAX_AGENT_POLL_INTERVAL_SECS)
+        .contains(&secs)
+        .then(|| Duration::from_secs(secs))
 }
 
 pub(crate) async fn download(

@@ -1,58 +1,52 @@
+use anyhow::Context;
 use clap::Parser;
-use cs_server::{http, scheduler::Scheduler, state::AppState, store::Store, Config};
+use cs_server::{http, scheduler::Scheduler, workspaces, Config};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    if let Err(error) = dotenvy::from_filename(".env.server") {
+        anyhow::ensure!(
+            error.not_found(),
+            "unable to load .env.server; check its permissions and format"
+        );
+    }
     let config = Config::parse();
-    let scripts_root = if config.script_release_enabled {
-        anyhow::ensure!(
-            config.agent_token != "dev-agent-token-change-me" && config.agent_token.len() >= 16,
-            "script releases require a non-default CS_AGENT_TOKEN of at least 16 characters"
-        );
-        let scripts = tokio::fs::canonicalize(&config.scripts_dir)
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!("CS_SCRIPTS_DIR must already exist for script releases: {err}")
-            })?;
-        tokio::fs::create_dir_all(&config.script_release_dir).await?;
-        let releases = tokio::fs::canonicalize(&config.script_release_dir).await?;
-        anyhow::ensure!(
-            !releases.starts_with(&scripts),
-            "CS_SCRIPT_RELEASE_DIR must be outside CS_SCRIPTS_DIR"
-        );
-        if let Ok(web_dir) = tokio::fs::canonicalize(&config.web_dir).await {
-            anyhow::ensure!(
-                !releases.starts_with(web_dir),
-                "CS_SCRIPT_RELEASE_DIR must not be served as static content"
-            );
-        }
-        Some(scripts)
-    } else {
-        None
-    };
+    let admin = std::env::var("CS_ADMIN_USERNAME")
+        .context("set CS_ADMIN_USERNAME before starting cs-server")?;
+    let password = std::env::var("CS_ADMIN_PASSWORD")
+        .context("set CS_ADMIN_PASSWORD before starting cs-server")?;
+    let secure_cookie = std::env::var("CS_AUTH_COOKIE_SECURE")
+        .unwrap_or_else(|_| "false".into())
+        .parse::<bool>()
+        .context("CS_AUTH_COOKIE_SECURE must be true or false")?;
     init_tracing(&config.log);
-
-    let store = Store::connect(&config.database_url).await?;
-    let state = AppState::new(store, config, scripts_root)?;
-
-    let _scheduler = Scheduler::spawn(state.clone());
-
-    let listener = tokio::net::TcpListener::bind(&state.config.bind)
+    let (catalog, states) = workspaces::load(config.clone()).await?;
+    let auth = http::ConsoleAuth::new(
+        states[&catalog.default_id].store.clone(),
+        &admin,
+        password,
+        secure_cookie,
+    )
+    .await?;
+    let listener = tokio::net::TcpListener::bind(&config.bind)
         .await
-        .map_err(|err| anyhow::anyhow!("failed to bind {}: {err}", state.config.bind))?;
+        .map_err(|err| anyhow::anyhow!("failed to bind {}: {err}", config.bind))?;
+    for state in states.values() {
+        Scheduler::spawn(state.clone());
+        Scheduler::spawn_agent_offline_check(state.clone());
+    }
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "crabscheduler server listening");
 
-    if !state.config.web_dir.join("index.html").is_file() {
+    if !config.web_dir.join("index.html").is_file() {
         tracing::warn!(
-            path = %state.config.web_dir.display(),
+            path = %config.web_dir.display(),
             "web UI bundle not found; run `npm run build` in web/ to serve the dashboard"
         );
     }
 
-    axum::serve(listener, http::router(state))
+    axum::serve(listener, http::workspace_router(catalog, states, auth))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

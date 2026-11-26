@@ -1,15 +1,15 @@
 <template>
-  <v-dialog v-model="open" max-width="760" :persistent="saving">
+  <v-dialog v-model="open" max-width="760" :fullscreen="xs" :persistent="saving" scrollable aria-labelledby="job-form-title">
     <v-card>
       <v-card-title class="d-flex align-center ga-3 pt-5 px-6">
         <v-icon
           :icon="isEditing ? 'mdi-pencil-outline' : 'mdi-plus-circle-outline'"
           color="primary"
         />
-        <span>{{ isEditing ? '编辑任务' : '新建任务' }}</span>
+        <span id="job-form-title">{{ isEditing ? '编辑任务' : '新建任务' }}</span>
       </v-card-title>
 
-      <v-card-text class="px-6">
+      <v-card-text class="px-4 px-sm-6 break-anywhere">
         <v-alert
           v-if="error"
           type="error"
@@ -182,10 +182,13 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
+import { useDisplay } from 'vuetify'
 
 import { agentsApi, jobsApi, scriptsApi } from '@/api'
 import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
 import type { Agent, GitVersion, JobView, ScheduleKind, ScriptSummary } from '@/types'
+
+const { xs } = useDisplay()
 
 const props = defineProps<{
   modelValue: boolean
@@ -259,7 +262,7 @@ const agentsError = ref<string | null>(null)
 
 const agentOptions = computed(() => {
   const options = agents.value.map((agent) => ({
-    title: `${agent.name} · ${agent.hostname}${agent.status === 'offline' ? '（离线）' : ''}`,
+    title: `${agent.name} · ${agent.hostname}${agent.status === 'offline' ? '（离线）' : ''}${agent.acceptsTasks ? '' : '（停止接收任务）'}`,
     value: agent.id,
   }))
   const knownIds = new Set(options.map((option) => option.value))

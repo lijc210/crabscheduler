@@ -1,0 +1,537 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use cs_core::api::{ConsoleIdentity, ConsoleUser, WorkspaceCatalog};
+use cs_core::{release::sha256, CsError};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::{error::ApiError, Store};
+
+const COOKIE: &str = "cs_session";
+const SESSION_SECS: u64 = 8 * 60 * 60;
+const MAX_SESSIONS: usize = 4096;
+const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_LIMIT: usize = 30;
+
+#[derive(Clone)]
+pub struct ConsoleAuth(Arc<Inner>);
+
+struct Inner {
+    admin: String,
+    admin_hash: String,
+    secure_cookie: bool,
+    store: Store,
+    sessions: Mutex<HashMap<String, Session>>,
+    // Serialize credential changes with login so a reset or deletion cannot race a new session.
+    credentials: Mutex<VecDeque<Instant>>,
+}
+
+struct Session {
+    identity: ConsoleIdentity,
+    expires: Instant,
+}
+
+#[derive(Clone)]
+pub(super) struct Access {
+    identity: ConsoleIdentity,
+    workspace_ids: Vec<String>,
+}
+
+impl Access {
+    pub(super) fn is_admin(&self) -> bool {
+        self.identity.is_admin
+    }
+
+    fn allows(&self, id: &str) -> bool {
+        self.identity.is_admin || self.workspace_ids.iter().any(|allowed| allowed == id)
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Credentials {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UserUpdate {
+    password: Option<String>,
+    enabled: Option<bool>,
+    can_write: Option<bool>,
+    workspace_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UserCreate {
+    #[serde(flatten)]
+    credentials: Credentials,
+    #[serde(default)]
+    can_write: bool,
+    #[serde(default)]
+    workspace_ids: Vec<String>,
+}
+
+impl ConsoleAuth {
+    pub async fn new(
+        store: Store,
+        admin: &str,
+        password: String,
+        secure_cookie: bool,
+    ) -> anyhow::Result<Self> {
+        let Some(admin) = username(admin) else {
+            anyhow::bail!(
+                "CS_ADMIN_USERNAME must contain 1–64 letters, digits, dots, underscores or hyphens"
+            );
+        };
+        anyhow::ensure!(
+            valid_password(&password),
+            "CS_ADMIN_PASSWORD must be 12–256 bytes"
+        );
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM console_users WHERE username = ?)")
+                .bind(&admin)
+                .fetch_one(&store.pool)
+                .await?;
+        anyhow::ensure!(
+            !exists,
+            "CS_ADMIN_USERNAME conflicts with an existing console user"
+        );
+        let admin_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+            .await?
+            .map_err(|error| {
+                anyhow::anyhow!("unable to initialize console authentication: {error}")
+            })?;
+        Ok(Self(Arc::new(Inner {
+            admin,
+            admin_hash,
+            secure_cookie,
+            store,
+            sessions: Mutex::default(),
+            credentials: Mutex::default(),
+        })))
+    }
+
+    async fn access(&self, headers: &HeaderMap) -> Result<Access, ApiError> {
+        let token = session_key(headers).ok_or_else(login_required)?;
+        let mut identity = {
+            let mut sessions = self.0.sessions.lock().await;
+            match sessions.get(&token) {
+                Some(session) if session.expires > Instant::now() => session.identity.clone(),
+                _ => {
+                    sessions.remove(&token);
+                    return Err(login_required());
+                }
+            }
+        };
+        let workspace_ids = if identity.is_admin {
+            Vec::new()
+        } else {
+            // Look up current grants on each request; sessions cannot retain stale access.
+            let (can_write, ids) = sqlx::query_as::<_, (bool, String)>(
+                "SELECT can_write, workspace_ids FROM console_users WHERE username = ? AND enabled = 1",
+            )
+            .bind(&identity.username)
+            .fetch_optional(&self.0.store.pool)
+            .await
+            .map_err(internal)?
+            .ok_or_else(login_required)?;
+            identity.can_write = can_write;
+            serde_json::from_str(&ids).map_err(internal)?
+        };
+        Ok(Access {
+            identity,
+            workspace_ids,
+        })
+    }
+
+    fn managed_name(&self, raw: &str) -> Result<String, ApiError> {
+        let name = username(raw).ok_or_else(|| {
+            ApiError::bad_request("用户名须为 1–64 个字母、数字、点、下划线或连字符")
+        })?;
+        if name == self.0.admin {
+            return Err(ApiError::bad_request("内置管理员只能通过环境变量配置"));
+        }
+        Ok(name)
+    }
+
+    fn cookie(&self, value: &str, age: u64) -> HeaderValue {
+        let secure = if self.0.secure_cookie { "; Secure" } else { "" };
+        HeaderValue::from_str(&format!(
+            "{COOKIE}={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"
+        ))
+        .expect("generated session cookie is valid")
+    }
+
+    async fn revoke(&self, username: &str) {
+        self.0.sessions.lock().await.retain(|_, session| {
+            session.identity.is_admin || session.identity.username != username
+        });
+    }
+}
+
+fn username(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    (!raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    .then(|| raw.to_ascii_lowercase())
+}
+
+fn valid_password(value: &str) -> bool {
+    (12..=256).contains(&value.len()) && !value.trim().is_empty()
+}
+
+fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
+    let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+}
+
+async fn new_hash(password: String) -> Result<String, ApiError> {
+    if !valid_password(&password) {
+        return Err(ApiError::bad_request(
+            "密码长度须为 12–256 字节，且不能全为空白",
+        ));
+    }
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(internal)?
+        .map_err(internal)
+}
+
+fn internal(error: impl std::fmt::Display) -> ApiError {
+    ApiError::from(CsError::internal(error))
+}
+
+fn session_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .find(|(name, value)| {
+            *name == COOKIE && value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|(_, token)| sha256(token.as_bytes()))
+}
+
+fn login_required() -> ApiError {
+    ApiError::unauthorized("请先登录")
+}
+
+pub(super) fn forbidden() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "forbidden", "此操作仅限管理员")
+}
+
+fn too_many() -> ApiError {
+    ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_requests",
+        "登录请求过多，请稍后重试",
+    )
+}
+
+fn no_cache(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub(super) async fn require_console(
+    State(auth): State<ConsoleAuth>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let access = auth.access(request.headers()).await?;
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        super::auth::ensure_same_origin(&request)?;
+        if !access.identity.is_admin {
+            return Err(forbidden());
+        }
+    }
+    request.extensions_mut().insert(access);
+    Ok(no_cache(next.run(request).await))
+}
+
+pub(super) async fn require_admin(
+    Extension(access): Extension<Access>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if !access.identity.is_admin {
+        return Err(forbidden());
+    }
+    Ok(next.run(request).await)
+}
+
+pub(super) async fn require_workspace(
+    State((auth, id)): State<(ConsoleAuth, String)>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let access = auth.access(request.headers()).await?;
+    if !access.allows(&id) {
+        return Err(super::api_not_found().await);
+    }
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        super::auth::ensure_same_origin(&request)?;
+        if !access.identity.can_write {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "此工作空间为只读",
+            ));
+        }
+    }
+    request.extensions_mut().insert(access);
+    Ok(no_cache(next.run(request).await))
+}
+
+pub(super) async fn workspaces(
+    Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
+    Extension(access): Extension<Access>,
+) -> Json<serde_json::Value> {
+    let ids: Vec<&String> = catalog.ids.iter().filter(|id| access.allows(id)).collect();
+    let default = if access.allows(&catalog.default_id) {
+        Some(&catalog.default_id)
+    } else {
+        ids.first().copied()
+    };
+    let git: std::collections::BTreeMap<_, _> = catalog
+        .git_repositories
+        .iter()
+        .filter(|(id, _)| access.allows(id))
+        .collect();
+    Json(serde_json::json!({ "defaultId": default, "ids": ids, "gitRepositories": git }))
+}
+
+fn valid_grants(catalog: &WorkspaceCatalog, mut ids: Vec<String>) -> Result<String, ApiError> {
+    ids.sort_unstable();
+    ids.dedup();
+    if !ids.iter().all(|id| catalog.ids.contains(id)) {
+        return Err(ApiError::bad_request("包含不存在的工作空间"));
+    }
+    serde_json::to_string(&ids).map_err(internal)
+}
+
+fn user_summary(
+    username: String,
+    enabled: bool,
+    can_write: bool,
+    ids: String,
+) -> Result<ConsoleUser, ApiError> {
+    Ok(ConsoleUser {
+        username,
+        enabled,
+        can_write,
+        workspace_ids: serde_json::from_str(&ids).map_err(internal)?,
+    })
+}
+
+pub(super) async fn login(
+    State(auth): State<ConsoleAuth>,
+    headers: HeaderMap,
+    Json(input): Json<Credentials>,
+) -> Result<Response, ApiError> {
+    let mut attempts = auth.0.credentials.try_lock().map_err(|_| too_many())?;
+    let now = Instant::now();
+    while attempts
+        .front()
+        .is_some_and(|instant| now.duration_since(*instant) >= LOGIN_WINDOW)
+    {
+        attempts.pop_front();
+    }
+    if attempts.len() >= LOGIN_LIMIT {
+        return Err(too_many());
+    }
+    attempts.push_back(now);
+    let invalid = || ApiError::unauthorized("用户名或密码错误，或账号已停用");
+    let name = username(&input.username).ok_or_else(invalid)?;
+    if !valid_password(&input.password) {
+        return Err(invalid());
+    }
+    let is_admin = name == auth.0.admin;
+    let row = if is_admin {
+        Some((auth.0.admin_hash.clone(), true, true))
+    } else {
+        sqlx::query_as::<_, (String, bool, bool)>(
+            "SELECT password_hash, enabled, can_write FROM console_users WHERE username = ?",
+        )
+        .bind(&name)
+        .fetch_optional(&auth.0.store.pool)
+        .await
+        .map_err(internal)?
+    };
+    let (hash, enabled, can_write) =
+        row.unwrap_or_else(|| (auth.0.admin_hash.clone(), false, false));
+    let correct = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&hash).is_ok_and(|hash| {
+            Argon2::default()
+                .verify_password(input.password.as_bytes(), &hash)
+                .is_ok()
+        })
+    })
+    .await
+    .map_err(internal)?;
+    if !correct || !enabled {
+        return Err(invalid());
+    }
+    let identity = ConsoleIdentity {
+        username: name,
+        is_admin,
+        can_write,
+    };
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let now = Instant::now();
+    let mut sessions = auth.0.sessions.lock().await;
+    sessions.retain(|_, session| session.expires > now);
+    if let Some(old) = session_key(&headers) {
+        sessions.remove(&old);
+    }
+    if sessions.len() >= MAX_SESSIONS {
+        return Err(too_many());
+    }
+    sessions.insert(
+        sha256(token.as_bytes()),
+        Session {
+            identity: identity.clone(),
+            expires: now + Duration::from_secs(SESSION_SECS),
+        },
+    );
+    Ok(no_cache(
+        (
+            [(header::SET_COOKIE, auth.cookie(&token, SESSION_SECS))],
+            Json(identity),
+        )
+            .into_response(),
+    ))
+}
+
+pub(super) async fn me(
+    State(auth): State<ConsoleAuth>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    Ok(no_cache(
+        Json(auth.access(&headers).await?.identity).into_response(),
+    ))
+}
+
+pub(super) async fn logout(State(auth): State<ConsoleAuth>, headers: HeaderMap) -> Response {
+    if let Some(key) = session_key(&headers) {
+        auth.0.sessions.lock().await.remove(&key);
+    }
+    no_cache(
+        (
+            StatusCode::NO_CONTENT,
+            [(header::SET_COOKIE, auth.cookie("", 0))],
+        )
+            .into_response(),
+    )
+}
+
+pub(super) async fn users(
+    State(auth): State<ConsoleAuth>,
+) -> Result<Json<Vec<ConsoleUser>>, ApiError> {
+    let rows = sqlx::query_as::<_, (String, bool, bool, String)>(
+        "SELECT username, enabled, can_write, workspace_ids FROM console_users ORDER BY username",
+    )
+    .fetch_all(&auth.0.store.pool)
+    .await
+    .map_err(internal)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(username, enabled, can_write, ids)| {
+                user_summary(username, enabled, can_write, ids)
+            })
+            .collect::<Result<_, _>>()?,
+    ))
+}
+
+pub(super) async fn create(
+    State(auth): State<ConsoleAuth>,
+    Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
+    Json(input): Json<UserCreate>,
+) -> Result<(StatusCode, Json<ConsoleUser>), ApiError> {
+    let name = auth.managed_name(&input.credentials.username)?;
+    let ids = valid_grants(&catalog, input.workspace_ids)?;
+    let _guard = auth.0.credentials.lock().await;
+    let hash = new_hash(input.credentials.password).await?;
+    let affected = sqlx::query("INSERT INTO console_users (username, password_hash, can_write, workspace_ids) VALUES (?, ?, ?, ?) ON CONFLICT(username) DO NOTHING")
+        .bind(&name).bind(hash).bind(input.can_write).bind(&ids).execute(&auth.0.store.pool).await.map_err(internal)?.rows_affected();
+    if affected == 0 {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "用户名已存在",
+        ));
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(user_summary(name, true, input.can_write, ids)?),
+    ))
+}
+
+pub(super) async fn update(
+    State(auth): State<ConsoleAuth>,
+    Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
+    Path(name): Path<String>,
+    Json(input): Json<UserUpdate>,
+) -> Result<Json<ConsoleUser>, ApiError> {
+    let name = auth.managed_name(&name)?;
+    let grants = input
+        .workspace_ids
+        .map(|ids| valid_grants(&catalog, ids))
+        .transpose()?;
+    let _guard = auth.0.credentials.lock().await;
+    let hash = match input.password {
+        Some(password) => Some(new_hash(password).await?),
+        None => None,
+    };
+    let (enabled, can_write, ids) = sqlx::query_as::<_, (bool, bool, String)>(
+        "UPDATE console_users SET password_hash = COALESCE(?, password_hash), enabled = COALESCE(?, enabled), \
+         can_write = COALESCE(?, can_write), workspace_ids = COALESCE(?, workspace_ids) WHERE username = ? \
+         RETURNING enabled, can_write, workspace_ids")
+        .bind(&hash).bind(input.enabled).bind(input.can_write).bind(&grants).bind(&name)
+        .fetch_optional(&auth.0.store.pool).await.map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+    if hash.is_some() || !enabled || input.can_write.is_some() || grants.is_some() {
+        auth.revoke(&name).await;
+    }
+    Ok(Json(user_summary(name, enabled, can_write, ids)?))
+}
+
+pub(super) async fn remove(
+    State(auth): State<ConsoleAuth>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let name = auth.managed_name(&name)?;
+    let _guard = auth.0.credentials.lock().await;
+    let affected = sqlx::query("DELETE FROM console_users WHERE username = ?")
+        .bind(&name)
+        .execute(&auth.0.store.pool)
+        .await
+        .map_err(internal)?
+        .rows_affected();
+    if affected == 0 {
+        return Err(ApiError::not_found("用户不存在"));
+    }
+    auth.revoke(&name).await;
+    Ok(StatusCode::NO_CONTENT)
+}

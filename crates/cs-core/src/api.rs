@@ -208,6 +208,25 @@ pub struct DashboardSummary {
     pub success_rate: f64,
 }
 
+// ── Console accounts ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleIdentity {
+    pub username: String,
+    pub is_admin: bool,
+    pub can_write: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleUser {
+    pub username: String,
+    pub enabled: bool,
+    pub can_write: bool,
+    pub workspace_ids: Vec<String>,
+}
+
 // ── Agent protocol ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +239,8 @@ pub struct AgentRegisterRequest {
     pub version: String,
     #[serde(default)]
     pub labels: Labels,
+    #[serde(default)]
+    pub label: String,
     pub capacity: i64,
 }
 
@@ -230,9 +251,114 @@ pub struct AgentRegisterResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentReleaseStatus {
+    Ready,
+    NotReady,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentScriptRelease {
+    pub version_id: String,
+    pub status: AgentReleaseStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOverview {
+    #[serde(flatten)]
+    pub agent: crate::model::Agent,
+    pub script_release: Option<AgentScriptRelease>,
+    pub local_script_release: Option<AgentLocalScriptRelease>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAgentRequest {
+    pub accepts_tasks: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHeartbeatPolicy {
+    pub poll_interval_secs: u64,
+    pub check_interval_secs: u64,
+    pub offline_after_secs: i64,
+}
+
+pub const MAX_LOG_CAPTURE_LINES: u32 = 10_000;
+pub const MAX_LOG_STREAM_KIB: u32 = 10_240;
+
+fn default_log_stream_kib() -> u32 {
+    256
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogCapturePolicy {
+    pub head_lines: u32,
+    pub tail_lines: u32,
+    #[serde(default = "default_log_stream_kib", rename = "maxStreamKiB")]
+    pub max_stream_kib: u32,
+}
+
+impl Default for LogCapturePolicy {
+    fn default() -> Self {
+        Self {
+            head_lines: 100,
+            tail_lines: 1000,
+            max_stream_kib: default_log_stream_kib(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSettings {
+    pub agent_heartbeat: AgentHeartbeatPolicy,
+    #[serde(default)]
+    pub log_capture: LogCapturePolicy,
+    /// Null until the database defaults have been changed.
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+pub const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 30;
+pub const MAX_AGENT_POLL_INTERVAL_SECS: u64 = i32::MAX as u64;
+pub const AGENT_POLL_INTERVAL_HEADER: &str = "x-cs-agent-poll-interval-secs";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLocalScriptRelease {
+    pub version_id: String,
+    pub published_at: DateTime<Utc>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentReleaseReport {
+    /// Absent on agents that do not support releases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_releases: Option<Vec<String>>,
+    /// Version IDs for which the most recent installation attempt failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_releases: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeartbeatRequest {
     pub agent_id: Uuid,
+    #[serde(flatten)]
+    pub releases: AgentReleaseReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatResponse {
+    pub pending_release: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,8 +367,8 @@ pub struct PollRequest {
     pub agent_id: Uuid,
     #[serde(default = "default_capacity")]
     pub capacity: i64,
-    /// Missing on older agents, which must never receive release-backed tasks.
-    pub ready_releases: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub releases: AgentReleaseReport,
 }
 
 fn default_capacity() -> i64 {
@@ -253,7 +379,10 @@ fn default_capacity() -> i64 {
 #[serde(rename_all = "camelCase")]
 pub struct PollResponse {
     pub tasks: Vec<TaskAssignment>,
+    /// Version required by an eligible queued run.
     pub pending_release: Option<String>,
+    /// Current publication, independently of queued runs.
+    pub current_release: Option<String>,
 }
 
 /// Everything an agent needs in order to execute one queued run.
@@ -278,6 +407,84 @@ pub struct TaskResultRequest {
     pub status: RunStatus,
     pub exit_code: Option<i32>,
     pub output: Option<String>,
+    /// Standard error, separate from standard output for new agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
+}
+/// Stable workspace identifier safe to use in URLs and local path components.
+pub fn valid_workspace_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCatalog {
+    pub default_id: String,
+    pub ids: Vec<String>,
+    /// Whether each workspace root is a Git worktree; null if it could not be classified.
+    #[serde(default)]
+    pub git_repositories: std::collections::BTreeMap<String, Option<bool>>,
+}
+
+pub const MAX_AGENT_WORKSPACES: usize = 32;
+pub const MAX_AGENT_BATCH_RESULTS: usize = 8;
+pub const MAX_AGENT_BATCH_BYTES: usize = 24 * 1024 * 1024;
+// Reserve 1 MiB for workspace metadata, separators and the surrounding object.
+pub const MAX_AGENT_BATCH_RESULT_BYTES: usize = MAX_AGENT_BATCH_BYTES - 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentContactRequest {
+    pub registration: AgentRegisterRequest,
+    pub capacity: usize,
+    pub workspaces: Vec<WorkspaceContact>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceContact {
+    /// Omitted only when addressing the legacy/default workspace.
+    pub workspace_id: Option<String>,
+    pub agent_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub releases: AgentReleaseReport,
+    #[serde(default)]
+    pub results: Vec<TaskResultRequest>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentContactResponse {
+    pub poll_interval_secs: u64,
+    #[serde(default)]
+    pub log_capture: LogCapturePolicy,
+    /// Replies appear in the same order as the submitted workspaces.
+    pub workspaces: Vec<WorkspaceContactResponse>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceContactResponse {
+    pub workspace_id: String,
+    pub agent_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub poll: PollResponse,
+    pub results: Vec<ResultReceipt>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultReceipt {
+    pub run_id: Uuid,
+    /// False means a transient problem; keep the result and retry it.
+    pub final_receipt: bool,
+    pub error: Option<String>,
 }

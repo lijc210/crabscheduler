@@ -224,6 +224,7 @@ pub struct JobRun {
     pub exit_code: Option<i32>,
     /// Captured stdout/stderr, truncated by the agent.
     pub output: Option<String>,
+    pub stderr: Option<String>,
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
     pub queued_at: DateTime<Utc>,
@@ -243,8 +244,11 @@ pub struct Agent {
     pub arch: String,
     pub version: String,
     pub labels: Labels,
+    #[serde(default)]
+    pub label: String,
     pub capacity: i64,
     pub status: AgentStatus,
+    pub accepts_tasks: bool,
     pub last_heartbeat_at: DateTime<Utc>,
     pub registered_at: DateTime<Utc>,
 }

@@ -1,0 +1,196 @@
+<template>
+  <div class="settings-page">
+    <h1 class="text-h5 font-weight-bold mb-1">参数配置</h1>
+    <p class="text-body-2 text-medium-emphasis mb-5">适用于所有工作空间。配置保存在数据库中，重启后保留。</p>
+
+    <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
+    <v-alert v-if="saved" type="success" variant="tonal" class="mb-4" role="status">
+      {{ saved }}
+    </v-alert>
+    <v-progress-linear v-if="loading" color="primary" indeterminate />
+    <v-btn v-else-if="!current" @click="load">重试</v-btn>
+
+    <v-card v-else rounded="lg" variant="outlined">
+      <v-card-title>Agent 上报与离线检测</v-card-title>
+      <v-card-subtitle class="text-wrap">来源：{{ current.updatedAt ? '数据库 · 自定义' : '数据库 · 系统默认' }} ·
+        最后修改：{{ current.updatedAt ? new Date(current.updatedAt).toLocaleString() : '尚未修改' }}
+      </v-card-subtitle>
+      <v-form @submit.prevent="save">
+        <v-card-text class="pt-5">
+          <v-text-field
+            v-for="field in fields" :key="field.key" v-model="draft[field.key]"
+            :label="field.label" type="number" min="1" :max="maxSeconds" step="1"
+            :hint="`当前生效：${current.agentHeartbeat[field.key]} 秒。${field.hint}`"
+            suffix="秒" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" class="mb-3"
+          />
+          <p class="text-body-2 text-medium-emphasis">
+            离线超时必须大于上报间隔，且不小于离线检查间隔。建议为网络抖动和节点接收新配置留出余量。
+          </p>
+          <p v-if="dirty && validation" class="text-error text-body-2 mt-2" role="status">{{ validation }}</p>
+        </v-card-text>
+        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
+          <v-btn variant="text" :disabled="!dirty || saving" @click="reset">撤销未保存修改</v-btn>
+          <v-spacer />
+          <v-btn type="submit" color="primary" variant="flat" :disabled="!dirty || !!validation" :loading="saving">保存配置</v-btn>
+        </v-card-actions>
+      </v-form>
+    </v-card>
+
+    <v-card v-if="current?.logCapture && !loading" class="mt-4" rounded="lg" variant="outlined">
+      <v-card-title>执行日志回传</v-card-title>
+      <v-card-subtitle class="text-wrap">标准输出和标准错误分别截取，不合并。</v-card-subtitle>
+      <v-form @submit.prevent="saveLogCapture">
+        <v-card-text class="pt-5">
+          <v-text-field v-for="field in logFields" :key="field.key" v-model="logDraft[field.key]"
+            :label="field.label" type="number" :min="field.min" :max="field.max" step="1"
+            :hint="`当前生效：${current.logCapture[field.key] ?? '—'} ${field.unit}。`"
+            :suffix="field.unit" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" class="mb-3" />
+          <p class="text-body-2 text-medium-emphasis">
+            行数设为 0 表示不保留对应部分。大小上限对 stdout 和 stderr 分别生效，默认每流 256 KiB，最高 10240 KiB（10 MiB）。
+            新配置在 Agent 下次领取任务时生效。
+          </p>
+          <p v-if="logDirty && logValidation" class="text-error text-body-2 mt-2" role="status">{{ logValidation }}</p>
+        </v-card-text>
+        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
+          <v-btn variant="text" :disabled="!logDirty || saving" @click="resetLogCapture">撤销未保存修改</v-btn>
+          <v-spacer />
+          <v-btn type="submit" color="primary" variant="flat" :disabled="!logDirty || !!logValidation || saving">保存日志配置</v-btn>
+        </v-card-actions>
+      </v-form>
+    </v-card>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue'
+
+import { settingsApi } from '@/api/settings'
+import { isAdmin } from '@/api/auth'
+import type { AgentHeartbeatPolicy, LogCapturePolicy, RuntimeSettings } from '@/types'
+
+const maxSeconds = 2147483647
+const fields = [
+  { key: 'pollIntervalSecs', label: 'Agent 上报间隔', hint: '节点周期性上报心跳并领取任务的间隔。' },
+  { key: 'checkIntervalSecs', label: '离线检查间隔', hint: '服务端检查各节点最近一次上报的频率。' },
+  { key: 'offlineAfterSecs', label: '离线超时', hint: '节点超过此时长未上报，将在离线检查时被标记为离线。' },
+] as const
+const maxLines = 10_000
+const logFields = [
+  { key: 'headLines', label: '头部保留行数', min: 0, max: maxLines, unit: '行' },
+  { key: 'tailLines', label: '尾部保留行数', min: 0, max: maxLines, unit: '行' },
+  { key: 'maxStreamKiB', label: '单流日志大小上限', min: 1, max: 10240, unit: 'KiB' },
+] as const
+
+const draft = reactive({ pollIntervalSecs: '', checkIntervalSecs: '', offlineAfterSecs: '' })
+const logDraft = reactive({ headLines: '', tailLines: '', maxStreamKiB: '' })
+const current = ref<RuntimeSettings | null>(null)
+const loading = ref(true)
+const saving = ref(false)
+const saved = ref('')
+const error = ref('')
+
+const policy = computed<AgentHeartbeatPolicy>(() => ({
+  pollIntervalSecs: Number(draft.pollIntervalSecs),
+  checkIntervalSecs: Number(draft.checkIntervalSecs),
+  offlineAfterSecs: Number(draft.offlineAfterSecs),
+}))
+const dirty = computed(() => fields.some(({ key }) => policy.value[key] !== current.value?.agentHeartbeat[key]))
+const validation = computed(() => {
+  if (Object.values(policy.value).some(value => !Number.isInteger(value) || value < 1 || value > maxSeconds)) {
+    return '请输入有效的整数秒数。'
+  }
+  const { pollIntervalSecs, checkIntervalSecs, offlineAfterSecs } = policy.value
+  if (offlineAfterSecs <= pollIntervalSecs) return '离线超时必须大于上报间隔。'
+  if (offlineAfterSecs < checkIntervalSecs) return '离线超时不能小于离线检查间隔。'
+  return ''
+})
+const logPolicy = computed<LogCapturePolicy>(() => ({
+  headLines: logDraft.headLines === '' ? NaN : Number(logDraft.headLines),
+  tailLines: logDraft.tailLines === '' ? NaN : Number(logDraft.tailLines),
+  maxStreamKiB: Number(logDraft.maxStreamKiB),
+}))
+const logDirty = computed(() => logFields.some(({ key }) => logPolicy.value[key] !== current.value?.logCapture?.[key]))
+const logValidation = computed(() => {
+  for (const { key, min, max, label, unit } of logFields) {
+    const value = logPolicy.value[key]
+    if (!Number.isInteger(value) || value < min || value > max) {
+      return `${label}须为 ${min} 到 ${max} ${unit}之间的整数。`
+    }
+  }
+  return ''
+})
+
+function reset() {
+  const settings = current.value
+  if (settings) for (const { key } of fields) draft[key] = String(settings.agentHeartbeat[key])
+}
+
+function resetLogCapture() {
+  const settings = current.value
+  if (settings?.logCapture) for (const { key } of logFields) logDraft[key] = String(settings.logCapture[key] ?? '')
+}
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    current.value = await settingsApi.get()
+    reset()
+    resetLogCapture()
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '加载参数配置失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+async function save() {
+  if (saving.value || !dirty.value || validation.value) return
+  saving.value = true
+  saved.value = ''
+  error.value = ''
+  try {
+    current.value = await settingsApi.save(policy.value)
+    reset()
+    saved.value = '配置已保存。服务端立即采用新策略，Agent 在下一次上报时收到新的上报间隔。'
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '保存失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function saveLogCapture() {
+  if (saving.value || !logDirty.value || logValidation.value) return
+  saving.value = true
+  saved.value = ''
+  error.value = ''
+  try {
+    current.value = await settingsApi.saveLogCapture(logPolicy.value)
+    resetLogCapture()
+    saved.value = '日志配置已保存，Agent 在下次领取任务时采用新配置。'
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '保存日志配置失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+onMounted(load)
+</script>
+
+<style scoped>
+.settings-page {
+  max-width: 720px;
+}
+
+@media (max-width: 359.98px) {
+  .settings-actions > .v-btn {
+    flex: 1 1 100%;
+  }
+
+  .settings-actions > .v-spacer {
+    display: none;
+  }
+}
+</style>
