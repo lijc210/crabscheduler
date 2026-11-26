@@ -37,7 +37,7 @@ pub async fn history(
     State(state): State<AppState>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<ReleaseOverview>, ApiError> {
-    let source = source(&state)?;
+    let source = state.script_source;
     let mut path_changes = BTreeMap::new();
     let mut next_version = None;
     let (branch, versions) = match source {
@@ -88,7 +88,7 @@ pub async fn history(
 
 pub async fn changes(State(state): State<AppState>) -> Result<Json<ScriptChanges>, ApiError> {
     let root = state.config.scripts_dir.clone();
-    let result = match source(&state)? {
+    let result = match state.script_source {
         ScriptVersionSource::Git => {
             tokio::task::spawn_blocking(move || script_releases::preview(&root))
                 .await
@@ -120,7 +120,7 @@ pub async fn commit(
     Json(request): Json<ScriptCommitRequest>,
 ) -> Result<(StatusCode, Json<GitVersion>), ApiError> {
     let root = state.config.scripts_dir.clone();
-    let version = match source(&state)? {
+    let version = match state.script_source {
         ScriptVersionSource::Git => {
             tokio::task::spawn_blocking(move || script_releases::commit_changes(&root, &request))
                 .await
@@ -130,12 +130,6 @@ pub async fn commit(
     };
     tracing::info!(commit = %version.id, "script committed");
     Ok((StatusCode::CREATED, Json(version)))
-}
-
-fn source(state: &AppState) -> Result<ScriptVersionSource, ApiError> {
-    state
-        .script_source
-        .ok_or_else(|| ApiError::not_found("脚本版本功能未启用"))
 }
 
 fn baseline(
@@ -159,10 +153,11 @@ async fn commit_snapshot(
         .take(500)
         .collect();
     let guard = state.snapshot_scan.clone().lock_owned().await;
+    let release_guard = state.release_files.clone().read_owned().await;
     let previous = state.store.snapshot(None).await?;
     let root = state.config.scripts_dir.clone();
     let blobs = state.config.script_release_dir.clone();
-    let (guard, parent, manifest, changes) = tokio::task::spawn_blocking(move || {
+    let (guard, _files, parent, manifest, changes) = tokio::task::spawn_blocking(move || {
         use cs_core::CsError;
         let stale = || CsError::conflict("待提交内容已变化，请重新检查清单");
         let (parent, previous_files) = baseline(&previous);
@@ -196,6 +191,7 @@ async fn commit_snapshot(
         };
         Ok((
             guard,
+            release_guard,
             parent.map(str::to_owned),
             ReleaseManifest {
                 version,
@@ -226,22 +222,32 @@ pub async fn publish(
     if !is_hex(&request.commit, 40) {
         return Err(ApiError::bad_request("需要完整的版本 ID"));
     }
-    let manifest = match source(&state)? {
-        ScriptVersionSource::Snapshot => state
-            .store
-            .snapshot(Some(&request.commit))
-            .await?
-            .ok_or_else(|| ApiError::not_found("当前目录中找不到此快照"))?,
-        ScriptVersionSource::Git if state.store.published_here(&request.commit).await? => state
-            .store
-            .release(&request.commit)
-            .await?
-            .ok_or_else(|| ApiError::not_found("找不到发布版本"))?,
+    let files = state.release_files.clone().read_owned().await;
+    let (manifest, _files) = match state.script_source {
+        ScriptVersionSource::Snapshot => (
+            state
+                .store
+                .snapshot(Some(&request.commit))
+                .await?
+                .ok_or_else(|| ApiError::not_found("当前目录中找不到此快照"))?,
+            files,
+        ),
+        ScriptVersionSource::Git if state.store.published_here(&request.commit).await? => (
+            state
+                .store
+                .release(&request.commit)
+                .await?
+                .ok_or_else(|| ApiError::not_found("找不到发布版本"))?,
+            files,
+        ),
         ScriptVersionSource::Git => {
             let root = state.config.scripts_dir.clone();
             let blobs = state.config.script_release_dir.clone();
-            tokio::task::spawn_blocking(move || {
-                script_releases::snapshot(&root, &blobs, &request.commit)
+            tokio::task::spawn_blocking(move || -> cs_core::CsResult<_> {
+                Ok((
+                    script_releases::snapshot(&root, &blobs, &request.commit)?,
+                    files,
+                ))
             })
             .await
             .map_err(|err| ApiError::internal(err.to_string()))??
@@ -266,6 +272,7 @@ pub async fn blob(
     if !is_hex(&hash, 64) {
         return Err(ApiError::not_found("找不到发布文件"));
     }
+    let _files = state.release_files.read().await;
     let manifest = load_manifest(&state, &commit).await?;
     let size = manifest
         .files
@@ -287,7 +294,7 @@ pub async fn blob(
 }
 
 async fn load_manifest(state: &AppState, commit: &str) -> Result<ReleaseManifest, ApiError> {
-    if !state.config.script_release_enabled || !is_hex(commit, 40) {
+    if !is_hex(commit, 40) {
         return Err(ApiError::not_found("找不到发布版本"));
     }
     state

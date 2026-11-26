@@ -5,6 +5,7 @@
         :aria-label="`${agent.name}：更多操作`" title="更多操作" />
     </template>
     <v-list density="compact">
+      <v-list-item title="修改并发容量" prepend-icon="mdi-tune-variant" @click="emit('capacity')" />
       <v-list-item :title="agent.acceptsTasks ? '停止接收新任务' : '恢复接收任务'"
         :prepend-icon="agent.acceptsTasks ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
         @click="emit('toggle')" />
@@ -20,5 +21,5 @@
 import type { Agent } from '@/types'
 
 defineProps<{ agent: Agent }>()
-const emit = defineEmits<{ toggle: []; retire: [] }>()
+const emit = defineEmits<{ capacity: []; toggle: []; retire: [] }>()
 </script>

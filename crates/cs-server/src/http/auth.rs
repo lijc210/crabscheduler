@@ -1,5 +1,5 @@
 use axum::extract::{Request, State};
-use axum::http::{header, Method, StatusCode, Uri};
+use axum::http::{header, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -24,21 +24,6 @@ pub async fn require_agent_token(
         ));
     }
 
-    Ok(next.run(request).await)
-}
-
-pub async fn require_script_releases(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    if !state.config.script_release_enabled {
-        return Err(ApiError::not_found("脚本版本发布未启用"));
-    }
-    // Console mutations are same-origin. Proxies must preserve the public Host header.
-    if request.method() == Method::POST {
-        ensure_same_origin(&request)?;
-    }
     Ok(next.run(request).await)
 }
 

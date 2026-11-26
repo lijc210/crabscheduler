@@ -1,5 +1,5 @@
 use axum::{extract::State, Json};
-use cs_core::api::{AgentHeartbeatPolicy, RuntimeSettings};
+use cs_core::api::{AgentHeartbeatPolicy, RetentionPolicy, RuntimeSettings};
 use serde::Deserialize;
 
 use crate::{error::ApiError, state::AppState};
@@ -34,4 +34,11 @@ pub async fn update_log_capture(
             .update_log_capture(update.head_lines, update.tail_lines, update.max_stream_kib)
             .await?,
     ))
+}
+
+pub async fn update_retention(
+    State(state): State<AppState>,
+    Json(policy): Json<RetentionPolicy>,
+) -> Result<Json<RuntimeSettings>, ApiError> {
+    Ok(Json(state.runtime_config.update_retention(policy).await?))
 }

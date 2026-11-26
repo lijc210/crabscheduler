@@ -72,9 +72,11 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
         "--database-url".into(),
         format!("sqlite://{}", db.display()),
         "--scripts-dir".into(),
-        dir.path().join("scripts").display().to_string(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
-        "test-agent-token".into(),
+        "test-console-agent-token".into(),
+        "--script-release-dir".into(),
+        dir.path().join("blobs").display().to_string(),
     ]);
     let (catalog, states) = workspaces::load(config).await.unwrap();
     let auth = http::ConsoleAuth::new(
@@ -98,7 +100,7 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
     ] {
         send(&app, "GET", path, Value::Null, &[], S::UNAUTHORIZED).await;
     }
-    let agent_header = [("authorization", "Bearer test-agent-token")];
+    let agent_header = [("authorization", "Bearer test-console-agent-token")];
     send(
         &app,
         "GET",
@@ -292,6 +294,8 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         json!({"default":default,"ops":ops}).to_string(),
         "--agent-token".into(),
         "console-agent-token".into(),
+        "--script-release-dir".into(),
+        dir.path().join("blobs").display().to_string(),
     ]);
     let app = start_app(config.clone()).await;
     let admin_cookie = session(&login(&app, "admin", "test-admin-password", S::OK).await);

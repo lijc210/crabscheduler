@@ -14,8 +14,11 @@ use crate::store::RunFilter;
 use super::{resolve_pagination, PaginationQuery};
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunsQuery {
+    #[serde(alias = "job_id")]
     pub job_id: Option<String>,
+    pub agent_id: Option<Uuid>,
     pub status: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -51,6 +54,7 @@ pub async fn list(
         .store
         .list_runs(&RunFilter {
             job_id,
+            agent_id: query.agent_id,
             status,
             limit,
             offset,

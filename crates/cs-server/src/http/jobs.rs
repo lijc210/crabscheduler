@@ -5,7 +5,7 @@ use chrono::Utc;
 use cs_core::api::{
     CreateJobRequest, JobSchedulePreview, JobView, TriggerJobResponse, UpdateJobRequest,
 };
-use cs_core::model::{Job, ScheduleKind, TriggerKind};
+use cs_core::model::{Job, JobExecutionMode, ScheduleKind, TriggerKind};
 use cs_core::{schedule, CsError, CsResult};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -17,15 +17,21 @@ use crate::store::RunFilter;
 use super::{resolve_pagination, PaginationQuery};
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JobsQuery {
     pub enabled: Option<bool>,
+    pub agent_id: Option<Uuid>,
 }
 
 pub async fn list(
     State(state): State<AppState>,
     Query(query): Query<JobsQuery>,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
-    let jobs = state.store.list_jobs(query.enabled).await?;
+    let agent = match query.agent_id {
+        Some(id) => Some(state.store.get_agent(id).await?),
+        None => None,
+    };
+    let jobs = state.store.list_jobs(query.enabled, agent.as_ref()).await?;
     Ok(Json(jobs.into_iter().map(to_view).collect()))
 }
 
@@ -44,6 +50,7 @@ pub async fn create(
         agent_ids: request
             .agent_ids
             .unwrap_or_else(|| request.agent_id.into_iter().collect()),
+        execution_mode: request.execution_mode.unwrap_or_default(),
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(true),
@@ -55,9 +62,6 @@ pub async fn create(
     };
 
     validate_job(&job)?;
-    if job.script_path.is_some() && !state.config.script_release_enabled {
-        return Err(ApiError::conflict("脚本版本发布未启用"));
-    }
     state.store.insert_job(&job).await?;
     tracing::info!(job = %job.name, id = %job.id, "job created");
 
@@ -89,9 +93,6 @@ pub async fn update(
         job.command = command;
     }
     if let Some(path) = request.script_path {
-        if path.is_some() && !state.config.script_release_enabled {
-            return Err(ApiError::conflict("脚本版本发布未启用"));
-        }
         job.script_path = path;
     }
     if let Some(working_dir) = request.working_dir {
@@ -102,6 +103,9 @@ pub async fn update(
         .or_else(|| request.agent_id.map(|id| id.into_iter().collect()))
     {
         job.agent_ids = agent_ids;
+    }
+    if let Some(mode) = request.execution_mode {
+        job.execution_mode = mode;
     }
     if let Some(schedule_kind) = request.schedule_kind {
         job.schedule_kind = schedule_kind;
@@ -145,19 +149,16 @@ pub async fn trigger(
     Path(id): Path<String>,
 ) -> Result<Json<TriggerJobResponse>, ApiError> {
     let job = state.store.get_job(parse_id(&id)?).await?;
-    let run = state
-        .store
-        .create_run(job.id, TriggerKind::Manual)
-        .await?
-        .ok_or_else(|| {
-            ApiError::conflict(format!(
-                "job `{}` already has {} active run(s)",
-                job.name, job.max_concurrency
-            ))
-        })?;
+    let run_ids = state.store.create_runs(job.id, TriggerKind::Manual).await?;
+    let run_id = run_ids.first().copied().ok_or_else(|| {
+        ApiError::conflict(format!(
+            "任务「{}」已达到并发批次上限（{}）",
+            job.name, job.max_concurrency
+        ))
+    })?;
 
-    tracing::info!(job = %job.name, run = %run.id, "manual run queued");
-    Ok(Json(TriggerJobResponse { run_id: run.id }))
+    tracing::info!(job = %job.name, runs = run_ids.len(), "manual runs queued");
+    Ok(Json(TriggerJobResponse { run_id, run_ids }))
 }
 
 pub async fn schedule_preview(
@@ -204,6 +205,7 @@ pub async fn runs(
     let page = state
         .store
         .list_runs(&RunFilter {
+            agent_id: None,
             job_id: Some(job_id),
             status: None,
             limit,
@@ -247,6 +249,12 @@ fn validate_job(job: &Job) -> CsResult<()> {
     }
     if job.max_concurrency < 1 {
         return Err(CsError::validation("maxConcurrency must be at least 1"));
+    }
+    if job.execution_mode == JobExecutionMode::All
+        && job.agent_ids.is_empty()
+        && job.labels.is_empty()
+    {
+        return Err(CsError::validation("全部执行时至少选择一个节点或标签"));
     }
     if job.timeout_secs < 1 {
         return Err(CsError::validation("timeoutSecs must be at least 1"));

@@ -8,18 +8,16 @@ use crate::state::AppState;
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<ScriptListResponse>, ApiError> {
     let mut listing = state.scripts.list().await?;
-    listing.release_enabled = state.config.script_release_enabled;
-    listing.version_source = state.script_source;
-    if listing.release_enabled {
-        if let Some(manifest) = state.store.active_release().await? {
-            listing.released_version = Some(manifest.version);
-            listing.released_scripts = manifest
-                .files
-                .into_iter()
-                .filter(|f| f.executable)
-                .map(|f| f.path)
-                .collect();
-        }
+    listing.release_enabled = true;
+    listing.version_source = Some(state.script_source);
+    if let Some(manifest) = state.store.active_release().await? {
+        listing.released_version = Some(manifest.version);
+        listing.released_scripts = manifest
+            .files
+            .into_iter()
+            .filter(|f| f.executable)
+            .map(|f| f.path)
+            .collect();
     }
     Ok(Json(listing))
 }

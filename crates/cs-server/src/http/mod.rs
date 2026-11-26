@@ -80,11 +80,7 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         .route(
             "/script-commits",
             get(script_releases::changes).post(script_releases::commit),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_script_releases,
-        ));
+        );
 
     Router::new()
         .route("/dashboard/summary", get(dashboard::summary))
@@ -106,6 +102,12 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         )
         .route("/agents", get(agents::list))
         .route("/agents/heartbeat-policy", get(agents::heartbeat_policy))
+        .route(
+            "/agents/{id}/capacity",
+            put(agents::update_capacity)
+                .layer(DefaultBodyLimit::max(4096))
+                .layer(middleware::from_fn(console::require_admin)),
+        )
         .route(
             "/agents/{id}",
             delete(agents::retire)
@@ -163,6 +165,10 @@ pub fn workspace_router(
                 .with_state(default.clone()),
         )
         .route("/workspaces", get(console::workspaces))
+        .route(
+            "/settings/retention",
+            put(settings::update_retention).with_state(default.clone()),
+        )
         .merge(user_routes)
         .route_layer(middleware::from_fn_with_state(
             console.clone(),

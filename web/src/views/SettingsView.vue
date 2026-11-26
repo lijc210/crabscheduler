@@ -58,6 +58,25 @@
         </v-card-actions>
       </v-form>
     </v-card>
+    <v-card v-if="current?.retention && !loading" class="mt-4" rounded="lg" variant="outlined">
+      <v-card-title>数据保留与清理</v-card-title>
+      <v-card-subtitle class="text-wrap">各工作空间分别清理。设为 0 表示关闭对应的自动清理。</v-card-subtitle>
+      <v-form @submit.prevent="saveRetention">
+        <v-card-text class="pt-5">
+          <v-text-field v-for="field in retentionFields" :key="field.key" v-model="retentionDraft[field.key]"
+            :label="field.label" type="number" min="0" :max="maxRetention" step="1"
+            :hint="`当前生效：${current.retention[field.key] || '关闭'}。${field.hint}`"
+            :suffix="field.unit" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" class="mb-3" />
+          <p v-if="retentionDirty && retentionValidation" class="text-error text-body-2 mt-2" role="status">{{ retentionValidation }}</p>
+        </v-card-text>
+        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
+          <v-btn variant="text" :disabled="!retentionDirty || saving" @click="resetRetention">撤销未保存修改</v-btn>
+          <v-spacer />
+          <v-btn type="submit" color="primary" variant="flat" :disabled="!retentionDirty || !!retentionValidation || saving"
+            :loading="saving">保存保留配置</v-btn>
+        </v-card-actions>
+      </v-form>
+    </v-card>
   </div>
 </template>
 
@@ -66,13 +85,13 @@ import { computed, onMounted, reactive, ref } from 'vue'
 
 import { settingsApi } from '@/api/settings'
 import { isAdmin } from '@/api/auth'
-import type { AgentHeartbeatPolicy, LogCapturePolicy, RuntimeSettings } from '@/types'
+import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings } from '@/types'
 
 const maxSeconds = 2147483647
 const fields = [
   { key: 'pollIntervalSecs', label: 'Agent 上报间隔', hint: '节点周期性上报心跳并领取任务的间隔。' },
   { key: 'checkIntervalSecs', label: '离线检查间隔', hint: '服务端检查各节点最近一次上报的频率。' },
-  { key: 'offlineAfterSecs', label: '离线超时', hint: '节点超过此时长未上报，将在离线检查时被标记为离线。' },
+  { key: 'offlineAfterSecs', label: '离线超时', hint: '节点超过此时长未上报将标记为离线；未持续上报的运行也会标记为失败。' },
 ] as const
 const maxLines = 10_000
 const logFields = [
@@ -80,9 +99,16 @@ const logFields = [
   { key: 'tailLines', label: '尾部保留行数', min: 0, max: maxLines, unit: '行' },
   { key: 'maxStreamKiB', label: '单流日志大小上限', min: 1, max: 10240, unit: 'KiB' },
 ] as const
+const maxRetention = 4_294_967_295
+const retentionFields = [
+  { key: 'runRetentionDays', label: '执行记录保留天数', unit: '天', hint: '按完成时间删除过期记录和日志，此操作不可撤销。' },
+  { key: 'scriptReleaseRetentionCount', label: '服务端发布版本保留数', unit: '个', hint: '仍被执行记录引用的版本继续保留。' },
+  { key: 'agentReleaseRetentionCount', label: 'Agent 本地版本保留数', unit: '个', hint: '当前发布、待领取或执行中的版本继续保留。' },
+] as const
 
 const draft = reactive({ pollIntervalSecs: '', checkIntervalSecs: '', offlineAfterSecs: '' })
 const logDraft = reactive({ headLines: '', tailLines: '', maxStreamKiB: '' })
+const retentionDraft = reactive({ runRetentionDays: '', scriptReleaseRetentionCount: '', agentReleaseRetentionCount: '' })
 const current = ref<RuntimeSettings | null>(null)
 const loading = ref(true)
 const saving = ref(false)
@@ -119,6 +145,16 @@ const logValidation = computed(() => {
   }
   return ''
 })
+const retentionDirty = computed(() => retentionFields.some(({ key }) => retentionDraft[key] !== String(current.value?.retention?.[key])))
+const retentionValidation = computed(() => {
+  for (const { key, label } of retentionFields) {
+    const value = Number(retentionDraft[key])
+    if (retentionDraft[key] === '' || !Number.isInteger(value) || value < 0 || value > maxRetention) {
+      return `${label}须为 0 到 ${maxRetention} 之间的整数。`
+    }
+  }
+  return ''
+})
 
 function reset() {
   const settings = current.value
@@ -130,6 +166,11 @@ function resetLogCapture() {
   if (settings?.logCapture) for (const { key } of logFields) logDraft[key] = String(settings.logCapture[key] ?? '')
 }
 
+function resetRetention() {
+  const retention = current.value?.retention
+  if (retention) for (const { key } of retentionFields) retentionDraft[key] = String(retention[key])
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -137,6 +178,7 @@ async function load() {
     current.value = await settingsApi.get()
     reset()
     resetLogCapture()
+    resetRetention()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载参数配置失败'
   } finally {
@@ -171,6 +213,27 @@ async function saveLogCapture() {
     saved.value = '日志配置已保存，Agent 在下次领取任务时采用新配置。'
   } catch (err) {
     error.value = err instanceof Error ? err.message : '保存日志配置失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function saveRetention() {
+  if (saving.value || !retentionDirty.value || retentionValidation.value) return
+  const policy: RetentionPolicy = {
+    runRetentionDays: Number(retentionDraft.runRetentionDays),
+    scriptReleaseRetentionCount: Number(retentionDraft.scriptReleaseRetentionCount),
+    agentReleaseRetentionCount: Number(retentionDraft.agentReleaseRetentionCount),
+  }
+  saving.value = true
+  saved.value = ''
+  error.value = ''
+  try {
+    current.value = await settingsApi.saveRetention(policy)
+    resetRetention()
+    saved.value = '保留配置已保存。服务端自动开始检查，Agent 在下次上报时收到新配置。'
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '保存保留配置失败'
   } finally {
     saving.value = false
   }

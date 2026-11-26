@@ -9,7 +9,7 @@ services:
       CS_BIND: 0.0.0.0:8080
       CS_DATABASE_URL: sqlite:///app/data/crabscheduler.db
       CS_WEB_DIR: /app/web/dist
-      CS_SCRIPTS_DIR: /app/scripts
+      CS_SCRIPTS_DIR: '{"default":"/app/scripts"}'
       CS_SCRIPT_RELEASE_DIR: /app/data/script-releases
     ports:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"

@@ -11,7 +11,7 @@ import type {
 import { api } from './client'
 
 export const jobsApi = {
-  list: () => api.get<JobView[]>('/jobs'),
+  list: (agentId?: string) => api.get<JobView[]>(agentId ? `/jobs?${new URLSearchParams({ agentId })}` : '/jobs'),
   get: (id: string) => api.get<JobView>(`/jobs/${id}`),
   create: (input: CreateJobInput) => api.post<JobView>('/jobs', input),
   update: (id: string, input: UpdateJobInput) => api.patch<JobView>(`/jobs/${id}`, input),

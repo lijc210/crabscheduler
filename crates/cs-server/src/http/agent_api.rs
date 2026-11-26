@@ -8,7 +8,7 @@ use cs_core::api::{
     AgentContactRequest, AgentContactResponse, AgentRegisterRequest, AgentRegisterResponse,
     AgentReleaseReport, HeartbeatRequest, HeartbeatResponse, PollRequest, PollResponse,
     ResultReceipt, TaskResultRequest, WorkspaceContactResponse, AGENT_POLL_INTERVAL_HEADER,
-    MAX_AGENT_BATCH_RESULTS, MAX_AGENT_WORKSPACES,
+    MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_WORKSPACES,
 };
 use cs_core::model::RunStatus;
 use cs_core::{api::WorkspaceContact, CsError};
@@ -39,7 +39,7 @@ async fn register_node(
     }
     request.name = request.name.trim().to_owned();
     request.hostname = request.hostname.trim().to_owned();
-    request.capacity = request.capacity.clamp(1, 256);
+    request.capacity = request.capacity.clamp(1, MAX_AGENT_ACTIVE_RUNS as i64);
 
     let agent_id = state.store.register_agent(&request).await?;
     tracing::info!(agent = %request.name, hostname = %request.hostname, %agent_id, "agent registered");
@@ -63,10 +63,7 @@ pub async fn heartbeat(
         )
         .await?;
     let mut response = StatusCode::NO_CONTENT.into_response();
-    if let Some(ready) = report
-        .ready_releases
-        .filter(|_| state.config.script_release_enabled)
-    {
+    if let Some(ready) = report.ready_releases {
         if let Some(pending_release) = state
             .store
             .current_release_id()
@@ -112,7 +109,7 @@ pub async fn poll(
     Json(request): Json<PollRequest>,
 ) -> Result<Response, ApiError> {
     let capacity = request.capacity.clamp(1, 64);
-    let poll = poll_node(&state, request, capacity).await?;
+    let poll = poll_node(&state, request, capacity, false).await?;
     Ok(with_poll_interval(&state, Json(poll).into_response()))
 }
 
@@ -120,11 +117,12 @@ async fn poll_node(
     state: &AppState,
     request: PollRequest,
     capacity: i64,
+    reports_runs: bool,
 ) -> Result<PollResponse, ApiError> {
     let agent = state.store.get_agent(request.agent_id).await?;
     let can_take_tasks = capacity > 0 && agent.accepts_tasks;
     let report = valid_report(request.releases);
-    let supports_releases = state.config.script_release_enabled && report.ready_releases.is_some();
+    let supports_releases = report.ready_releases.is_some();
     state
         .store
         .record_agent_contact(
@@ -157,13 +155,7 @@ async fn poll_node(
     let tasks = if can_take_tasks {
         state
             .store
-            .lease_runs(
-                agent.id,
-                &agent.labels,
-                capacity,
-                state.config.agent_lease_secs,
-                ready,
-            )
+            .lease_runs(agent.id, &agent.labels, capacity, reports_runs, ready)
             .await?
     } else {
         Vec::new()
@@ -213,10 +205,24 @@ pub async fn contact(
         return Err(ApiError::bad_request("duplicate workspace in agent batch"));
     }
 
-    let mut capacity = request
+    let base_capacity = request
+        .registration
         .capacity
-        .min(64)
-        .min(request.registration.capacity.clamp(1, 256) as usize);
+        .clamp(1, MAX_AGENT_ACTIVE_RUNS as i64) as usize;
+    let (available, effective_capacity) = if let Some(occupied) = request.occupied_slots {
+        let capacity = batch.states[&batch.default_id]
+            .primary_store
+            .agent_capacity_override(
+                request.registration.name.trim(),
+                request.registration.hostname.trim(),
+            )
+            .await?
+            .map_or(base_capacity, |capacity| capacity as usize);
+        (capacity.saturating_sub(occupied), Some(capacity))
+    } else {
+        (base_capacity, None)
+    };
+    let mut capacity = request.capacity.min(64).min(available);
     let mut replies = Vec::with_capacity(request.workspaces.len());
     for entry in request.workspaces {
         let workspace_id = entry
@@ -259,6 +265,8 @@ pub async fn contact(
     Ok(Json(AgentContactResponse {
         poll_interval_secs: settings.agent_heartbeat.poll_interval_secs,
         log_capture: settings.log_capture,
+        release_retention_count: settings.retention.agent_release_retention_count,
+        effective_capacity,
         workspaces: replies,
     }))
 }
@@ -270,6 +278,15 @@ async fn contact_workspace(
     reply: &mut WorkspaceContactResponse,
     capacity: usize,
 ) -> Result<(), ApiError> {
+    if entry
+        .active_run_ids
+        .as_ref()
+        .is_some_and(|ids| ids.len() > cs_core::api::MAX_AGENT_ACTIVE_RUNS)
+    {
+        return Err(ApiError::bad_request(
+            "too many active runs in agent report",
+        ));
+    }
     let agent_id = if let Some(id) = entry.agent_id {
         match state.store.get_agent(id).await {
             Ok(agent)
@@ -290,6 +307,9 @@ async fn contact_workspace(
         register_node(state, registration.clone()).await?
     };
     reply.agent_id = Some(agent_id);
+    if let Some(run_ids) = &entry.active_run_ids {
+        state.store.renew_runs(agent_id, run_ids).await?;
+    }
     for result in entry.results {
         let receipt = if result.agent_id == agent_id {
             state
@@ -321,6 +341,7 @@ async fn contact_workspace(
             releases: entry.releases,
         },
         capacity as i64,
+        entry.active_run_ids.is_some(),
     )
     .await?;
     Ok(())

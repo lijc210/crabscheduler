@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
-use cs_core::api::{valid_workspace_id, WorkspaceCatalog};
+use cs_core::api::{valid_workspace_id, ScriptVersionSource, WorkspaceCatalog};
 use sqlx::sqlite::SqliteConnectOptions;
 
 use crate::{state::AppState, store::Store, Config};
@@ -16,15 +16,25 @@ pub(crate) fn catalog(default_id: String, states: &Workspaces) -> WorkspaceCatal
         ids: states.keys().cloned().collect(),
         git_repositories: states
             .iter()
-            .map(|(id, state)| (id.clone(), state.is_git_repository))
+            .map(|(id, state)| {
+                (
+                    id.clone(),
+                    Some(matches!(state.script_source, ScriptVersionSource::Git)),
+                )
+            })
             .collect(),
     }
 }
 
 fn configured_dirs(value: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let text = value.to_str().context("CS_SCRIPTS_DIR must be UTF-8")?;
-    if !text.trim_start().starts_with(['{', '[']) {
-        return Ok(BTreeMap::from([("default".into(), value.to_owned())]));
+    // Only a JSON object is accepted: `{"default":"scripts","ops":"/srv/ops-scripts"}`.
+    // A bare path such as `scripts` is rejected so workspace IDs are always explicit.
+    if !text.trim_start().starts_with('{') {
+        anyhow::bail!(
+            "CS_SCRIPTS_DIR must be a JSON object mapping workspace IDs to directories, \
+             e.g. {{\"default\":\"scripts\"}}"
+        );
     }
     // Visit entries directly so duplicate IDs are rejected instead of silently overwritten.
     struct Directories;
@@ -89,9 +99,13 @@ fn ensure_private_storage(
 
 pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     let dirs = configured_dirs(&config.scripts_dir)?;
+    anyhow::ensure!(
+        config.agent_token != "dev-agent-token-change-me" && config.agent_token.len() >= 16,
+        "CS_AGENT_TOKEN must be non-default and at least 16 characters"
+    );
     let mut roots = BTreeMap::new();
     for (id, dir) in &dirs {
-        if dirs.len() == 1 && !config.script_release_enabled && dir == &config.scripts_dir {
+        if dirs.len() == 1 {
             tokio::fs::create_dir_all(dir).await?;
         }
         let root = tokio::fs::canonicalize(dir).await.with_context(|| {
@@ -109,23 +123,17 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         );
         roots.insert(id.clone(), root);
     }
-    if config.script_release_enabled {
+    tokio::fs::create_dir_all(&config.script_release_dir).await?;
+    let releases = tokio::fs::canonicalize(&config.script_release_dir).await?;
+    anyhow::ensure!(
+        !roots.values().any(|root| releases.starts_with(root)),
+        "CS_SCRIPT_RELEASE_DIR must be outside all script directories"
+    );
+    if let Ok(web) = tokio::fs::canonicalize(&config.web_dir).await {
         anyhow::ensure!(
-            config.agent_token != "dev-agent-token-change-me" && config.agent_token.len() >= 16,
-            "script releases require a non-default CS_AGENT_TOKEN of at least 16 characters"
+            !releases.starts_with(web),
+            "CS_SCRIPT_RELEASE_DIR must not be served as static content"
         );
-        tokio::fs::create_dir_all(&config.script_release_dir).await?;
-        let releases = tokio::fs::canonicalize(&config.script_release_dir).await?;
-        anyhow::ensure!(
-            !roots.values().any(|root| releases.starts_with(root)),
-            "CS_SCRIPT_RELEASE_DIR must be outside all script directories"
-        );
-        if let Ok(web) = tokio::fs::canonicalize(&config.web_dir).await {
-            anyhow::ensure!(
-                !releases.starts_with(web),
-                "CS_SCRIPT_RELEASE_DIR must not be served as static content"
-            );
-        }
     }
     let db_options = SqliteConnectOptions::from_str(&config.database_url)?;
     let primary_path = db_options.get_filename();
@@ -161,6 +169,7 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     let default_id = primary.bind_workspaces(&paths).await?;
     let runtime_config = crate::runtime_settings::RuntimeConfig::load(primary.clone()).await?;
     let mut states = Workspaces::new();
+    let release_files = std::sync::Arc::default();
     for (id, root) in &roots {
         let store = if id == &default_id {
             primary.clone()
@@ -175,11 +184,10 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         };
         let mut scoped = config.clone();
         scoped.scripts_dir = root.clone();
-        let release_root = config.script_release_enabled.then(|| root.clone());
-        states.insert(
-            id.clone(),
-            AppState::new(store, scoped, release_root, runtime_config.clone())?,
-        );
+        let mut state = AppState::new(store, scoped, runtime_config.clone())?;
+        state.primary_store = primary.clone();
+        state.release_files = std::sync::Arc::clone(&release_files);
+        states.insert(id.clone(), state);
     }
     Ok((catalog(default_id, &states), states))
 }

@@ -7,10 +7,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use cs_core::api::{
     AgentHeartbeatPolicy, AgentLocalScriptRelease, AgentOverview, AgentRegisterRequest,
     AgentReleaseStatus, AgentScriptRelease, DashboardSummary, LogCapturePolicy, Page,
-    RuntimeSettings, ScriptChange, ScriptChangeKind, TaskAssignment, TaskResultRequest,
+    RetentionPolicy, RuntimeSettings, ScriptChange, ScriptChangeKind, TaskAssignment,
+    TaskResultRequest, MAX_TASK_TIMEOUT_SECS,
 };
 use cs_core::model::{
-    Agent, AgentStatus, Job, JobRun, Labels, RunStatus, ScheduleKind, TriggerKind,
+    Agent, AgentStatus, Job, JobExecutionMode, JobRun, Labels, RunStatus, ScheduleKind, TriggerKind,
 };
 use cs_core::release::{GitVersion, Publication, ReleaseManifest, ReleasedScript};
 use cs_core::{CsError, CsResult};
@@ -21,22 +22,14 @@ use uuid::Uuid;
 use crate::run_logs::{EncodedLog, RunLogs};
 
 const JOB_COLUMNS: &str = "id, name, description, command, working_dir, agent_ids, schedule_kind, \
-     schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path";
+     schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path, execution_mode";
 
-// Bind the polling agent ID and its labels, in that order. Apply before LIMIT
-// and recheck when claiming so an intervening job edit cannot bypass routing.
-const LEASE_ELIGIBILITY: &str = "(json_array_length(j.agent_ids) = 0 OR EXISTS (
-    SELECT 1 FROM json_each(j.agent_ids) AS candidate WHERE candidate.value = ?
-)) AND NOT EXISTS (
-    SELECT 1 FROM json_each(j.labels) AS required WHERE NOT EXISTS (
-        SELECT 1 FROM json_each(?) AS available
-        WHERE available.key = required.key AND available.value = required.value
-    )
-)";
 const AGENT_ACCEPTS_TASKS: &str =
     "EXISTS (SELECT 1 FROM agents WHERE id = ? AND accepts_tasks = 1)";
+const RESULT_GRACE_SECS: i64 = 60;
 
-const RUN_COLUMNS: &str = "r.id, r.job_id, j.name AS job_name, r.agent_id, r.status, r.trigger, \
+const RUN_COLUMNS: &str =
+    "r.id, r.job_id, j.name AS job_name, r.agent_id, r.target_agent_id, r.status, r.trigger, \
      r.attempt, r.exit_code, r.duration_ms, r.queued_at, r.started_at, \
      r.finished_at, r.lease_expires_at, r.script_commit";
 
@@ -48,6 +41,7 @@ const AGENT_COLUMNS: &str =
 #[derive(Debug, Clone)]
 pub struct RunFilter {
     pub job_id: Option<Uuid>,
+    pub agent_id: Option<Uuid>,
     pub status: Option<RunStatus>,
     pub limit: i64,
     pub offset: i64,
@@ -66,32 +60,34 @@ pub struct Store {
 
 impl Store {
     pub async fn runtime_settings(&self) -> CsResult<RuntimeSettings> {
-        let (poll, check, offline, head, tail, limit, updated): (
-            i32,
-            i32,
-            i32,
-            u32,
-            u32,
-            u32,
-            Option<String>,
-        ) = sqlx::query_as(
-            "SELECT poll_interval_secs, check_interval_secs, offline_after_secs, \
-                 log_head_lines, log_tail_lines, log_max_stream_kib, updated_at \
-                 FROM runtime_settings WHERE id = 1",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let row = sqlx::query("SELECT * FROM runtime_settings WHERE id = 1")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let updated: Option<String> = row.try_get("updated_at").map_err(db_err)?;
         Ok(RuntimeSettings {
             agent_heartbeat: AgentHeartbeatPolicy {
-                poll_interval_secs: poll as u64,
-                check_interval_secs: check as u64,
-                offline_after_secs: i64::from(offline),
+                poll_interval_secs: row
+                    .try_get::<i32, _>("poll_interval_secs")
+                    .map_err(db_err)? as u64,
+                check_interval_secs: row
+                    .try_get::<i32, _>("check_interval_secs")
+                    .map_err(db_err)? as u64,
+                offline_after_secs: row.try_get("offline_after_secs").map_err(db_err)?,
             },
             log_capture: LogCapturePolicy {
-                head_lines: head,
-                tail_lines: tail,
-                max_stream_kib: limit,
+                head_lines: row.try_get("log_head_lines").map_err(db_err)?,
+                tail_lines: row.try_get("log_tail_lines").map_err(db_err)?,
+                max_stream_kib: row.try_get("log_max_stream_kib").map_err(db_err)?,
+            },
+            retention: RetentionPolicy {
+                run_retention_days: row.try_get("run_retention_days").map_err(db_err)?,
+                script_release_retention_count: row
+                    .try_get("script_release_retention_count")
+                    .map_err(db_err)?,
+                agent_release_retention_count: row
+                    .try_get("agent_release_retention_count")
+                    .map_err(db_err)?,
             },
             updated_at: updated.as_deref().map(parse_ts).transpose()?,
         })
@@ -106,6 +102,7 @@ impl Store {
         sqlx::query(
             "UPDATE runtime_settings SET poll_interval_secs = ?, check_interval_secs = ?, \
              offline_after_secs = ?, log_head_lines = ?, log_tail_lines = ?, log_max_stream_kib = ?, \
+             run_retention_days = ?, script_release_retention_count = ?, agent_release_retention_count = ?, \
              updated_at = ? WHERE id = 1 RETURNING id",
         )
         .bind(policy.poll_interval_secs as i64)
@@ -114,6 +111,9 @@ impl Store {
         .bind(settings.log_capture.head_lines)
         .bind(settings.log_capture.tail_lines)
         .bind(settings.log_capture.max_stream_kib)
+        .bind(settings.retention.run_retention_days)
+        .bind(settings.retention.script_release_retention_count)
+        .bind(settings.retention.agent_release_retention_count)
         .bind(&timestamp)
         .fetch_one(&self.pool)
         .await
@@ -270,20 +270,31 @@ impl Store {
 
     // ── Jobs ────────────────────────────────────────────────────────────────
 
-    pub async fn list_jobs(&self, enabled: Option<bool>) -> CsResult<Vec<Job>> {
-        let mut qb = QueryBuilder::<Sqlite>::new(format!("SELECT {JOB_COLUMNS} FROM jobs"));
-        match enabled {
-            Some(true) => {
-                qb.push(" WHERE enabled = 1");
-            }
-            Some(false) => {
-                qb.push(" WHERE enabled = 0");
-            }
-            None => {}
-        }
-        qb.push(" ORDER BY created_at DESC");
-
-        let rows = qb.build().fetch_all(&self.pool).await.map_err(db_err)?;
+    pub async fn list_jobs(
+        &self,
+        enabled: Option<bool>,
+        agent: Option<&Agent>,
+    ) -> CsResult<Vec<Job>> {
+        let eligibility = job_eligibility("?", "?");
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs j
+            WHERE (? IS NULL OR enabled = ?) AND (? IS NULL OR ({eligibility}))
+            ORDER BY created_at DESC"
+        );
+        let agent_id = agent.map(|agent| agent.id.to_string());
+        let rows = sqlx::query(&sql)
+            .bind(enabled)
+            .bind(enabled)
+            .bind(&agent_id)
+            .bind(&agent_id)
+            .bind(
+                agent
+                    .map(|agent| labels_to_json(&agent.labels))
+                    .transpose()?,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(row_to_job).collect()
     }
 
@@ -314,7 +325,7 @@ impl Store {
     pub async fn insert_job(&self, job: &Job) -> CsResult<()> {
         let sql = "INSERT INTO jobs (id, name, description, command, working_dir, agent_ids, \
                    schedule_kind, schedule_expr, enabled, max_concurrency, timeout_secs, labels, \
-                   created_at, updated_at, script_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                   created_at, updated_at, script_path, execution_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         sqlx::query(sql)
             .bind(job.id.to_string())
             .bind(&job.name)
@@ -331,6 +342,7 @@ impl Store {
             .bind(to_ts(job.created_at))
             .bind(to_ts(job.updated_at))
             .bind(&job.script_path)
+            .bind(job.execution_mode.as_str())
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -340,7 +352,7 @@ impl Store {
     pub async fn save_job(&self, job: &Job) -> CsResult<()> {
         let sql = "UPDATE jobs SET name = ?, description = ?, command = ?, working_dir = ?, \
                    agent_ids = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
-                   max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ? WHERE id = ?";
+                   max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ?, execution_mode = ? WHERE id = ?";
         let result = sqlx::query(sql)
             .bind(&job.name)
             .bind(&job.description)
@@ -355,6 +367,7 @@ impl Store {
             .bind(labels_to_json(&job.labels)?)
             .bind(to_ts(job.updated_at))
             .bind(&job.script_path)
+            .bind(job.execution_mode.as_str())
             .bind(job.id.to_string())
             .execute(&self.pool)
             .await
@@ -383,50 +396,168 @@ impl Store {
 
     // ── Runs ────────────────────────────────────────────────────────────────
 
-    /// Queue a run when the job's concurrency budget allows it.
-    ///
-    /// The concurrency check happens inside the `INSERT ... SELECT` so two
-    /// concurrent trigger requests cannot both overbook a job.
-    pub async fn create_run(&self, job_id: Uuid, trigger: TriggerKind) -> CsResult<Option<JobRun>> {
-        let run_id = Uuid::new_v4();
-        let queued_at = to_ts(Utc::now());
-
-        let result = sqlx::query(
-            "WITH active AS (SELECT s.commit_id, s.manifest FROM script_publications p
-               JOIN script_releases s ON s.commit_id = p.commit_id WHERE p.scope = ?
-               ORDER BY p.id DESC LIMIT 1)
-             INSERT INTO job_runs (id, job_id, status, trigger, attempt, queued_at, script_path, script_commit)
-             SELECT ?, ?, 'queued', ?, 1, ?, j.script_path,
-                    CASE WHEN j.script_path IS NOT NULL THEN active.commit_id END
-             FROM jobs j LEFT JOIN active ON 1 = 1
-             WHERE j.id = ?
-               AND (j.script_path IS NULL OR EXISTS (SELECT 1 FROM json_each(active.manifest, '$.files')
-                    WHERE value ->> '$.path' = j.script_path AND value ->> '$.executable' = 1))
-               AND (SELECT COUNT(*) FROM job_runs r
-                    WHERE r.job_id = j.id AND r.status IN ('queued', 'running')) < j.max_concurrency",
-        )
-        .bind(&self.script_scope)
-        .bind(run_id.to_string())
-        .bind(job_id.to_string())
-        .bind(trigger.as_str())
-        .bind(&queued_at)
-        .bind(job_id.to_string())
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        if result.rows_affected() == 0 {
-            if let Some(path) = self.get_job(job_id).await?.script_path {
-                let active = self.active_release().await?;
-                if !active.is_some_and(|m| m.files.iter().any(|f| f.path == path && f.executable)) {
-                    return Err(CsError::conflict(format!(
-                        "当前发布版本中没有可执行脚本 {path}"
-                    )));
+    pub async fn prune_runs(&self, cutoff: DateTime<Utc>) -> CsResult<()> {
+        loop {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(db_err)?;
+            let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                "DELETE FROM job_runs WHERE id IN (
+                    SELECT id FROM job_runs WHERE finished_at < ?
+                    AND status IN ('succeeded', 'failed', 'timeout', 'canceled')
+                    ORDER BY finished_at LIMIT 500
+                 ) RETURNING id, job_id, log_hash",
+            )
+            .bind(to_ts(cutoff))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if rows.is_empty() {
+                break;
+            }
+            // Commit the removal and filesystem work list together, so a restart can retry.
+            for (run, job, hash) in rows {
+                if let Some(hash) = hash {
+                    sqlx::query("INSERT INTO expired_run_logs VALUES (?, ?, ?)")
+                        .bind(run)
+                        .bind(job)
+                        .bind(hash)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
                 }
             }
-            return Ok(None);
+            tx.commit().await.map_err(db_err)?;
         }
-        Ok(Some(self.get_run(run_id).await?))
+        Ok(())
+    }
+
+    pub async fn clean_expired_logs(&self) -> CsResult<()> {
+        let mut after = String::new();
+        loop {
+            let logs: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT run_id, job_id, log_hash FROM expired_run_logs
+                 WHERE run_id > ? ORDER BY run_id LIMIT 500",
+            )
+            .bind(&after)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if logs.is_empty() {
+                return Ok(());
+            }
+            for (run, job, hash) in logs {
+                match self
+                    .run_logs
+                    .remove(parse_uuid(&job)?, parse_uuid(&run)?, &hash)
+                    .await
+                {
+                    Ok(()) => {
+                        sqlx::query("DELETE FROM expired_run_logs WHERE run_id = ?")
+                            .bind(&run)
+                            .execute(&self.pool)
+                            .await
+                            .map_err(db_err)?;
+                    }
+                    Err(err) => {
+                        tracing::warn!(run_id = %run, error = %err, "could not remove expired run log")
+                    }
+                }
+                after = run;
+            }
+        }
+    }
+
+    /// Queue all runs for one trigger atomically. The write transaction serializes
+    /// the SQL concurrency check and target selection with other database writes.
+    pub async fn create_runs(&self, job_id: Uuid, trigger: TriggerKind) -> CsResult<Vec<Uuid>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let job_id = job_id.to_string();
+        let (mode, path, commit, has_capacity): (String, Option<String>, Option<String>, bool) =
+            sqlx::query_as(
+                "WITH active AS (SELECT s.commit_id, s.manifest FROM script_publications p
+                   JOIN script_releases s ON s.commit_id = p.commit_id WHERE p.scope = ?
+                   ORDER BY p.id DESC LIMIT 1)
+                 SELECT j.execution_mode, j.script_path,
+                    CASE WHEN EXISTS (SELECT 1 FROM json_each(active.manifest, '$.files')
+                        WHERE value ->> '$.path' = j.script_path AND value ->> '$.executable' = 1)
+                        THEN active.commit_id END,
+                    (SELECT COUNT(DISTINCT COALESCE(r.trigger_id, r.id)) FROM job_runs r
+                     WHERE r.job_id = j.id AND r.status IN ('queued', 'running')) < j.max_concurrency
+                 FROM jobs j LEFT JOIN active ON 1 = 1 WHERE j.id = ?",
+            )
+            .bind(&self.script_scope)
+            .bind(&job_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| CsError::not_found(format!("job `{job_id}` not found")))?;
+
+        if let Some(path) = path.as_ref().filter(|_| commit.is_none()) {
+            return Err(CsError::conflict(format!(
+                "当前发布版本中没有可执行脚本 {path}"
+            )));
+        }
+        if !has_capacity {
+            return Ok(Vec::new());
+        }
+
+        let mode = JobExecutionMode::from_str(&mode).map_err(CsError::internal)?;
+        let targets = match mode {
+            JobExecutionMode::FirstAvailable => vec![None],
+            JobExecutionMode::RandomOne | JobExecutionMode::All => {
+                let eligibility = job_eligibility("a.id", "a.labels");
+                let mut sql = format!(
+                    "SELECT a.id FROM agents a JOIN jobs j ON j.id = ?
+                    WHERE {eligibility}"
+                );
+                if mode == JobExecutionMode::RandomOne {
+                    sql.push_str(" AND a.status = 'online' AND a.accepts_tasks = 1 ORDER BY random() LIMIT 1");
+                }
+                let targets: Vec<String> = sqlx::query_scalar(&sql)
+                    .bind(&job_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                if targets.is_empty() {
+                    return Err(CsError::conflict(match mode {
+                        JobExecutionMode::RandomOne => "没有匹配且在线、接收任务的节点",
+                        _ => "没有匹配的执行节点",
+                    }));
+                }
+                targets.into_iter().map(Some).collect()
+            }
+        };
+
+        let trigger_id = Uuid::new_v4().to_string();
+        let queued_at = to_ts(Utc::now());
+        let mut run_ids = Vec::with_capacity(targets.len());
+        for target in targets {
+            let run_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO job_runs
+                (id, job_id, status, trigger, queued_at, script_path, script_commit, target_agent_id, trigger_id)
+                VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)")
+                .bind(run_id.to_string())
+                .bind(&job_id)
+                .bind(trigger.as_str())
+                .bind(&queued_at)
+                .bind(&path)
+                .bind(&commit)
+                .bind(target)
+                .bind(&trigger_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            run_ids.push(run_id);
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(run_ids)
     }
 
     pub async fn get_run(&self, id: Uuid) -> CsResult<JobRun> {
@@ -488,23 +619,25 @@ impl Store {
         agent_id: Uuid,
         agent_labels: &Labels,
         capacity: i64,
-        lease_secs: i64,
+        reports_runs: bool,
         ready_releases: &[String],
     ) -> CsResult<Vec<TaskAssignment>> {
         let now = Utc::now();
         let agent_id = agent_id.to_string();
         let agent_labels = labels_to_json(agent_labels)?;
+        let eligibility = run_eligibility("r");
         let select_sql = format!(
             "SELECT r.id AS run_id, r.job_id, j.name AS job_name, j.command, j.working_dir, \
              j.timeout_secs, j.labels, r.script_path, r.script_commit
              FROM job_runs r JOIN jobs j ON j.id = r.job_id
-             WHERE r.status = 'queued' AND {LEASE_ELIGIBILITY}
+             WHERE r.status = 'queued' AND {eligibility}
                AND {AGENT_ACCEPTS_TASKS}
                AND (r.script_commit IS NULL OR r.script_commit IN (SELECT value FROM json_each(?)))
              ORDER BY r.queued_at ASC
              LIMIT ?",
         );
         let candidates = sqlx::query(&select_sql)
+            .bind(&agent_id)
             .bind(&agent_id)
             .bind(&agent_labels)
             .bind(&agent_id)
@@ -514,12 +647,13 @@ impl Store {
             .await
             .map_err(db_err)?;
 
+        let eligibility = run_eligibility("job_runs");
         let claim_sql = format!(
             "UPDATE job_runs SET status = 'running', agent_id = ?, started_at = ?, \
-              lease_expires_at = ? WHERE id = ? AND status = 'queued'
+              lease_expires_at = ?, last_reported_at = ? WHERE id = ? AND status = 'queued'
               AND {AGENT_ACCEPTS_TASKS}
               AND EXISTS (
-                 SELECT 1 FROM jobs j WHERE j.id = job_runs.job_id AND {LEASE_ELIGIBILITY}
+                  SELECT 1 FROM jobs j WHERE j.id = job_runs.job_id AND {eligibility}
              )"
         );
 
@@ -533,11 +667,18 @@ impl Store {
             let run_id: Uuid = parse_uuid(&row.try_get::<String, _>("run_id").map_err(db_err)?)?;
             let job_id: Uuid = parse_uuid(&row.try_get::<String, _>("job_id").map_err(db_err)?)?;
 
+            let timeout_secs: i64 = row.try_get("timeout_secs").map_err(db_err)?;
+            let deadline = now
+                + chrono::Duration::seconds(
+                    timeout_secs.clamp(1, MAX_TASK_TIMEOUT_SECS) + RESULT_GRACE_SECS,
+                );
             let result = sqlx::query(&claim_sql)
                 .bind(&agent_id)
                 .bind(to_ts(now))
-                .bind(to_ts(now + chrono::Duration::seconds(lease_secs)))
+                .bind(to_ts(deadline))
+                .bind(reports_runs.then(|| to_ts(now)))
                 .bind(run_id.to_string())
+                .bind(&agent_id)
                 .bind(&agent_id)
                 .bind(&agent_id)
                 .bind(&agent_labels)
@@ -553,7 +694,7 @@ impl Store {
                     job_name: row.try_get("job_name").map_err(db_err)?,
                     command: row.try_get("command").map_err(db_err)?,
                     working_dir: row.try_get("working_dir").map_err(db_err)?,
-                    timeout_secs: row.try_get("timeout_secs").map_err(db_err)?,
+                    timeout_secs,
                     labels: job_labels,
                     released_script: script_commit
                         .map(|commit| -> CsResult<_> {
@@ -576,10 +717,12 @@ impl Store {
         labels: &Labels,
         ready: &[String],
     ) -> CsResult<Option<String>> {
+        let eligibility = run_eligibility("r");
         let sql = format!("SELECT r.script_commit FROM job_runs r JOIN jobs j ON j.id = r.job_id
-            WHERE r.status = 'queued' AND r.script_commit IS NOT NULL AND {LEASE_ELIGIBILITY}
+            WHERE r.status = 'queued' AND r.script_commit IS NOT NULL AND {eligibility}
             AND r.script_commit NOT IN (SELECT value FROM json_each(?)) ORDER BY r.queued_at LIMIT 1");
         sqlx::query_scalar(&sql)
+            .bind(agent_id.to_string())
             .bind(agent_id.to_string())
             .bind(labels_to_json(labels)?)
             .bind(serde_json::to_string(ready).map_err(CsError::internal)?)
@@ -627,15 +770,23 @@ impl Store {
         .await
         .map_err(db_err)?;
         let published_at = Utc::now();
-        sqlx::query(
-            "INSERT INTO script_publications (commit_id, published_at, scope) VALUES (?, ?, ?)",
+        let inserted = sqlx::query(
+            "INSERT INTO script_publications (commit_id, published_at, scope)
+             SELECT ?, ?, ? WHERE ? IS NOT (
+                 SELECT commit_id FROM script_publications WHERE scope IS ? ORDER BY id DESC LIMIT 1
+             )",
         )
         .bind(commit)
         .bind(to_ts(published_at))
         .bind(&self.script_scope)
+        .bind(commit)
+        .bind(&self.script_scope)
         .execute(&mut *transaction)
         .await
         .map_err(db_err)?;
+        if inserted.rows_affected() == 0 {
+            return Err(CsError::conflict("此版本已是当前发布版本"));
+        }
         transaction.commit().await.map_err(db_err)?;
         Ok(Publication {
             commit: commit.clone(),
@@ -661,6 +812,55 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    pub async fn prune_releases(&self, keep: u32) -> CsResult<()> {
+        if keep == 0 {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM script_publications WHERE scope = ? AND commit_id NOT IN (
+                 SELECT commit_id FROM script_publications WHERE scope = ?
+                 GROUP BY commit_id ORDER BY MAX(id) DESC LIMIT ?
+             )",
+        )
+        .bind(&self.script_scope)
+        .bind(&self.script_scope)
+        .bind(i64::from(keep))
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM script_releases WHERE NOT EXISTS (
+                SELECT 1 FROM script_publications WHERE commit_id = script_releases.commit_id
+             ) AND NOT EXISTS (
+                SELECT 1 FROM job_runs WHERE script_commit = script_releases.commit_id
+             )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
+    }
+
+    pub(crate) async fn release_blob_hashes(&self) -> CsResult<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT value ->> '$.sha256' FROM script_releases, json_each(manifest, '$.files')
+             UNION SELECT value ->> '$.sha256' FROM script_snapshots, json_each(manifest, '$.files')",
+        )
+        .fetch_all(&self.pool).await.map_err(db_err)
+    }
+
+    pub(crate) async fn workspace_binding_count(&self) -> CsResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM workspace_bindings")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)
     }
 
     pub async fn published_here(&self, id: &str) -> CsResult<bool> {
@@ -840,15 +1040,37 @@ impl Store {
         }
     }
 
-    /// Fail runs whose agent stopped reporting before the lease expired.
-    pub async fn expire_leases(&self, now: DateTime<Utc>) -> CsResult<u64> {
+    pub async fn renew_runs(&self, agent_id: Uuid, run_ids: &[Uuid]) -> CsResult<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE job_runs SET last_reported_at = ?
+             WHERE agent_id = ? AND status = 'running'
+               AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(to_ts(Utc::now()))
+        .bind(agent_id.to_string())
+        .bind(serde_json::to_string(run_ids).map_err(CsError::internal)?)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Fail runs that missed their deadline or are no longer being reported.
+    pub async fn expire_leases(&self, now: DateTime<Utc>, offline_secs: i64) -> CsResult<u64> {
+        let cutoff = to_ts(now - chrono::Duration::seconds(offline_secs));
         let result = sqlx::query(
             "UPDATE job_runs SET status = 'failed', lease_expired = 1, finished_at = ?, \
              lease_expires_at = NULL
-             WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+             WHERE status = 'running' AND (lease_expires_at <= ? OR COALESCE(
+                 last_reported_at, (SELECT last_heartbeat_at FROM agents WHERE id = job_runs.agent_id), started_at
+             ) <= ?)",
         )
         .bind(to_ts(now))
         .bind(to_ts(now))
+        .bind(cutoff)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -980,6 +1202,7 @@ impl Store {
                     EXISTS (SELECT 1 FROM json_each(agents.ready_releases) WHERE value = active.commit_id) AS is_ready,
                     EXISTS (SELECT 1 FROM json_each(agents.failed_releases) WHERE value = active.commit_id) AS failed,
                     local.manifest ->> '$.version.summary' AS local_summary,
+                    (SELECT COUNT(*) FROM job_runs r WHERE r.agent_id = agents.id AND r.status = 'running') AS running_count,
                     (SELECT published_at FROM script_publications WHERE commit_id = local.commit_id
                        ORDER BY id LIMIT 1) AS local_published_at
              FROM agents LEFT JOIN active ON 1 = 1
@@ -1020,11 +1243,63 @@ impl Store {
                 };
                 Ok(AgentOverview {
                     agent,
+                    running_count: row.try_get("running_count").map_err(db_err)?,
+                    capacity_override: None,
                     script_release,
                     local_script_release,
                 })
             })
             .collect()
+    }
+
+    pub async fn agent_capacity_override(
+        &self,
+        name: &str,
+        hostname: &str,
+    ) -> CsResult<Option<u32>> {
+        sqlx::query_scalar(
+            "SELECT capacity FROM agent_capacity_overrides WHERE name = ? AND hostname = ?",
+        )
+        .bind(name)
+        .bind(hostname)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn agent_capacity_overrides(&self) -> CsResult<BTreeMap<(String, String), u32>> {
+        let rows: Vec<(String, String, u32)> =
+            sqlx::query_as("SELECT name, hostname, capacity FROM agent_capacity_overrides")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, hostname, capacity)| ((name, hostname), capacity))
+            .collect())
+    }
+
+    pub async fn set_agent_capacity_override(
+        &self,
+        agent: &Agent,
+        capacity: Option<u32>,
+    ) -> CsResult<()> {
+        let query = match capacity {
+            Some(capacity) => sqlx::query(
+                "INSERT INTO agent_capacity_overrides (name, hostname, capacity) VALUES (?, ?, ?)
+                 ON CONFLICT (name, hostname) DO UPDATE SET capacity = excluded.capacity",
+            )
+            .bind(&agent.name)
+            .bind(&agent.hostname)
+            .bind(capacity),
+            None => {
+                sqlx::query("DELETE FROM agent_capacity_overrides WHERE name = ? AND hostname = ?")
+                    .bind(&agent.name)
+                    .bind(&agent.hostname)
+            }
+        };
+        query.execute(&self.pool).await.map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn set_agent_accepts_tasks(&self, id: Uuid, accepts_tasks: bool) -> CsResult<()> {
@@ -1050,7 +1325,8 @@ impl Store {
         let id = id.to_string();
         let (offline, running, bound): (bool, bool, bool) = sqlx::query_as(
             "SELECT status = 'offline',
-                EXISTS (SELECT 1 FROM job_runs r WHERE r.agent_id = a.id AND r.status = 'running'),
+                (EXISTS (SELECT 1 FROM job_runs r WHERE r.agent_id = a.id AND r.status = 'running') OR
+                 EXISTS (SELECT 1 FROM job_runs r WHERE r.target_agent_id = a.id AND r.status = 'queued')),
                 EXISTS (SELECT 1 FROM jobs j, json_each(j.agent_ids) candidate WHERE candidate.value = a.id)
              FROM agents a WHERE a.id = ?",
         )
@@ -1161,9 +1437,35 @@ impl Store {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+fn job_eligibility(agent_id: &str, labels: &str) -> String {
+    format!(
+        "(json_array_length(j.agent_ids) = 0 OR EXISTS (
+        SELECT 1 FROM json_each(j.agent_ids) AS candidate WHERE candidate.value = {agent_id}
+    )) AND NOT EXISTS (
+        SELECT 1 FROM json_each(j.labels) AS required WHERE NOT EXISTS (
+            SELECT 1 FROM json_each({labels}) AS available
+            WHERE available.key = required.key AND available.value = required.value
+        )
+    )"
+    )
+}
+
+// Bind target ID, eligible agent ID and agent labels in that order.
+fn run_eligibility(run: &str) -> String {
+    let eligibility = job_eligibility("?", "?");
+    format!("({run}.target_agent_id = ? OR ({run}.target_agent_id IS NULL AND ({eligibility})))")
+}
+
 fn push_run_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &RunFilter) {
     if let Some(job_id) = filter.job_id {
         qb.push(" AND r.job_id = ").push_bind(job_id.to_string());
+    }
+    if let Some(agent_id) = filter.agent_id {
+        qb.push(" AND (r.agent_id = ")
+            .push_bind(agent_id.to_string())
+            .push(" OR (r.status = 'queued' AND r.target_agent_id = ")
+            .push_bind(agent_id.to_string())
+            .push("))");
     }
     if let Some(status) = filter.status {
         qb.push(" AND r.status = ")
@@ -1175,6 +1477,7 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
     let working_dir: Option<String> = row.try_get("working_dir").map_err(db_err)?;
     let agent_ids: String = row.try_get("agent_ids").map_err(db_err)?;
     let schedule_kind: String = row.try_get("schedule_kind").map_err(db_err)?;
+    let execution_mode: String = row.try_get("execution_mode").map_err(db_err)?;
 
     Ok(Job {
         id: parse_uuid(&row.try_get::<String, _>("id").map_err(db_err)?)?,
@@ -1184,6 +1487,7 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
         script_path: row.try_get("script_path").map_err(db_err)?,
         working_dir,
         agent_ids: serde_json::from_str(&agent_ids).map_err(CsError::internal)?,
+        execution_mode: JobExecutionMode::from_str(&execution_mode).map_err(CsError::internal)?,
         schedule_kind: ScheduleKind::from_str(&schedule_kind).map_err(CsError::internal)?,
         schedule_expr: row.try_get("schedule_expr").map_err(db_err)?,
         enabled: row.try_get::<i64, _>("enabled").map_err(db_err)? != 0,
@@ -1197,6 +1501,7 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
 
 fn row_to_run(row: &SqliteRow) -> CsResult<JobRun> {
     let agent_id: Option<String> = row.try_get("agent_id").map_err(db_err)?;
+    let target_agent_id: Option<String> = row.try_get("target_agent_id").map_err(db_err)?;
     let status: String = row.try_get("status").map_err(db_err)?;
     let trigger: String = row.try_get("trigger").map_err(db_err)?;
     let exit_code: Option<i64> = row.try_get("exit_code").map_err(db_err)?;
@@ -1207,6 +1512,7 @@ fn row_to_run(row: &SqliteRow) -> CsResult<JobRun> {
         job_name: row.try_get("job_name").map_err(db_err)?,
         script_commit: row.try_get("script_commit").map_err(db_err)?,
         agent_id: agent_id.map(|raw| parse_uuid(&raw)).transpose()?,
+        target_agent_id: target_agent_id.map(|raw| parse_uuid(&raw)).transpose()?,
         status: RunStatus::from_str(&status).map_err(CsError::internal)?,
         trigger: TriggerKind::from_str(&trigger).map_err(CsError::internal)?,
         attempt: row.try_get("attempt").map_err(db_err)?,

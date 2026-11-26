@@ -100,7 +100,7 @@
               </span>
             </div>
             <div class="info-row">
-              <span class="info-label">最大并发</span>
+              <span class="info-label">最大并发批次</span>
               <span>{{ job.maxConcurrency }}</span>
             </div>
             <div class="info-row">
@@ -108,8 +108,12 @@
               <span>{{ job.timeoutSecs }} 秒</span>
             </div>
             <div class="info-row">
-              <span class="info-label">执行节点</span>
-              <span v-if="!job.agentIds.length" class="text-medium-emphasis">自动分配</span>
+              <span class="info-label">执行方式</span>
+              <span>{{ job.executionMode === 'all' ? '全部匹配节点执行' : job.executionMode === 'random_one' ? '随机一个节点执行' : '由一个候选节点领取' }}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">候选节点</span>
+              <span v-if="!job.agentIds.length" class="text-medium-emphasis">{{ Object.keys(job.labels).length ? '按标签匹配' : '不限节点' }}</span>
               <span v-else class="d-flex flex-wrap ga-1">
                 <v-chip v-for="id in job.agentIds" :key="id" size="x-small" variant="tonal" label>
                   {{ agentNames.get(id) ?? id }}
@@ -183,7 +187,7 @@
             <td role="cell" data-label="退出码" class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
             <td role="cell" data-label="节点" class="mono text-caption text-medium-emphasis">
               <div>
-                {{ run.agentId?.slice(0, 8) ?? '—' }}
+                {{ (run.agentId ?? run.targetAgentId)?.slice(0, 8) ?? '—' }}
                 <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
                   @click.stop="openRun(run)">查看输出</v-btn>
               </div>
@@ -356,8 +360,8 @@ function openRun(run: JobRun) {
 async function trigger() {
   triggering.value = true
   try {
-    await jobsApi.trigger(jobId.value)
-    notify('已加入队列，等待节点认领')
+    const { runIds } = await jobsApi.trigger(jobId.value)
+    notify(`${runIds?.length ?? 1} 条执行已入队`)
     window.setTimeout(() => {
       void loadAll()
     }, 700)

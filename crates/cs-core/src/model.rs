@@ -180,6 +180,38 @@ impl FromStr for AgentStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobExecutionMode {
+    #[default]
+    FirstAvailable,
+    RandomOne,
+    All,
+}
+
+impl JobExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstAvailable => "first_available",
+            Self::RandomOne => "random_one",
+            Self::All => "all",
+        }
+    }
+}
+
+impl std::str::FromStr for JobExecutionMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "first_available" => Ok(Self::FirstAvailable),
+            "random_one" => Ok(Self::RandomOne),
+            "all" => Ok(Self::All),
+            other => Err(format!("unknown job execution mode `{other}`")),
+        }
+    }
+}
+
 /// A scheduled unit of work owned by the control plane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -195,10 +227,12 @@ pub struct Job {
     /// Eligible agents. An empty list allows any agent that meets the label requirements.
     #[serde(default)]
     pub agent_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub execution_mode: JobExecutionMode,
     pub schedule_kind: ScheduleKind,
     pub schedule_expr: String,
     pub enabled: bool,
-    /// Maximum number of queued + running executions at the same time.
+    /// Maximum number of trigger batches with queued or running executions.
     pub max_concurrency: i64,
     pub timeout_secs: i64,
     /// Task requirements. An agent must provide every pair to receive the job.
@@ -218,6 +252,8 @@ pub struct JobRun {
     #[serde(default)]
     pub script_commit: Option<String>,
     pub agent_id: Option<Uuid>,
+    #[serde(default)]
+    pub target_agent_id: Option<Uuid>,
     pub status: RunStatus,
     pub trigger: TriggerKind,
     pub attempt: i64,

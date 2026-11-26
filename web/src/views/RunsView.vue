@@ -32,6 +32,15 @@
         class="run-filter run-filter-job"
       />
       <v-select
+        v-model="filterAgent"
+        :items="agentOptions"
+        label="节点"
+        density="compact"
+        variant="outlined"
+        hide-details
+        class="run-filter"
+      />
+      <v-select
         v-model="filterStatus"
         :items="statusOptions"
         item-title="title"
@@ -81,7 +90,7 @@
           <td role="cell" data-label="状态"><StatusChip :status="run.status" /></td>
           <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
           <td role="cell" data-label="节点" class="mono text-caption text-medium-emphasis">
-            {{ run.agentId?.slice(0, 8) ?? '—' }}
+            {{ (run.agentId ?? run.targetAgentId)?.slice(0, 8) ?? '—' }}
           </td>
           <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
           <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
@@ -130,14 +139,15 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 
-import { jobsApi, runsApi } from '@/api'
+import { agentsApi, jobsApi, runsApi } from '@/api'
 import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
-import type { JobRun, JobView, RunStatus } from '@/types'
+import type { AgentOverview, JobRun, JobView, RunStatus } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'
 
 const runs = ref<JobRun[]>([])
@@ -152,8 +162,11 @@ const pages = computed(() => Math.max(1, Math.ceil(total.value / limit)))
 
 const filterStatus = ref('')
 const filterJob = ref('')
+const filterAgent = ref('')
+const route = useRoute()
 
 const jobs = ref<JobView[]>([])
+const agents = ref<AgentOverview[]>([])
 
 const selectedRun = ref<JobRun | null>(null)
 const runDialogOpen = ref(false)
@@ -172,6 +185,21 @@ const jobOptions = computed(() => [
   { title: '全部任务', value: '' },
   ...jobs.value.map((job) => ({ title: job.name, value: job.id })),
 ])
+const agentOptions = computed(() => {
+  const options = [
+    { title: '全部节点', value: '' },
+    ...agents.value.map((agent) => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id })),
+  ]
+  if (filterAgent.value && !options.some((option) => option.value === filterAgent.value)) {
+    options.push({ title: filterAgent.value, value: filterAgent.value })
+  }
+  return options
+})
+
+watch(() => [route.query.agentId, route.query.status], ([agentId, status]) => {
+  filterAgent.value = typeof agentId === 'string' ? agentId : ''
+  filterStatus.value = statusOptions.find((option) => option.value === status)?.value ?? ''
+}, { immediate: true })
 
 let requestId = 0
 
@@ -182,6 +210,7 @@ async function load() {
   try {
     const result = await runsApi.list({
       jobId: filterJob.value || undefined,
+      agentId: filterAgent.value || undefined,
       status: filterStatus.value as RunStatus | '',
       limit,
       offset: offset.value,
@@ -216,12 +245,19 @@ function openRun(run: JobRun) {
   runDialogOpen.value = true
 }
 
-watch([filterJob, filterStatus], () => {
+watch([filterJob, filterAgent, filterStatus], () => {
   offset.value = 0
   void load()
 })
 
 onMounted(loadJobs)
+onMounted(async () => {
+  try {
+    agents.value = await agentsApi.list()
+  } catch {
+    // Keep the node ID from the link usable if the node list fails to load.
+  }
+})
 const refreshSecs = useAutoRefresh('runs', load, () => !loading.value)
 </script>
 

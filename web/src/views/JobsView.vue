@@ -23,6 +23,11 @@
   </v-alert>
 
   <v-card class="surface-card">
+    <v-card-text class="d-flex flex-wrap align-center ga-3">
+      <v-select v-model="filterAgent" :items="agentOptions" label="节点" density="compact"
+        variant="outlined" hide-details class="job-agent-filter" />
+      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">共 {{ jobs.length }} 个任务</span>
+    </v-card-text>
     <ResponsiveTable label="任务列表">
       <thead>
         <tr>
@@ -49,6 +54,9 @@
             <div v-if="job.description" class="text-caption text-medium-emphasis">
               {{ job.description }}
             </div>
+            <v-chip v-if="filterAgent" size="x-small" variant="tonal" class="mt-1">
+              {{ job.agentIds.length ? '指定节点' : Object.keys(job.labels).length ? '按标签匹配' : '不限节点' }}
+            </v-chip>
           </td>
           <td role="cell" data-label="调度">
             <div>
@@ -139,9 +147,9 @@
           <td colspan="6" role="cell">
             <div class="empty-hint">
               <v-icon icon="mdi-calendar-plus" size="40" class="mb-3" />
-              <div class="text-subtitle-1 mb-1">还没有任务</div>
-              <div v-if="canWriteWorkspace" class="mb-4">创建第一个任务，让调度器替你跑起来。</div>
-              <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">
+              <div class="text-subtitle-1 mb-1">{{ filterAgent ? '没有匹配该节点的任务' : '还没有任务' }}</div>
+              <div v-if="canWriteWorkspace && !filterAgent" class="mb-4">创建第一个任务，让调度器替你跑起来。</div>
+              <v-btn v-if="canWriteWorkspace && !filterAgent" color="primary" prepend-icon="mdi-plus" @click="openCreate">
                 新建任务
               </v-btn>
             </div>
@@ -217,17 +225,24 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 
-import { jobsApi } from '@/api'
+import { agentsApi, jobsApi } from '@/api'
 import { canWriteWorkspace } from '@/api/auth'
 import JobFormDialog from '@/components/JobFormDialog.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
-import type { JobSchedulePreview, JobView } from '@/types'
+import type { AgentOverview, JobSchedulePreview, JobView } from '@/types'
 import { formatDateTime, formatRelative, scheduleLabel, scheduleText, scriptLabel } from '@/utils/format'
 
 const jobs = ref<JobView[]>([])
 const loading = ref(false)
 const error = ref<string | null>(null)
 const pendingId = ref<string | null>(null)
+const filterAgent = ref('')
+const agents = ref<AgentOverview[]>([])
+const agentOptions = computed(() => [
+  { title: '全部节点', value: '' },
+  ...agents.value.map((agent) => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id })),
+])
+let listRequest = 0
 
 const formOpen = ref(false)
 const editingJob = ref<JobView | null>(null)
@@ -277,14 +292,16 @@ const deleteOpen = computed({
 })
 
 async function load() {
+  const request = ++listRequest
   loading.value = true
   error.value = null
   try {
-    jobs.value = await jobsApi.list()
+    const result = await jobsApi.list(filterAgent.value || undefined)
+    if (request === listRequest) jobs.value = result
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
+    if (request === listRequest) error.value = err instanceof Error ? err.message : String(err)
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
@@ -313,8 +330,8 @@ async function handleSaved() {
 async function trigger(job: JobView) {
   pendingId.value = job.id
   try {
-    await jobsApi.trigger(job.id)
-    notify(`已触发「${job.name}」，等待节点认领`)
+    const { runIds } = await jobsApi.trigger(job.id)
+    notify(`已触发「${job.name}」，${runIds?.length ?? 1} 条执行已入队`)
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
@@ -348,12 +365,26 @@ async function confirmDelete() {
   }
 }
 
-onMounted(() => {
+watch(filterAgent, () => {
+  jobs.value = []
   void load()
+})
+onMounted(async () => {
+  await load()
+  try {
+    agents.value = await agentsApi.list()
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  }
 })
 </script>
 
 <style scoped>
+.job-agent-filter {
+  flex: 1 1 220px;
+  max-width: 360px;
+}
+
 .job-name-cell {
   max-width: 420px;
 }

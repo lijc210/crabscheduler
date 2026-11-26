@@ -124,6 +124,20 @@ impl RunLogs {
             other => other,
         }
     }
+
+    pub async fn remove(&self, job: Uuid, run: Uuid, hash: &str) -> CsResult<()> {
+        if !cs_core::release::is_hex(hash, 64) {
+            return Err(CsError::internal(format!(
+                "invalid log reference for run `{run}`"
+            )));
+        }
+        let dir = self.root.join(job.to_string());
+        match tokio::fs::remove_file(dir.join(format!("{run}-{hash}.json"))).await {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            other => other.map_err(CsError::internal)?,
+        }
+        Ok(())
+    }
 }
 
 fn create_private_dir(path: &Path) -> io::Result<bool> {

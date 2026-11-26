@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
         Scheduler::spawn(state.clone());
         Scheduler::spawn_agent_offline_check(state.clone());
     }
+    Scheduler::spawn_retention(states.clone(), catalog.default_id.clone());
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "crabscheduler server listening");
 

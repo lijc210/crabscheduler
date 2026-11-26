@@ -35,7 +35,7 @@ COPY --from=rust-build /src/target/release/cs-server /usr/local/bin/cs-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
 ENV CS_BIND=0.0.0.0:8080 \
     CS_DATABASE_URL=sqlite:///app/data/crabscheduler.db \
-    CS_SCRIPTS_DIR=/app/scripts \
+    CS_SCRIPTS_DIR='{"default":"/app/scripts"}' \
     CS_SCRIPT_RELEASE_DIR=/app/data/script-releases \
     CS_WEB_DIR=/app/web/dist
 USER crabscheduler

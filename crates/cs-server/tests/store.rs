@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::Utc;
 use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
-use cs_core::model::{Job, RunStatus, ScheduleKind, TriggerKind};
+use cs_core::model::{Job, JobExecutionMode, JobRun, RunStatus, ScheduleKind, TriggerKind};
 use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 use cs_server::store::{RunFilter, Store};
 use uuid::Uuid;
@@ -22,6 +22,7 @@ fn sample_job() -> Job {
         script_path: None,
         working_dir: None,
         agent_ids: Vec::new(),
+        execution_mode: JobExecutionMode::FirstAvailable,
         schedule_kind: ScheduleKind::Manual,
         schedule_expr: String::new(),
         enabled: true,
@@ -30,6 +31,15 @@ fn sample_job() -> Job {
         labels: BTreeMap::new(),
         created_at: now,
         updated_at: now,
+    }
+}
+
+async fn create_run(store: &Store, job_id: Uuid) -> cs_core::CsResult<Option<JobRun>> {
+    let runs = store.create_runs(job_id, TriggerKind::Manual).await?;
+    assert!(runs.len() <= 1);
+    match runs.first() {
+        Some(&id) => store.get_run(id).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -58,7 +68,7 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
     job.script_path = Some("bin/run.sh".to_owned());
     job.max_concurrency = 3;
     store.insert_job(&job).await.unwrap();
-    assert!(store.create_run(job.id, TriggerKind::Manual).await.is_err());
+    assert!(create_run(&store, job.id).await.is_err());
 
     let mut package = ReleaseManifest {
         version: GitVersion {
@@ -79,21 +89,13 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
     assert!(store.release(&legacy).await.unwrap().is_some());
     assert!(store.active_release().await.unwrap().is_none());
     assert!(store.publications().await.unwrap().is_empty());
-    assert!(store.create_run(job.id, TriggerKind::Manual).await.is_err());
+    assert!(create_run(&store, job.id).await.is_err());
 
     let first = store.publish(&package).await.unwrap().commit;
-    let first_run = store
-        .create_run(job.id, TriggerKind::Manual)
-        .await
-        .unwrap()
-        .unwrap();
+    let first_run = create_run(&store, job.id).await.unwrap().unwrap();
     package.version.id = "b".repeat(40);
     let second = store.publish(&package).await.unwrap().commit;
-    let second_run = store
-        .create_run(job.id, TriggerKind::Manual)
-        .await
-        .unwrap()
-        .unwrap();
+    let second_run = create_run(&store, job.id).await.unwrap().unwrap();
     assert_eq!(first_run.script_commit.as_deref(), Some(first.as_str()));
     assert_eq!(second_run.script_commit.as_deref(), Some(second.as_str()));
 
@@ -112,7 +114,7 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
         .await
         .unwrap();
     assert!(store
-        .lease_runs(agent, &labels, 2, 60, &[])
+        .lease_runs(agent, &labels, 2, false, &[])
         .await
         .unwrap()
         .is_empty());
@@ -121,7 +123,7 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
         Some(first.clone())
     );
     let assigned = store
-        .lease_runs(agent, &labels, 2, 60, &[second])
+        .lease_runs(agent, &labels, 2, false, std::slice::from_ref(&second))
         .await
         .unwrap();
     assert_eq!(assigned.len(), 1);
@@ -132,13 +134,105 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
     );
     let old = store.release(&first).await.unwrap().unwrap();
     store.publish(&old).await.unwrap();
-    let republished = store
-        .create_run(job.id, TriggerKind::Manual)
-        .await
-        .unwrap()
-        .unwrap();
+    let republished = create_run(&store, job.id).await.unwrap().unwrap();
     assert_eq!(republished.script_commit, Some(first));
     assert_eq!(store.publications().await.unwrap().len(), 3);
+
+    package.version.id = "c".repeat(40);
+    let unreferenced = store.publish(&package).await.unwrap().commit;
+    package.version.id = "d".repeat(40);
+    let current = store.publish(&package).await.unwrap().commit;
+    assert!(store.publish(&package).await.is_err());
+    store.prune_releases(1).await.unwrap();
+    assert!(store
+        .publications()
+        .await
+        .unwrap()
+        .iter()
+        .all(|p| p.commit == current));
+    assert_eq!(store.current_release_id().await.unwrap(), Some(current));
+    assert!(store.release(&second).await.unwrap().is_some());
+    assert!(store.release(&unreferenced).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn run_retention_uses_completion_time_and_retries_log_removal_after_restart() {
+    let (url, temp) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    job.max_concurrency = 4;
+    store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "retention").await;
+    let mut runs = Vec::new();
+    for _ in 0..4 {
+        runs.push(create_run(&store, job.id).await.unwrap().unwrap().id);
+    }
+    let tasks = store
+        .lease_runs(agent_id, &BTreeMap::new(), 3, false, &[])
+        .await
+        .unwrap();
+    let expired = tasks[0].run_id;
+    let recent = tasks[1].run_id;
+    for run_id in [expired, recent] {
+        store
+            .finish_run(&TaskResultRequest {
+                run_id,
+                agent_id,
+                status: RunStatus::Succeeded,
+                exit_code: Some(0),
+                output: Some("test log".into()),
+                stderr: None,
+                error: None,
+                duration_ms: Some(5),
+            })
+            .await
+            .unwrap();
+    }
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let cutoff = Utc::now() - chrono::Duration::days(30);
+    let old = (cutoff - chrono::Duration::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE job_runs SET queued_at = ?")
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE job_runs SET finished_at = ? WHERE id = ?")
+        .bind(&old)
+        .bind(expired.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    store.prune_runs(cutoff).await.unwrap();
+    assert!(store.get_run(expired).await.is_err());
+    let dir = temp
+        .path()
+        .join("test.db.run-logs")
+        .join(job.id.to_string());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    drop(store);
+
+    let store = Store::connect(&url).await.unwrap();
+    store.clean_expired_logs().await.unwrap();
+    store.clean_expired_logs().await.unwrap();
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    assert_eq!(
+        store.get_run(recent).await.unwrap().output.as_deref(),
+        Some("test log")
+    );
+    assert_eq!(
+        store.get_run(tasks[2].run_id).await.unwrap().status,
+        RunStatus::Running
+    );
+    let queued = runs
+        .into_iter()
+        .find(|id| tasks.iter().all(|task| task.run_id != *id))
+        .unwrap();
+    assert_eq!(
+        store.get_run(queued).await.unwrap().status,
+        RunStatus::Queued
+    );
 }
 
 #[tokio::test]
@@ -148,16 +242,14 @@ async fn job_run_lifecycle() {
     let job = sample_job();
     store.insert_job(&job).await.expect("job inserted");
 
-    let run = store
-        .create_run(job.id, TriggerKind::Manual)
+    let run = create_run(&store, job.id)
         .await
         .expect("run is queued")
         .expect("run is created");
     assert_eq!(run.status, RunStatus::Queued);
 
     // The concurrency budget is 1, so a second trigger is rejected.
-    assert!(store
-        .create_run(job.id, TriggerKind::Manual)
+    assert!(create_run(&store, job.id)
         .await
         .expect("query succeeds")
         .is_none());
@@ -177,7 +269,7 @@ async fn job_run_lifecycle() {
         .expect("agent registered");
 
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, 60, &[])
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[])
         .await
         .expect("lease succeeds");
     assert_eq!(tasks.len(), 1);
@@ -188,7 +280,7 @@ async fn job_run_lifecycle() {
 
     // While the run is leased, a second poll must not hand it out again.
     assert!(store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, 60, &[])
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[])
         .await
         .expect("poll succeeds")
         .is_empty());
@@ -255,6 +347,7 @@ async fn job_run_lifecycle() {
 
     let page = store
         .list_runs(&RunFilter {
+            agent_id: None,
             job_id: Some(job.id),
             status: None,
             limit: 10,
@@ -353,21 +446,17 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
         job.agent_ids
     );
     for _ in 0..2 {
-        store
-            .create_run(job.id, TriggerKind::Manual)
-            .await
-            .unwrap()
-            .unwrap();
+        create_run(&store, job.id).await.unwrap().unwrap();
     }
 
     let tasks = store
-        .lease_runs(other, &job.labels, 1, 60, &[])
+        .lease_runs(other, &job.labels, 1, false, &[])
         .await
         .unwrap();
     assert!(tasks.is_empty(), "unselected agents must not claim the job");
     assert!(
         store
-            .lease_runs(first, &BTreeMap::new(), 1, 60, &[])
+            .lease_runs(first, &BTreeMap::new(), 1, false, &[])
             .await
             .unwrap()
             .is_empty(),
@@ -375,11 +464,11 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
     );
 
     let first_tasks = store
-        .lease_runs(first, &job.labels, 1, 60, &[])
+        .lease_runs(first, &job.labels, 1, false, &[])
         .await
         .unwrap();
     let second_tasks = store
-        .lease_runs(second, &job.labels, 1, 60, &[])
+        .lease_runs(second, &job.labels, 1, false, &[])
         .await
         .unwrap();
     assert_eq!(first_tasks.len(), 1);
@@ -406,22 +495,14 @@ async fn ineligible_runs_do_not_block_later_eligible_runs() {
     pinned.max_concurrency = 9;
     store.insert_job(&pinned).await.unwrap();
     for _ in 0..9 {
-        store
-            .create_run(pinned.id, TriggerKind::Manual)
-            .await
-            .unwrap()
-            .unwrap();
+        create_run(&store, pinned.id).await.unwrap().unwrap();
     }
 
     let eligible = sample_job();
     store.insert_job(&eligible).await.unwrap();
-    let run = store
-        .create_run(eligible.id, TriggerKind::Manual)
-        .await
-        .unwrap()
-        .unwrap();
+    let run = create_run(&store, eligible.id).await.unwrap().unwrap();
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, 60, &[])
+        .lease_runs(agent, &BTreeMap::new(), 1, false, &[])
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);

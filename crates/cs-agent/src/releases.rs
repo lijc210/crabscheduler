@@ -37,6 +37,17 @@ pub async fn install_in(
     commit: &str,
     workspace: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
+    install_cached(client, server_url, root, commit, workspace, false).await
+}
+
+pub async fn install_cached(
+    client: &reqwest::Client,
+    server_url: &str,
+    root: &Path,
+    commit: &str,
+    workspace: Option<&str>,
+    trim_blobs: bool,
+) -> anyhow::Result<PathBuf> {
     ensure!(
         supported(server_url) && is_hex(commit, 40),
         "invalid release source or version"
@@ -63,21 +74,86 @@ pub async fn install_in(
     let destination = versions.join(commit);
     if fs::symlink_metadata(&destination).await.is_ok() {
         verify(&destination, &manifest).await.context("cached release is damaged; stop the agent and remove that version directory before retrying")?;
-        return Ok(destination);
+    } else {
+        let staging = versions.join(format!(".{commit}-{}", Uuid::new_v4()));
+        fs::create_dir(&staging).await?;
+        let result = assemble(client, server_url, &endpoint, &blobs, &staging, &manifest).await;
+        let result = match result {
+            Ok(()) => fs::rename(&staging, &destination).await.map_err(Into::into),
+            Err(err) => Err(err),
+        };
+        if result.is_err() {
+            let _ = fs::remove_dir_all(staging).await;
+        }
+        result?;
     }
-
-    let staging = versions.join(format!(".{commit}-{}", Uuid::new_v4()));
-    fs::create_dir(&staging).await?;
-    let result = assemble(client, server_url, &endpoint, &blobs, &staging, &manifest).await;
-    let result = match result {
-        Ok(()) => fs::rename(&staging, &destination).await.map_err(Into::into),
-        Err(err) => Err(err),
-    };
-    if result.is_err() {
-        let _ = fs::remove_dir_all(staging).await;
+    if trim_blobs {
+        let path = destination.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            std::fs::File::open(path)?.set_modified(std::time::SystemTime::now())
+        })
+        .await?
+        {
+            tracing::warn!(%commit, error = %err, "could not update script cache timestamp");
+        }
+        if let Err(err) = prune_blobs(&blobs, &manifest).await {
+            tracing::warn!(%commit, error = %err, "could not trim script download cache");
+        }
     }
-    result?;
     Ok(destination)
+}
+
+async fn prune_blobs(root: &Path, manifest: &ReleaseManifest) -> anyhow::Result<()> {
+    let keep: HashSet<_> = manifest
+        .files
+        .iter()
+        .map(|file| file.sha256.as_str())
+        .collect();
+    let mut entries = fs::read_dir(root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_hex(name, 64) && !keep.contains(name))
+            && entry.file_type().await?.is_file()
+        {
+            fs::remove_file(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn excess_versions(
+    root: &Path,
+    keep: usize,
+    protected: &HashSet<&str>,
+) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let mut entries = match fs::read_dir(root.join("versions")).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut protected_count = 0;
+    let mut versions = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_hex(&id, 40) || !entry.file_type().await?.is_dir() {
+            continue;
+        }
+        if protected.contains(id.as_str()) {
+            protected_count += 1;
+        } else {
+            versions.push((entry.metadata().await?.modified()?, id, entry.path()));
+        }
+    }
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(versions
+        .into_iter()
+        .skip(keep.saturating_sub(protected_count))
+        .map(|(_, id, path)| (id, path))
+        .collect())
 }
 
 fn validate(manifest: &ReleaseManifest, commit: &str) -> anyhow::Result<()> {
@@ -229,4 +305,37 @@ async fn checked_bytes(path: &Path, file: &ReleaseFile) -> anyhow::Result<Vec<u8
 
 fn matches_file(bytes: &[u8], file: &ReleaseFile) -> bool {
     bytes.len() as u64 == file.size && sha256(bytes) == file.sha256
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn version_retention_keeps_pinned_versions_and_uses_disk_cache_after_restart() {
+        let root = std::env::temp_dir().join(format!("cs-version-retention-{}", Uuid::new_v4()));
+        let current = "a".repeat(40);
+        let running = "b".repeat(40);
+        let old = "c".repeat(40);
+        for id in [&current, &running, &old] {
+            fs::create_dir_all(root.join("versions").join(id))
+                .await
+                .unwrap();
+        }
+        let unrelated = root.join("versions").join("unrelated");
+        fs::create_dir(&unrelated).await.unwrap();
+        let protected = HashSet::from([current.as_str(), running.as_str()]);
+        let excess = excess_versions(&root, 1, &protected).await.unwrap();
+        assert_eq!(excess, vec![(old.clone(), root.join("versions").join(old))]);
+        fs::remove_dir_all(&excess[0].1).await.unwrap();
+
+        let excess = excess_versions(&root, 1, &HashSet::from([current.as_str()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            excess,
+            vec![(running.clone(), root.join("versions").join(running))]
+        );
+        fs::remove_dir_all(root).await.unwrap();
+    }
 }

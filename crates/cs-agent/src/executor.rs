@@ -24,7 +24,10 @@ pub async fn execute(
     log_capture: LogCapturePolicy,
 ) -> TaskResultRequest {
     let started = Instant::now();
-    let timeout = Duration::from_secs(task.timeout_secs.clamp(1, 86_400) as u64);
+    let timeout = Duration::from_secs(
+        task.timeout_secs
+            .clamp(1, cs_core::api::MAX_TASK_TIMEOUT_SECS) as u64,
+    );
 
     let mut command = if let Some(script) = &task.released_script {
         let Some(root) = release.filter(|_| cs_core::release::valid_path(&script.path)) else {

@@ -52,7 +52,7 @@
           </v-col>
           <v-col cols="12" md="6">
             <div class="detail-label">节点</div>
-            <div class="detail-value mono">{{ run.agentId ?? '—' }}</div>
+            <div class="detail-value mono">{{ run.agentId ?? run.targetAgentId ?? '—' }}</div>
           </v-col>
           <v-col cols="12" md="6">
             <div class="detail-label">入队时间</div>

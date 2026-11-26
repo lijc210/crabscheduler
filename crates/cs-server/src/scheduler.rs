@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::state::{AppState, PlannedRun};
+use crate::workspaces::Workspaces;
 
 /// Per-job scheduling bookkeeping kept in memory by the scheduler loop.
 struct ScheduleState {
@@ -21,10 +22,59 @@ struct ScheduleState {
 ///
 /// Once per second it:
 /// 1. refreshes the job list and queues runs whose schedule is due,
-/// 2. fails runs whose lease expired (agent crash / network partition).
+/// 2. updates the next scheduled runs displayed in the console.
 pub struct Scheduler;
 
 impl Scheduler {
+    pub fn spawn_retention(states: Workspaces, default_id: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let defaults = &states[&default_id];
+            let mut settings = defaults.runtime_config.subscribe();
+            let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut previous = settings.borrow_and_update().retention;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    change = settings.wait_for(|settings| settings.retention != previous) => {
+                        if change.is_err() { break; }
+                    }
+                }
+                let policy = settings.borrow_and_update().retention;
+                previous = policy;
+                let now = Utc::now();
+                for (workspace, state) in &states {
+                    if policy.run_retention_days > 0 {
+                        let age = chrono::Duration::days(i64::from(policy.run_retention_days));
+                        if let Some(cutoff) = now.checked_sub_signed(age) {
+                            if let Err(err) = state.store.prune_runs(cutoff).await {
+                                error!(workspace, error = %err, "run retention cleanup failed");
+                            }
+                        }
+                    }
+                    if let Err(err) = state.store.clean_expired_logs().await {
+                        error!(workspace, error = %err, "expired log cleanup failed");
+                    }
+                }
+                if policy.script_release_retention_count > 0 {
+                    let _guard = defaults.release_files.write().await;
+                    for (workspace, state) in &states {
+                        if let Err(err) = state
+                            .store
+                            .prune_releases(policy.script_release_retention_count)
+                            .await
+                        {
+                            error!(workspace, error = %err, "script release retention cleanup failed");
+                        }
+                    }
+                    if let Err(err) = clean_release_blobs(&states, defaults).await {
+                        error!(error = %err, "script release file cleanup failed");
+                    }
+                }
+            }
+        })
+    }
+
     /// Spawn the background loop. The returned handle is detached in practice;
     /// it exists so tests or a future admin endpoint can observe the task.
     pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
@@ -43,15 +93,16 @@ impl Scheduler {
         })
     }
 
-    /// Check agent contact independently of job scheduling and lease expiry.
+    /// Check agent and run heartbeats independently of job scheduling.
     pub fn spawn_agent_offline_check(state: AppState) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut settings = state.runtime_config.subscribe();
             loop {
                 let policy = settings.borrow_and_update().agent_heartbeat;
+                let now = Utc::now();
                 match state
                     .store
-                    .mark_stale_agents(Utc::now(), policy.offline_after_secs)
+                    .mark_stale_agents(now, policy.offline_after_secs)
                     .await
                 {
                     Ok(count) if count > 0 => {
@@ -59,6 +110,15 @@ impl Scheduler {
                     }
                     Ok(_) => {}
                     Err(err) => error!(error = %err, "agent offline check failed"),
+                }
+                match state
+                    .store
+                    .expire_leases(now, policy.offline_after_secs)
+                    .await
+                {
+                    Ok(count) if count > 0 => warn!(count, "expired leases marked as failed"),
+                    Ok(_) => {}
+                    Err(err) => error!(error = %err, "failed to expire run leases"),
                 }
                 // A policy change wakes the checker, even during a long interval.
                 tokio::select! {
@@ -68,6 +128,41 @@ impl Scheduler {
             }
         })
     }
+}
+
+async fn clean_release_blobs(states: &Workspaces, defaults: &AppState) -> CsResult<()> {
+    // Inactive workspace databases can still reference the shared files.
+    if defaults.store.workspace_binding_count().await? != states.len() as i64 {
+        return Ok(());
+    }
+    let mut referenced = HashSet::new();
+    for state in states.values() {
+        referenced.extend(state.store.release_blob_hashes().await?);
+    }
+    let mut entries = tokio::fs::read_dir(&defaults.config.script_release_dir)
+        .await
+        .map_err(cs_core::CsError::internal)?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(cs_core::CsError::internal)?
+    {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| cs_core::release::is_hex(name, 64) && !referenced.contains(name))
+            && entry
+                .file_type()
+                .await
+                .map_err(cs_core::CsError::internal)?
+                .is_file()
+        {
+            if let Err(err) = tokio::fs::remove_file(entry.path()).await {
+                warn!(path = %entry.path().display(), error = %err, "could not remove unused script release file");
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn tick(state: &AppState, states: &mut HashMap<Uuid, ScheduleState>) -> CsResult<()> {
@@ -104,13 +199,11 @@ async fn tick(state: &AppState, states: &mut HashMap<Uuid, ScheduleState>) -> Cs
         }
 
         if entry.next_due.is_some_and(|due| due <= now) {
-            match state.store.create_run(job.id, TriggerKind::Schedule).await {
-                Ok(Some(run)) => {
-                    info!(job = %job.name, run = %run.id, "scheduled run queued");
-                }
-                Ok(None) => {
+            match state.store.create_runs(job.id, TriggerKind::Schedule).await {
+                Ok(runs) if runs.is_empty() => {
                     debug!(job = %job.name, "skipping schedule tick, concurrency limit reached");
                 }
+                Ok(runs) => info!(job = %job.name, runs = runs.len(), "scheduled runs queued"),
                 Err(err) => {
                     warn!(job = %job.name, error = %err, "failed to queue scheduled run");
                 }
@@ -135,11 +228,6 @@ async fn tick(state: &AppState, states: &mut HashMap<Uuid, ScheduleState>) -> Cs
 
     states.retain(|id, _| alive.contains(id));
     *state.planned_runs.write().await = planned_runs;
-
-    let expired = state.store.expire_leases(now).await?;
-    if expired > 0 {
-        warn!(count = expired, "expired leases marked as failed");
-    }
 
     Ok(())
 }

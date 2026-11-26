@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use crate::model::{Job, Labels, RunStatus, ScheduleKind};
+use crate::model::{Job, JobExecutionMode, Labels, RunStatus, ScheduleKind};
 use crate::release::GitVersion;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +88,7 @@ pub struct CreateJobRequest {
     pub working_dir: Option<String>,
     /// Candidate agents; an empty list allows any matching node.
     pub agent_ids: Option<Vec<Uuid>>,
+    pub execution_mode: Option<JobExecutionMode>,
     /// Legacy single-node input, used only when `agentIds` is omitted.
     pub agent_id: Option<Uuid>,
     pub schedule_kind: ScheduleKind,
@@ -112,6 +113,7 @@ pub struct UpdateJobRequest {
     pub working_dir: Option<String>,
     /// Omit to keep the current list, or pass `[]` to allow any matching node.
     pub agent_ids: Option<Vec<Uuid>>,
+    pub execution_mode: Option<JobExecutionMode>,
     /// Legacy single-node input, used only when `agentIds` is omitted.
     #[serde(default, deserialize_with = "deserialize_some")]
     pub agent_id: Option<Option<Uuid>>,
@@ -127,6 +129,8 @@ pub struct UpdateJobRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TriggerJobResponse {
     pub run_id: Uuid,
+    #[serde(default)]
+    pub run_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +168,7 @@ pub struct ScriptListResponse {
     pub dir: String,
     pub items: Vec<ScriptSummary>,
     pub directories: Vec<String>,
+    /// Compatibility field; the server always returns true.
     pub release_enabled: bool,
     pub version_source: Option<ScriptVersionSource>,
     pub released_version: Option<GitVersion>,
@@ -270,6 +275,9 @@ pub struct AgentScriptRelease {
 pub struct AgentOverview {
     #[serde(flatten)]
     pub agent: crate::model::Agent,
+    pub running_count: i64,
+    #[serde(default)]
+    pub capacity_override: Option<u32>,
     pub script_release: Option<AgentScriptRelease>,
     pub local_script_release: Option<AgentLocalScriptRelease>,
 }
@@ -314,17 +322,27 @@ impl Default for LogCapturePolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionPolicy {
+    pub run_retention_days: u32,
+    pub script_release_retention_count: u32,
+    pub agent_release_retention_count: u32,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSettings {
     pub agent_heartbeat: AgentHeartbeatPolicy,
     #[serde(default)]
     pub log_capture: LogCapturePolicy,
+    #[serde(default)]
+    pub retention: RetentionPolicy,
     /// Null until the database defaults have been changed.
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-pub const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 30;
+pub const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 5;
 pub const MAX_AGENT_POLL_INTERVAL_SECS: u64 = i32::MAX as u64;
 pub const AGENT_POLL_INTERVAL_HEADER: &str = "x-cs-agent-poll-interval-secs";
 
@@ -435,6 +453,8 @@ pub struct WorkspaceCatalog {
 
 pub const MAX_AGENT_WORKSPACES: usize = 32;
 pub const MAX_AGENT_BATCH_RESULTS: usize = 8;
+pub const MAX_AGENT_ACTIVE_RUNS: usize = 256;
+pub const MAX_TASK_TIMEOUT_SECS: i64 = 86_400;
 pub const MAX_AGENT_BATCH_BYTES: usize = 24 * 1024 * 1024;
 // Reserve 1 MiB for workspace metadata, separators and the surrounding object.
 pub const MAX_AGENT_BATCH_RESULT_BYTES: usize = MAX_AGENT_BATCH_BYTES - 1024 * 1024;
@@ -444,6 +464,9 @@ pub const MAX_AGENT_BATCH_RESULT_BYTES: usize = MAX_AGENT_BATCH_BYTES - 1024 * 1
 pub struct AgentContactRequest {
     pub registration: AgentRegisterRequest,
     pub capacity: usize,
+    /// Runs executing or awaiting a result receipt, across all workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupied_slots: Option<usize>,
     pub workspaces: Vec<WorkspaceContact>,
 }
 
@@ -453,6 +476,10 @@ pub struct WorkspaceContact {
     /// Omitted only when addressing the legacy/default workspace.
     pub workspace_id: Option<String>,
     pub agent_id: Option<Uuid>,
+    /// Running executions and finished executions still awaiting a receipt.
+    /// Omitted by agents that do not report individual runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_ids: Option<Vec<Uuid>>,
     #[serde(flatten)]
     pub releases: AgentReleaseReport,
     #[serde(default)]
@@ -465,6 +492,11 @@ pub struct AgentContactResponse {
     pub poll_interval_secs: u64,
     #[serde(default)]
     pub log_capture: LogCapturePolicy,
+    #[serde(default)]
+    pub release_retention_count: u32,
+    /// Effective node capacity for agents that report occupied slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_capacity: Option<usize>,
     /// Replies appear in the same order as the submitted workspaces.
     pub workspaces: Vec<WorkspaceContactResponse>,
 }

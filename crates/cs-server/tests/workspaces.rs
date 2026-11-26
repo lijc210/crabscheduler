@@ -31,7 +31,6 @@ fn config(base: &Path, roots: &Value) -> Config {
         roots.to_string(),
         "--agent-token".into(),
         TOKEN.into(),
-        "--script-release-enabled".into(),
         "--script-release-dir".into(),
         base.join("blobs").display().to_string(),
     ])
@@ -77,6 +76,351 @@ async fn post(app: &Router, path: &str, body: Value, status: StatusCode) -> Valu
 fn batch(capacity: usize, workspaces: Value) -> Value {
     json!({"registration":{"name":"shared","hostname":"test","os":"unix","arch":"test","version":"test","capacity":1},
         "capacity":capacity,"workspaces":workspaces})
+}
+
+#[tokio::test]
+async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
+    use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
+
+    let temp = tempfile::tempdir().unwrap();
+    let default_root = temp.path().join("default");
+    let ops_root = temp.path().join("ops");
+    std::fs::create_dir(&default_root).unwrap();
+    std::fs::create_dir(&ops_root).unwrap();
+    let config = config(temp.path(), &json!({"default":default_root,"ops":ops_root}));
+    let (catalog, states) = workspaces::load(config.clone()).await.unwrap();
+    let mut files = Vec::new();
+    for (workspace, index) in [("default", 1), ("default", 2), ("default", 3), ("ops", 2)] {
+        let content = [index];
+        let hash = sha256(&content);
+        let path = config.script_release_dir.join(&hash);
+        std::fs::write(&path, content).unwrap();
+        files.push(path);
+        states[workspace]
+            .store
+            .publish(&ReleaseManifest {
+                version: GitVersion {
+                    id: format!("{index:040x}"),
+                    summary: "test".into(),
+                    author: "test".into(),
+                    committed_at: chrono::Utc::now(),
+                },
+                files: vec![ReleaseFile {
+                    path: "test.sh".into(),
+                    size: 1,
+                    sha256: hash,
+                    executable: true,
+                }],
+            })
+            .await
+            .unwrap();
+    }
+
+    let cleanup = cs_server::scheduler::Scheduler::spawn_retention(
+        states.clone(),
+        catalog.default_id.clone(),
+    );
+    let app = console_app(catalog, states).await;
+    assert!(files[0].exists());
+    let policy = json!({"runRetentionDays":30,"scriptReleaseRetentionCount":1,"agentReleaseRetentionCount":5});
+    let saved = call(
+        &app,
+        "PUT",
+        "/settings/retention",
+        policy.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved["retention"], policy);
+    let report = post(
+        &app,
+        "/agent/contact",
+        batch(0, json!([{"workspaceId":"ops"}])),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(report["releaseRetentionCount"], 5);
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    assert_eq!(
+        get(
+            &console_app(catalog, states).await,
+            "/settings/agent-heartbeat"
+        )
+        .await["retention"],
+        policy
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while files[0].exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(files[1..].iter().all(|path| path.exists()));
+    cleanup.abort();
+}
+
+#[tokio::test]
+async fn node_filters_and_run_heartbeats_follow_assignments() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let scripts = base.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+        .await
+        .unwrap();
+    let store = states["default"].store.clone();
+    let app = console_app(catalog, states).await;
+    let registration = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    let agent = registration["workspaces"][0]["agentId"].as_str().unwrap();
+
+    let mut runs = Vec::new();
+    for (name, routing) in [
+        ("assigned", json!({"agentIds":[agent]})),
+        ("automatic", json!({})),
+        ("label mismatch", json!({"labels":{"env":"prod"}})),
+    ] {
+        let mut job =
+            json!({"name":name,"command":"echo ok","scheduleKind":"manual","timeoutSecs":300});
+        job.as_object_mut()
+            .unwrap()
+            .extend(routing.as_object().unwrap().clone());
+        let job = post(&app, "/jobs", job, S::CREATED).await;
+        if name != "label mismatch" {
+            let path = format!("/jobs/{}/trigger", job["id"].as_str().unwrap());
+            let run = post(&app, &path, Value::Null, S::OK).await;
+            runs.push(run["runId"].as_str().unwrap().to_owned());
+        }
+    }
+    let jobs = get(&app, &format!("/jobs?agentId={agent}")).await;
+    let names: std::collections::BTreeSet<_> = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        std::collections::BTreeSet::from(["assigned", "automatic"])
+    );
+
+    let mut claim = batch(2, json!([{"agentId":agent,"activeRunIds":[]}]));
+    claim["registration"]["capacity"] = json!(2);
+    let reply = post(&app, "/agent/contact", claim, S::OK).await;
+    assert_eq!(reply["workspaces"][0]["tasks"].as_array().unwrap().len(), 2);
+    let records = format!("/runs?agentId={agent}&status=running");
+    assert_eq!(get(&app, &records).await["total"], 2);
+    assert_eq!(get(&app, "/agents").await[0]["runningCount"], 2);
+
+    // Simulate a process restart that keeps the node identity but loses one run.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}/main.sqlite", base.display()))
+        .await
+        .unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::seconds(130))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query(
+        "UPDATE job_runs SET started_at = ?, last_reported_at = ? WHERE status = 'running'",
+    )
+    .bind(&old)
+    .bind(&old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let renewal = post(
+        &app,
+        "/agent/contact",
+        batch(0, json!([{"agentId":agent,"activeRunIds":[runs[0]]}])),
+        S::OK,
+    )
+    .await;
+    assert!(renewal["workspaces"][0]["error"].is_null());
+    assert_eq!(
+        store.expire_leases(chrono::Utc::now(), 15).await.unwrap(),
+        1
+    );
+    assert_eq!(get(&app, &records).await["total"], 1);
+    let node = &get(&app, "/agents").await[0];
+    assert_eq!(node["runningCount"], 1);
+    assert_eq!(node["status"], "online");
+    assert_eq!(
+        get(&app, &format!("/runs/{}", runs[1])).await["status"],
+        "failed"
+    );
+
+    let deadline = store
+        .get_run(runs[0].parse().unwrap())
+        .await
+        .unwrap()
+        .lease_expires_at
+        .unwrap();
+    assert_eq!(store.expire_leases(deadline, 600).await.unwrap(), 1);
+    assert_eq!(get(&app, "/agents").await[0]["runningCount"], 0);
+}
+
+#[tokio::test]
+async fn job_execution_modes_route_each_run_to_its_selected_node() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let scripts = temp.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let (catalog, states) = workspaces::load(config(temp.path(), &json!({"default":scripts})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states).await;
+    let contact = |name: &str, zone: &str, capacity| {
+        let mut request = batch(capacity, json!([{}]));
+        request["registration"]["name"] = json!(name);
+        request["registration"]["labels"] = json!({"env":"prod","zone":zone});
+        request
+    };
+    let first = post(&app, "/agent/contact", contact("first", "a", 0), S::OK).await;
+    let second = post(&app, "/agent/contact", contact("second", "a", 0), S::OK).await;
+    let first = first["workspaces"][0]["agentId"].as_str().unwrap();
+    let second = second["workspaces"][0]["agentId"].as_str().unwrap();
+    let other = post(&app, "/agent/contact", contact("other", "b", 0), S::OK).await;
+    let other = other["workspaces"][0]["agentId"].as_str().unwrap();
+    let second_path = format!("/agents/{second}");
+    call(
+        &app,
+        "PATCH",
+        &second_path,
+        json!({"acceptsTasks":false}),
+        S::NO_CONTENT,
+    )
+    .await;
+
+    let all = post(
+        &app,
+        "/jobs",
+        json!({"name":"all","command":"echo ok","scheduleKind":"manual",
+        "executionMode":"all","labels":{"env":"prod","zone":"a"}}),
+        S::CREATED,
+    )
+    .await;
+    let path = format!("/jobs/{}/trigger", all["id"].as_str().unwrap());
+    let runs = post(&app, &path, Value::Null, S::OK).await;
+    assert_eq!(runs["runIds"].as_array().unwrap().len(), 2);
+    assert_eq!(runs["runId"], runs["runIds"][0]);
+    post(&app, &path, Value::Null, S::CONFLICT).await;
+
+    for node in [first, second] {
+        let queued = get(&app, &format!("/runs?agentId={node}&status=queued")).await;
+        assert_eq!(queued["total"], 1);
+        assert_eq!(queued["items"][0]["targetAgentId"], node);
+        assert!(queued["items"][0]["agentId"].is_null());
+    }
+    for (name, zone) in [("second", "a"), ("other", "b")] {
+        let reply = post(&app, "/agent/contact", contact(name, zone, 1), S::OK).await;
+        assert_eq!(reply["workspaces"][0]["tasks"], json!([]));
+    }
+    let reply = post(&app, "/agent/contact", contact("first", "a", 1), S::OK).await;
+    assert_eq!(reply["workspaces"][0]["tasks"].as_array().unwrap().len(), 1);
+
+    let random = post(
+        &app,
+        "/jobs",
+        json!({"name":"random","command":"echo ok","scheduleKind":"manual",
+        "executionMode":"random_one","agentIds":[first,second]}),
+        S::CREATED,
+    )
+    .await;
+    let path = format!("/jobs/{}/trigger", random["id"].as_str().unwrap());
+    let runs = post(&app, &path, Value::Null, S::OK).await;
+    assert_eq!(runs["runIds"], json!([runs["runId"]]));
+    let run = get(&app, &format!("/runs/{}", runs["runId"].as_str().unwrap())).await;
+    assert_eq!(run["targetAgentId"], first);
+    assert_eq!(
+        get(&app, &format!("/runs?agentId={other}")).await["total"],
+        0
+    );
+
+    call(
+        &app,
+        "PATCH",
+        &second_path,
+        json!({"acceptsTasks":true}),
+        S::NO_CONTENT,
+    )
+    .await;
+    let reply = post(&app, "/agent/contact", contact("second", "a", 1), S::OK).await;
+    assert_eq!(reply["workspaces"][0]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["workspaces"][0]["tasks"][0]["jobId"], all["id"]);
+}
+
+#[tokio::test]
+async fn agent_capacity_can_raise_and_lower_the_shared_workspace_budget() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (default, ops) = (base.join("default"), base.join("ops"));
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+    let (catalog, states) = workspaces::load(config(base, &json!({"default":default,"ops":ops})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states).await;
+    let report = |free, occupied| {
+        let mut request = batch(free, json!([{}, {"workspaceId":"ops"}]));
+        request["registration"]["capacity"] = json!(2);
+        request["occupiedSlots"] = json!(occupied);
+        request
+    };
+    let initial = post(&app, "/agent/contact", report(0, 0), S::OK).await;
+    assert_eq!(initial["effectiveCapacity"], 2);
+    let ops_id = initial["workspaces"][1]["agentId"].as_str().unwrap();
+    let capacity_path = format!("/workspaces/ops/agents/{ops_id}/capacity");
+    call(&app, "PUT", &capacity_path, json!(257), S::BAD_REQUEST).await;
+    call(&app, "PUT", &capacity_path, json!(3), S::NO_CONTENT).await;
+    let node = &get(&app, "/agents").await[0];
+    assert_eq!(node["capacity"], 2);
+    assert_eq!(node["capacityOverride"], 3);
+
+    for workspace in ["default", "ops"] {
+        let prefix = format!("/workspaces/{workspace}/jobs");
+        let job = post(&app, &prefix,
+            json!({"name":"capacity","command":"echo ok","scheduleKind":"manual","maxConcurrency":2}), S::CREATED,
+        ).await;
+        let trigger = format!("{prefix}/{}/trigger", job["id"].as_str().unwrap());
+        for _ in 0..2 {
+            post(&app, &trigger, Value::Null, S::OK).await;
+        }
+    }
+
+    let raised = post(&app, "/agent/contact", report(3, 0), S::OK).await;
+    assert_eq!(raised["effectiveCapacity"], 3);
+    assert_eq!(
+        raised["workspaces"][0]["tasks"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        raised["workspaces"][1]["tasks"].as_array().unwrap().len(),
+        1
+    );
+
+    call(&app, "PUT", &capacity_path, json!(1), S::NO_CONTENT).await;
+    let lowered = post(&app, "/agent/contact", report(2, 3), S::OK).await;
+    assert_eq!(lowered["effectiveCapacity"], 1);
+    assert_eq!(lowered["workspaces"][1]["tasks"], json!([]));
+    assert_eq!(get(&app, "/agents").await[0]["runningCount"], 2);
+    assert_eq!(
+        get(&app, "/workspaces/ops/agents").await[0]["runningCount"],
+        1
+    );
+    assert_eq!(
+        get(&app, "/workspaces/ops/runs?status=queued").await["total"],
+        1
+    );
+
+    call(&app, "PUT", &capacity_path, Value::Null, S::NO_CONTENT).await;
+    assert_eq!(
+        post(&app, "/agent/contact", report(0, 3), S::OK).await["effectiveCapacity"],
+        2
+    );
+    assert!(get(&app, "/agents").await[0]["capacityOverride"].is_null());
 }
 
 #[tokio::test]
@@ -130,7 +474,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
         .contains("等待节点显示离线"));
     // Exercise the database guard even without the HTTP polling fast path.
     assert!(store
-        .lease_runs(id.parse().unwrap(), &Default::default(), 1, 60, &[])
+        .lease_runs(id.parse().unwrap(), &Default::default(), 1, false, &[])
         .await
         .unwrap()
         .is_empty());
@@ -238,7 +582,7 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     let initial = get(&app, SETTINGS).await;
     assert_eq!(
         initial,
-        json!({"agentHeartbeat":{"pollIntervalSecs":30,"checkIntervalSecs":1,"offlineAfterSecs":90},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"updatedAt":null})
+        json!({"agentHeartbeat":{"pollIntervalSecs":5,"checkIntervalSecs":1,"offlineAfterSecs":15},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":0,"scriptReleaseRetentionCount":0,"agentReleaseRetentionCount":0},"updatedAt":null})
     );
     call(
         &app,
@@ -373,7 +717,38 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
 }
 
 #[tokio::test]
-async fn workspace_catalog_reports_git_status_without_releases() {
+async fn plain_path_scripts_dir_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let scripts = base.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+
+    for value in [
+        "scripts".to_owned(),
+        scripts.display().to_string(),
+        format!("  {} ", scripts.display()),
+        "[]".to_owned(),
+    ] {
+        let mut config = config(base, &json!({"default":scripts}));
+        config.scripts_dir = value.clone().into();
+        let error = match workspaces::load(config).await {
+            Ok(_) => panic!("`{value}` must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("must be a JSON object"),
+            "`{value}` must be rejected, got: {error}"
+        );
+    }
+
+    // The JSON form of the very same directory loads fine.
+    let mut config = config(base, &json!({"default":scripts}));
+    config.scripts_dir = json!({"default": scripts}).to_string().into();
+    workspaces::load(config).await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_catalog_reports_git_status_and_version_sources() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
     let repo = base.join("repo");
@@ -381,8 +756,7 @@ async fn workspace_catalog_reports_git_status_without_releases() {
     git2::Repository::init(&repo).unwrap();
     std::fs::create_dir(&plain).unwrap();
 
-    let mut config = config(base, &json!({"default":plain,"repo":repo}));
-    config.script_release_enabled = false;
+    let config = config(base, &json!({"default":plain,"repo":repo}));
     let (catalog, states) = workspaces::load(config).await.unwrap();
     let app = console_app(catalog, states).await;
     assert_eq!(
@@ -390,8 +764,9 @@ async fn workspace_catalog_reports_git_status_without_releases() {
         json!({"defaultId":"default","ids":["default","repo"],"gitRepositories":{"default":false,"repo":true}})
     );
     let scripts = get(&app, "/workspaces/repo/scripts").await;
-    assert_eq!(scripts["releaseEnabled"], false);
-    assert!(scripts["versionSource"].is_null());
+    assert_eq!(scripts["releaseEnabled"], true);
+    assert_eq!(scripts["versionSource"], "git");
+    assert_eq!(get(&app, "/scripts").await["versionSource"], "snapshot");
 }
 
 #[tokio::test]
@@ -403,10 +778,10 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
         std::fs::create_dir(dir).unwrap();
         std::fs::write(dir.join("run.sh"), format!("#!/bin/sh\n{text}\n")).unwrap();
     }
-    // Start with a legacy deployment (unscoped API and one database), then expand it.
+    // Start with a single-workspace JSON config (one database), then expand it.
     let roots = json!({"ops":ops,"default":default});
     let mut initial = config(base, &roots);
-    initial.scripts_dir = default.clone();
+    initial.scripts_dir = json!({"default": default}).to_string().into();
     let (catalog, states) = workspaces::load(initial).await.unwrap();
     let app = console_app(catalog, states).await;
     let node = post(&app, "/agent/register", json!({"name":"legacy","hostname":"test","os":"unix","arch":"test","version":"old","capacity":1}), StatusCode::OK).await;

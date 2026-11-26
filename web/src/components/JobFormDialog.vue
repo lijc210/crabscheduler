@@ -30,7 +30,14 @@
             />
           </v-col>
           <v-col cols="12" md="6">
-            <v-select
+            <v-select v-model="form.executionMode" :items="executionOptions" label="执行方式"
+              :hint="executionHint" persistent-hint />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-select v-model="form.targetMode" :items="targetOptions" label="选择候选节点的方式" hide-details="auto" />
+          </v-col>
+          <v-col v-if="form.targetMode !== 'labels'" cols="12" md="6">
+            <v-autocomplete
               v-model="form.agentIds"
               :items="agentOptions"
               :loading="agentsLoading"
@@ -40,11 +47,17 @@
               closable-chips
               item-title="title"
               item-value="value"
-              label="执行节点（可选）"
-              :hint="agentHint"
+              label="候选执行节点"
+              :hint="form.executionMode === 'all' && form.targetMode === 'nodes' ? '至少选择一个节点' : '留空则不限制节点名单'"
               persistent-hint
               no-data-text="还没有注册的执行节点"
             />
+            <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
+          </v-col>
+          <v-col v-if="form.targetMode !== 'nodes'" cols="12" md="6">
+            <v-autocomplete v-model="form.labelIds" :items="labelOptions" :loading="agentsLoading"
+              :disabled="agentsLoading" multiple chips closable-chips label="任务匹配标签"
+              hint="节点必须匹配所有所选标签" persistent-hint no-data-text="节点尚未上报任务匹配标签" />
             <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
           </v-col>
 
@@ -53,7 +66,7 @@
           </v-col>
 
           <v-col cols="12">
-            <v-switch v-if="releaseEnabled" v-model="managedScript" color="primary" hide-details
+            <v-switch v-model="managedScript" color="primary" hide-details
               label="执行已发布的脚本版本" @update:model-value="selectedScript = null" />
             <div v-if="managedScript && !scriptsLoading && !scriptsError" class="text-body-2 mb-2">
               <template v-if="releasedVersion">
@@ -143,7 +156,8 @@
               v-model="form.maxConcurrency"
               type="number"
               min="1"
-              label="最大并发"
+              label="最大并发批次"
+              hint="一次触发算一个批次"
               hide-details="auto"
             />
           </v-col>
@@ -186,7 +200,7 @@ import { useDisplay } from 'vuetify'
 
 import { agentsApi, jobsApi, scriptsApi } from '@/api'
 import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
-import type { Agent, GitVersion, JobView, ScheduleKind, ScriptSummary } from '@/types'
+import type { Agent, GitVersion, JobExecutionMode, JobView, ScheduleKind, ScriptSummary } from '@/types'
 
 const { xs } = useDisplay()
 
@@ -205,6 +219,9 @@ interface JobFormState {
   description: string
   workingDir: string
   agentIds: string[]
+  labelIds: string[]
+  targetMode: 'nodes' | 'labels' | 'both'
+  executionMode: JobExecutionMode
   scheduleKind: ScheduleKind
   cronParts: string[]
   intervalExpr: string
@@ -229,6 +246,9 @@ function emptyForm(): JobFormState {
     description: '',
     workingDir: '',
     agentIds: [],
+    labelIds: [],
+    targetMode: 'nodes',
+    executionMode: 'random_one',
     scheduleKind: 'interval',
     cronParts: [...defaultCron],
     intervalExpr: '5m',
@@ -252,7 +272,6 @@ const scriptsError = ref<string | null>(null)
 const selectedScript = ref<string | null>(null)
 const legacyCommand = ref('')
 const managedScript = ref(false)
-const releaseEnabled = ref(false)
 const releasedVersion = ref<GitVersion | null>()
 const releasedScripts = ref<string[]>([])
 
@@ -272,9 +291,32 @@ const agentOptions = computed(() => {
   return options
 })
 
-const agentHint = computed(() => {
-  const hint = '留空为自动分配；多选时每次仅由其中一个节点领取。'
-  return Object.keys(props.job?.labels ?? {}).length ? `${hint}原有标签要求仍生效。` : hint
+const targetOptions = computed(() => [
+  { title: '按节点选择', value: 'nodes' },
+  { title: '按标签选择', value: 'labels' },
+  ...(props.job?.agentIds.length && Object.keys(props.job.labels).length
+    ? [{ title: '同时匹配节点和标签', value: 'both' }] : []),
+])
+const executionOptions = computed(() => [
+  { title: '随机一个节点执行', value: 'random_one' },
+  { title: '全部匹配节点执行', value: 'all' },
+  ...(props.job?.executionMode === 'first_available'
+    ? [{ title: '由一个候选节点领取', value: 'first_available' }] : []),
+])
+const executionHint = computed(() => {
+  if (form.executionMode === 'all') return '每个匹配节点各执行一次；离线或停止接收的节点会排队等待。'
+  if (form.executionMode === 'random_one') return '每次触发时，从在线且接收任务的候选节点中随机选一个。'
+  return '由符合条件的节点领取，每次仅执行一次。'
+})
+const labelOptions = computed(() => {
+  const values = new Set(form.labelIds)
+  for (const agent of agents.value) {
+    for (const pair of Object.entries(agent.labels)) values.add(JSON.stringify(pair))
+  }
+  return Array.from(values, (value) => {
+    const [key, labelValue]: [string, string] = JSON.parse(value)
+    return { title: `${key}=${labelValue}`, value }
+  }).sort((left, right) => left.title.localeCompare(right.title, 'zh-CN'))
 })
 
 async function loadAgents(): Promise<void> {
@@ -329,10 +371,8 @@ async function loadScripts(job?: JobView | null): Promise<void> {
     const data = await scriptsApi.list()
     scripts.value = data.items
     scriptsDir.value = data.dir
-    releaseEnabled.value = data.releaseEnabled ?? false
     releasedVersion.value = data.releasedVersion
     releasedScripts.value = data.releasedScripts ?? []
-    if (!job) managedScript.value = releaseEnabled.value
     if (job?.command && !job.scriptPath) {
       const command = job.command.trim()
       selectedScript.value = data.items.find((script) =>
@@ -370,8 +410,7 @@ watch(
     error.value = null
     const job = props.job
     selectedScript.value = job?.scriptPath ?? null
-    managedScript.value = Boolean(job?.scriptPath)
-    releaseEnabled.value = false
+    managedScript.value = !job || Boolean(job.scriptPath)
     releasedVersion.value = undefined
     releasedScripts.value = []
     legacyCommand.value = job?.command ?? ''
@@ -394,6 +433,9 @@ watch(
             description: job.description,
             workingDir: job.workingDir ?? '',
             agentIds: [...job.agentIds],
+            labelIds: Object.entries(job.labels).map(pair => JSON.stringify(pair)),
+            targetMode: Object.keys(job.labels).length ? (job.agentIds.length ? 'both' : 'labels') : 'nodes',
+            executionMode: job.executionMode,
             scheduleKind: job.scheduleKind,
             maxConcurrency: String(job.maxConcurrency),
             timeoutSecs: String(job.timeoutSecs),
@@ -436,6 +478,21 @@ async function submit() {
     return
   }
 
+  const agentIds = form.targetMode === 'labels' ? [] : form.agentIds
+  const labelPairs: [string, string][] = form.targetMode === 'nodes' ? [] : form.labelIds.map(id => JSON.parse(id))
+  if (form.targetMode !== 'nodes' && labelPairs.length === 0) {
+    error.value = '请至少选择一个任务匹配标签'
+    return
+  }
+  if (new Set(labelPairs.map(([key]) => key)).size !== labelPairs.length) {
+    error.value = '同一个标签键只能选择一个值'
+    return
+  }
+  if (form.executionMode === 'all' && !agentIds.length && !labelPairs.length) {
+    error.value = '全部执行时至少选择一个节点或标签'
+    return
+  }
+
   const maxConcurrency = Number(form.maxConcurrency)
   if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
     error.value = '最大并发必须是正整数'
@@ -470,13 +527,14 @@ async function submit() {
     command: command ?? '',
     scriptPath,
     workingDir: managedScript.value ? '' : form.workingDir.trim(),
-    agentIds: form.agentIds,
+    agentIds,
+    executionMode: form.executionMode,
     scheduleKind: form.scheduleKind,
     scheduleExpr,
     enabled: form.enabled,
     maxConcurrency,
     timeoutSecs,
-    labels: props.job?.labels ?? {},
+    labels: Object.fromEntries(labelPairs),
   }
 
   saving.value = true

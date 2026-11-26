@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
+use std::env::{self, VarError};
 use std::path::PathBuf;
 
+use anyhow::Context;
 use clap::Parser;
+use cs_core::api::MAX_AGENT_ACTIVE_RUNS;
 use cs_core::model::Labels;
 use tracing_subscriber::EnvFilter;
 
@@ -44,13 +47,23 @@ pub struct Config {
     #[arg(long, env = "CS_AGENT_LABEL", default_value = "")]
     pub label: String,
 
-    /// Maximum number of concurrent tasks on this node.
-    #[arg(long, default_value_t = 4)]
-    pub capacity: usize,
-
     /// Tracing filter, e.g. `info` or `debug`.
     #[arg(long, env = "CS_LOG", default_value = "info")]
     pub log: String,
+}
+
+pub fn capacity() -> anyhow::Result<usize> {
+    Ok(unsigned_env("CS_AGENT_CAPACITY", 4)?.clamp(1, MAX_AGENT_ACTIVE_RUNS))
+}
+
+fn unsigned_env(name: &str, default: usize) -> anyhow::Result<usize> {
+    match env::var(name) {
+        Ok(raw) => raw
+            .parse()
+            .with_context(|| format!("{name} must be an unsigned integer")),
+        Err(VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error).with_context(|| format!("could not read {name}")),
+    }
 }
 
 fn default_agent_name() -> String {

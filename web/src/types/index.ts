@@ -1,4 +1,5 @@
 export type ScheduleKind = 'cron' | 'interval' | 'manual'
+export type JobExecutionMode = 'first_available' | 'random_one' | 'all'
 export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'timeout' | 'canceled'
 export type TriggerKind = 'schedule' | 'manual'
 export type AgentStatus = 'online' | 'offline'
@@ -13,6 +14,7 @@ export interface Job {
   scriptPath?: string | null
   workingDir: string | null
   agentIds: string[]
+  executionMode: JobExecutionMode
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled: boolean
@@ -38,6 +40,7 @@ export interface JobRun {
   jobName: string | null
   scriptCommit?: string | null
   agentId: string | null
+  targetAgentId: string | null
   status: RunStatus
   trigger: TriggerKind
   attempt: number
@@ -84,6 +87,8 @@ export interface Agent {
 export type AgentReleaseStatus = 'ready' | 'not_ready' | 'failed'
 
 export interface AgentOverview extends Agent {
+  runningCount: number
+  capacityOverride: number | null
   scriptRelease: { versionId: string; status: AgentReleaseStatus } | null
   localScriptRelease: { versionId: string; publishedAt: string; summary: string } | null
 }
@@ -97,7 +102,14 @@ export interface AgentHeartbeatPolicy {
 export interface RuntimeSettings {
   agentHeartbeat: AgentHeartbeatPolicy
   logCapture: LogCapturePolicy
+  retention: RetentionPolicy
   updatedAt: string | null
+}
+
+export interface RetentionPolicy {
+  runRetentionDays: number
+  scriptReleaseRetentionCount: number
+  agentReleaseRetentionCount: number
 }
 
 export interface LogCapturePolicy {
@@ -128,6 +140,7 @@ export interface DashboardSummary {
 
 export interface TriggerJobResponse {
   runId: string
+  runIds: string[]
 }
 
 export interface ScriptSummary {
@@ -197,6 +210,7 @@ export interface CreateJobInput {
   scriptPath?: string | null
   workingDir?: string | null
   agentIds?: string[]
+  executionMode?: JobExecutionMode
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled?: boolean

@@ -25,22 +25,14 @@ async fn application(store: &Store, root: &Path, blobs: &Path) -> AppState {
         database_url: "sqlite::memory:".into(),
         agent_token: TOKEN.into(),
         web_dir: blobs.join("no-web"),
-        scripts_dir: root.into(),
-        script_release_enabled: true,
+        scripts_dir: root.canonicalize().unwrap(),
         script_release_dir: blobs.into(),
-        agent_lease_secs: 120,
         log: "info".into(),
     };
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
         .await
         .unwrap();
-    AppState::new(
-        store.clone(),
-        config,
-        Some(root.canonicalize().unwrap()),
-        runtime_config,
-    )
-    .unwrap()
+    AppState::new(store.clone(), config, runtime_config).unwrap()
 }
 
 async fn call(app: &Router, method: &str, path: &str, body: Value, status: StatusCode) -> Value {
@@ -61,7 +53,7 @@ async fn call(app: &Router, method: &str, path: &str, body: Value, status: Statu
     if actual.is_success() && matches!(path, "/agent/poll" | "/agent/heartbeat") {
         assert_eq!(
             response.headers()[cs_core::api::AGENT_POLL_INTERVAL_HEADER],
-            "30"
+            "5"
         );
     }
     let raw = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -168,7 +160,7 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
     let app = console_app(state.clone()).await;
     assert_eq!(
         get(&app, "/agents/heartbeat-policy").await,
-        json!({"pollIntervalSecs":30, "checkIntervalSecs":1, "offlineAfterSecs":90})
+        json!({"pollIntervalSecs":5, "checkIntervalSecs":1, "offlineAfterSecs":15})
     );
     let registration = json!({"name":"node", "hostname":"test", "os":"unix", "arch":"test",
         "version":"test", "capacity":1});
@@ -363,6 +355,7 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
         json!([])
     );
     publish(&app, first_id, StatusCode::CREATED).await;
+    publish(&app, first_id, StatusCode::CONFLICT).await;
 
     let job = call(
         &app,
@@ -374,12 +367,11 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     )
     .await;
     let job_id = Uuid::parse_str(job["id"].as_str().unwrap()).unwrap();
-    let run = state
+    let run_id = state
         .store
-        .create_run(job_id, TriggerKind::Manual)
+        .create_runs(job_id, TriggerKind::Manual)
         .await
-        .unwrap()
-        .unwrap();
+        .unwrap()[0];
 
     script(&root.join("run.sh"), "#!/bin/sh\necho two");
     fs::remove_file(root.join("gone.txt")).unwrap();
@@ -417,13 +409,13 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     publish(&other_app, first_id, StatusCode::NOT_FOUND).await;
     assert!(other_state
         .store
-        .create_run(job_id, TriggerKind::Manual)
+        .create_runs(job_id, TriggerKind::Manual)
         .await
         .is_err());
     assert_eq!(
         other_state
             .store
-            .get_run(run.id)
+            .get_run(run_id)
             .await
             .unwrap()
             .script_commit

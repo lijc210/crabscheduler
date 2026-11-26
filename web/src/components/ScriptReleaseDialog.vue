@@ -40,7 +40,8 @@
             <summary>发布历史（{{ overview.publications.length }}）</summary>
             <ul class="ms-5 mt-1 text-body-2 publication-history">
               <li v-for="(item, index) in overview.publications" :key="index">
-                <button type="button" class="text-primary" :disabled="loading || publishing" @click="selectPublication(item.commit)">
+                <code v-if="item.commit === current" :title="item.commit">{{ item.commit.slice(0, 12) }}</code>
+                <button v-else type="button" class="text-primary" :disabled="loading || publishing" @click="selectPublication(item.commit)">
                   <code :title="item.commit">{{ item.commit.slice(0, 12) }}</code>
                 </button>
                 · {{ formatDateTime(item.publishedAt) }}{{ index === 0 ? ' · 当前' : '' }}
@@ -52,7 +53,7 @@
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" :disabled="publishing" @click="close(false)">关闭</v-btn>
-        <v-btn v-if="overview && canWriteWorkspace" color="primary" variant="flat" :loading="publishing" :disabled="!selected || loading"
+        <v-btn v-if="overview && canWriteWorkspace" color="primary" variant="flat" :loading="publishing" :disabled="!canPublish"
           @click="confirm ? publish() : confirm = true">{{ confirm ? '确认发布' : '发布' }}</v-btn>
       </v-card-actions>
     </v-card>
@@ -95,15 +96,22 @@ const options = computed(() => {
     }
   }
   if (selected.value && !entries.has(selected.value)) entries.set(selected.value, `${selected.value.slice(0, 12)} · 历史发布`)
-  return [...entries].map(([value, title]) => ({ title, value }))
+  return [...entries].map(([value, title]) => ({
+    title: value === current.value ? `${title} · 当前发布` : title,
+    value,
+    props: { disabled: value === current.value },
+  }))
 })
 const selectedVersion = computed(() => overview.value?.versions.find((item) => item.id === selected.value))
+const canPublish = computed(() => canWriteWorkspace.value && Boolean(selected.value)
+  && selected.value !== current.value && !loading.value && !publishing.value)
 
 function close(value: boolean) {
   if (!value && !publishing.value) emit('close')
 }
 
 function selectPublication(commit: string) {
+  if (commit === current.value) return
   selected.value = commit
   confirm.value = false
 }
@@ -122,6 +130,7 @@ async function load(before?: string) {
       result.pathChanges = { ...overview.value.pathChanges, ...result.pathChanges }
     }
     overview.value = result
+    if (selected.value === current.value) selected.value = null
   } catch (err) {
     if (!before) overview.value = null
     error.value = err instanceof Error ? err.message : String(err)
@@ -141,13 +150,14 @@ function resetFilter() {
 }
 
 async function publish() {
-  if (!selected.value || publishing.value) return
+  if (!selected.value || !canPublish.value) return
   publishing.value = true
   error.value = ''
   message.value = ''
   try {
     const item = await scriptsApi.publish(selected.value)
     if (overview.value) overview.value.publications = [item, ...overview.value.publications].slice(0, 100)
+    selected.value = null
     message.value = `已发布 ${item.commit.slice(0, 12)}`
     emit('published')
   } catch (err) {

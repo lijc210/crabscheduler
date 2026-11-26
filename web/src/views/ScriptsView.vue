@@ -5,14 +5,14 @@
       <div class="page-subtitle">{{ canWriteWorkspace ? '读取并编辑脚本目录下的文件，保存后立即写回磁盘' : '查看脚本目录下的文件' }}</div>
     </div>
     <div class="d-flex flex-wrap ga-2">
-      <v-btn v-if="canWriteWorkspace && releaseEnabled" variant="tonal" prepend-icon="mdi-source-commit"
+      <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-source-commit"
         :color="dirty || changedPaths.length ? 'warning' : undefined" :disabled="saving || creating" @click="openCommit">
         提交版本
         <v-chip v-if="dirty || changedPaths.length" class="ms-2" size="x-small" color="warning" variant="flat">
           {{ changedPaths.length ? `${changedPaths.length} 个改动` : '未保存' }}
         </v-chip>
       </v-btn>
-      <v-btn v-if="releaseEnabled" variant="tonal" prepend-icon="mdi-source-branch" @click="openVersions()">
+      <v-btn variant="tonal" prepend-icon="mdi-source-branch" @click="openVersions()">
         {{ canWriteWorkspace ? '版本与发布' : '版本历史' }}
       </v-btn>
       <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-folder-plus-outline" @click="openCreate('directory')">
@@ -100,7 +100,7 @@
             <v-icon icon="mdi-file-code-outline" size="18" />
             <span ref="editorHeading" tabindex="-1" class="mono break-anywhere editor-heading">{{ activeName }}</span>
             <v-chip v-if="dirty" size="x-small" color="warning" variant="tonal">未保存</v-chip>
-            <v-btn v-if="releaseEnabled" size="small" variant="text" @click="openVersions(activeName)">脚本版本</v-btn>
+            <v-btn size="small" variant="text" @click="openVersions(activeName)">脚本版本</v-btn>
             <v-spacer />
             <span class="text-caption text-medium-emphasis">
               {{ formatBytes(currentSize) }} · 修改于 {{ formatDateTime(savedModifiedAt) }}
@@ -253,7 +253,6 @@ const currentDirectory = ref('')
 const dir = ref('')
 const loading = ref(false)
 const error = ref<string | null>(null)
-const releaseEnabled = ref(false)
 const versionSource = ref<ScriptVersionSource>('git')
 const versionsOpen = ref(false)
 const versionPath = ref<string>()
@@ -282,12 +281,6 @@ function openCommit() {
 
 async function refreshChanges() {
   const request = ++changesRequest
-  if (!releaseEnabled.value) {
-    pendingChanges.value = { paths: [] }
-    changesError.value = ''
-    checkingChanges.value = false
-    return
-  }
   checkingChanges.value = true
   changesError.value = ''
   try {
@@ -416,7 +409,6 @@ async function loadList(): Promise<void> {
   try {
     const data = await scriptsApi.list()
     scripts.value = data.items
-    releaseEnabled.value = data.releaseEnabled ?? false
     versionSource.value = data.versionSource ?? 'git'
     directories.value = data.directories ?? []
     const available = new Set(directories.value)

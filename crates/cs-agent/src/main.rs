@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,8 +7,8 @@ use cs_agent::{client, config, executor, releases};
 use cs_core::api::{
     valid_workspace_id, AgentContactRequest, AgentRegisterRequest, AgentReleaseReport,
     TaskResultRequest, WorkspaceContact, WorkspaceContactResponse,
-    DEFAULT_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_BATCH_RESULT_BYTES,
-    MAX_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_WORKSPACES,
+    DEFAULT_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS,
+    MAX_AGENT_BATCH_RESULT_BYTES, MAX_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_WORKSPACES,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -32,6 +32,8 @@ struct Workspace {
     ready: VecDeque<(String, PathBuf)>,
     failed: VecDeque<ReleaseFailure>,
     installing: Option<Install>,
+    running: HashMap<Uuid, Option<String>>,
+    pending_release: Option<String>,
     results: VecDeque<TaskResultRequest>,
 }
 
@@ -80,6 +82,7 @@ impl Workspace {
         http: &reqwest::Client,
         config: &config::Config,
         reply: &WorkspaceContactResponse,
+        trim_blobs: bool,
     ) {
         if self.installing.is_some() || !releases::supported(&config.server_url) {
             return;
@@ -99,16 +102,54 @@ impl Workspace {
             let http = http.clone();
             let url = config.server_url.clone();
             let workspace = self.id.clone();
-            let mut root = config.release_dir.clone();
-            if let Some(id) = &workspace {
-                root = root.join("workspaces").join(id);
-            }
+            let root = self.release_root(config);
             self.installing = Some(tokio::spawn(async move {
-                let result =
-                    releases::install_in(&http, &url, &root, &commit, workspace.as_deref()).await;
+                let result = releases::install_cached(
+                    &http,
+                    &url,
+                    &root,
+                    &commit,
+                    workspace.as_deref(),
+                    trim_blobs,
+                )
+                .await;
                 (commit, result)
             }));
         }
+    }
+
+    fn release_root(&self, config: &config::Config) -> PathBuf {
+        match &self.id {
+            Some(id) => config.release_dir.join("workspaces").join(id),
+            None => config.release_dir.clone(),
+        }
+    }
+
+    async fn prune_releases(
+        &mut self,
+        config: &config::Config,
+        current: Option<&str>,
+        keep: usize,
+    ) -> anyhow::Result<()> {
+        if keep == 0 || self.installing.is_some() {
+            return Ok(());
+        }
+        let protected = self
+            .running
+            .values()
+            .filter_map(|id| id.as_deref())
+            .chain(current)
+            .chain(self.pending_release.as_deref())
+            .collect();
+        let excess =
+            releases::excess_versions(&self.release_root(config), keep, &protected).await?;
+        for (id, path) in excess {
+            self.ready.retain(|(ready, _)| ready != &id);
+            if let Err(err) = tokio::fs::remove_dir_all(&path).await {
+                warn!(commit = %id, error = %err, "could not remove cached script version");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -121,6 +162,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let config = config::Config::parse();
+    let base_capacity = config::capacity()?;
+    let mut capacity = base_capacity;
     config::init_tracing(&config.log);
     let mut seen = HashSet::new();
     anyhow::ensure!(
@@ -143,7 +186,6 @@ async fn main() -> anyhow::Result<()> {
         workspaces.push(Workspace::default());
     }
     let http = client::build(&config.token)?;
-    let capacity = config.capacity.clamp(1, 256);
     let registration = AgentRegisterRequest {
         name: config.name.clone(),
         hostname: config::hostname(),
@@ -152,10 +194,11 @@ async fn main() -> anyhow::Result<()> {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         labels: config::parse_labels(&config.labels)?,
         label: config.label.clone(),
-        capacity: capacity as i64,
+        capacity: base_capacity as i64,
     };
     let supports_releases = releases::supported(&config.server_url);
-    let (completed_tx, mut completed_rx) = mpsc::channel::<(usize, TaskResultRequest)>(capacity);
+    let (completed_tx, mut completed_rx) =
+        mpsc::channel::<(usize, TaskResultRequest)>(MAX_AGENT_ACTIVE_RUNS);
     let mut running = 0usize;
     let mut cursor = 0;
     let mut interval = Duration::from_secs(DEFAULT_AGENT_POLL_INTERVAL_SECS);
@@ -188,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Some((index, result)) = completed_rx.recv() => {
                 running -= 1;
+                workspaces[index].running.remove(&result.run_id);
                 workspaces[index].results.push_back(result);
                 flush_at.get_or_insert(Instant::now() + FLUSH_WINDOW);
                 continue;
@@ -221,6 +265,13 @@ async fn main() -> anyhow::Result<()> {
             entries.push(WorkspaceContact {
                 workspace_id: ws.id.clone(),
                 agent_id: ws.agent_id,
+                active_run_ids: Some(
+                    ws.running
+                        .keys()
+                        .copied()
+                        .chain(ws.results.iter().map(|result| result.run_id))
+                        .collect(),
+                ),
                 results,
                 releases: AgentReleaseReport {
                     ready_releases: supports_releases
@@ -236,6 +287,7 @@ async fn main() -> anyhow::Result<()> {
         }
         let request = AgentContactRequest {
             registration: registration.clone(),
+            occupied_slots: Some(running + pending),
             capacity: if periodic && shutdown.is_none() {
                 capacity.saturating_sub(running + pending)
             } else {
@@ -248,6 +300,11 @@ async fn main() -> anyhow::Result<()> {
         let mut transient = false;
         match response {
             Ok(response) => {
+                capacity = response
+                    .effective_capacity
+                    .filter(|capacity| (1..=MAX_AGENT_ACTIVE_RUNS).contains(capacity))
+                    .unwrap_or(base_capacity);
+                let release_retention_count = response.release_retention_count as usize;
                 retry = Duration::from_secs(1);
                 if (1..=MAX_AGENT_POLL_INTERVAL_SECS).contains(&response.poll_interval_secs) {
                     interval = Duration::from_secs(response.poll_interval_secs);
@@ -277,15 +334,22 @@ async fn main() -> anyhow::Result<()> {
                         info!(workspace = %reply.workspace_id, %agent_id, "agent registered");
                     }
                     ws.agent_id = Some(agent_id);
-                    if shutdown.is_none() {
-                        ws.schedule_install(&http, &config, &reply);
+                    if reply.error.is_none() && leased < request.capacity {
+                        ws.pending_release.clone_from(&reply.poll.pending_release);
                     }
-                    for task in reply.poll.tasks {
+                    let mut reply = reply;
+                    for task in std::mem::take(&mut reply.poll.tasks) {
                         if leased >= request.capacity {
                             break;
                         }
                         leased += 1;
                         running += 1;
+                        ws.running.insert(
+                            task.run_id,
+                            task.released_script
+                                .as_ref()
+                                .map(|script| script.commit.clone()),
+                        );
                         let tx = completed_tx.clone();
                         let release = task.released_script.as_ref().and_then(|script| {
                             ws.ready
@@ -300,6 +364,19 @@ async fn main() -> anyhow::Result<()> {
                                     .await;
                             let _ = tx.send((index, result)).await;
                         });
+                    }
+                    if supports_releases && reply.error.is_none() && shutdown.is_none() {
+                        if let Err(err) = ws
+                            .prune_releases(
+                                &config,
+                                reply.poll.current_release.as_deref(),
+                                release_retention_count,
+                            )
+                            .await
+                        {
+                            warn!(workspace = %reply.workspace_id, error = %err, "script cache cleanup failed");
+                        }
+                        ws.schedule_install(&http, &config, &reply, release_retention_count > 0);
                     }
                 }
                 if periodic {

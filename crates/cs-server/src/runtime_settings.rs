@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use cs_core::api::{
-    AgentHeartbeatPolicy, RuntimeSettings, MAX_AGENT_POLL_INTERVAL_SECS, MAX_LOG_CAPTURE_LINES,
-    MAX_LOG_STREAM_KIB,
+    AgentHeartbeatPolicy, RetentionPolicy, RuntimeSettings, MAX_AGENT_POLL_INTERVAL_SECS,
+    MAX_LOG_CAPTURE_LINES, MAX_LOG_STREAM_KIB,
 };
 use cs_core::{CsError, CsResult};
 use tokio::sync::{watch, Mutex};
@@ -81,6 +81,11 @@ impl RuntimeConfig {
         .await
     }
 
+    pub async fn update_retention(&self, policy: RetentionPolicy) -> CsResult<RuntimeSettings> {
+        self.update_settings(move |settings| settings.retention = policy)
+            .await
+    }
+
     async fn update_settings(
         &self,
         change: impl FnOnce(&mut RuntimeSettings) + Send + 'static,
@@ -95,6 +100,7 @@ impl RuntimeConfig {
             change(&mut next);
             if current.agent_heartbeat == next.agent_heartbeat
                 && current.log_capture == next.log_capture
+                && current.retention == next.retention
             {
                 return Ok(current);
             }
