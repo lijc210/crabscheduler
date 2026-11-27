@@ -4,10 +4,25 @@ use serde::Deserialize;
 
 use crate::{error::ApiError, state::AppState};
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/agent-heartbeat",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Runtime settings", body = RuntimeSettings))
+)]
 pub async fn get(State(state): State<AppState>) -> Json<RuntimeSettings> {
     Json(state.runtime_config.get())
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/agent-heartbeat",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    request_body = AgentHeartbeatPolicy,
+    responses((status = 200, description = "Updated runtime settings", body = RuntimeSettings))
+)]
 pub async fn update(
     State(state): State<AppState>,
     Json(policy): Json<AgentHeartbeatPolicy>,
@@ -15,7 +30,7 @@ pub async fn update(
     Ok(Json(state.runtime_config.update(policy).await?))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LogCaptureUpdate {
     head_lines: u32,
@@ -24,6 +39,14 @@ pub struct LogCaptureUpdate {
     max_stream_kib: Option<u32>,
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/log-capture",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    request_body = LogCaptureUpdate,
+    responses((status = 200, description = "Updated runtime settings", body = RuntimeSettings))
+)]
 pub async fn update_log_capture(
     State(state): State<AppState>,
     Json(update): Json<LogCaptureUpdate>,
@@ -36,6 +59,14 @@ pub async fn update_log_capture(
     ))
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/retention",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    request_body = RetentionPolicy,
+    responses((status = 200, description = "Updated runtime settings", body = RuntimeSettings))
+)]
 pub async fn update_retention(
     State(state): State<AppState>,
     Json(policy): Json<RetentionPolicy>,

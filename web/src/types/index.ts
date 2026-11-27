@@ -6,11 +6,47 @@ export type AgentStatus = 'online' | 'offline'
 
 export type Labels = Record<string, string>
 
+export interface JobExecution {
+  runtimeId: string | null
+  args: string[]
+  env: Record<string, string>
+}
+
+export interface ExecutionRuntimeOption {
+  id: string
+  name: string
+}
+
+export interface ExecutionRuntime extends ExecutionRuntimeOption {
+  program: string
+  args: string[]
+  env: Record<string, string>
+}
+
+export type NotificationEvent = 'started' | 'succeeded' | 'failed'
+
+export interface JobNotification {
+  webhookId: string
+  events: NotificationEvent[]
+}
+
+export interface WebhookOption {
+  id: string
+  name: string
+}
+
+export interface Webhook extends WebhookOption {
+  url: string
+  headers: Record<string, string>
+}
+
 export interface Job {
   id: string
   name: string
   description: string
   command: string
+  execution?: JobExecution | null
+  notification?: JobNotification | null
   scriptPath?: string | null
   workingDir: string | null
   agentIds: string[]
@@ -18,6 +54,7 @@ export interface Job {
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled: boolean
+  resident: boolean
   maxConcurrency: number
   timeoutSecs: number
   labels: Labels
@@ -59,6 +96,7 @@ export interface ConsoleIdentity {
   username: string
   isAdmin: boolean
   canWrite: boolean
+  devMode?: boolean
 }
 
 export interface ConsoleUser {
@@ -157,6 +195,7 @@ export interface ScriptListResponse {
   versionSource?: ScriptVersionSource | null
   releasedVersion?: GitVersion | null
   releasedScripts?: string[]
+  releasedFiles?: string[]
 }
 
 export interface GitVersion {
@@ -207,6 +246,8 @@ export interface CreateJobInput {
   name: string
   description?: string
   command: string
+  execution?: JobExecution | null
+  notification?: JobNotification | null
   scriptPath?: string | null
   workingDir?: string | null
   agentIds?: string[]
@@ -214,6 +255,7 @@ export interface CreateJobInput {
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled?: boolean
+  resident?: boolean
   maxConcurrency?: number
   timeoutSecs?: number
   labels?: Labels

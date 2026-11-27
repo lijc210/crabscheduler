@@ -1,11 +1,12 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{Path, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, uri::Authority, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -28,7 +29,7 @@ pub struct ConsoleAuth(Arc<Inner>);
 
 struct Inner {
     admin: String,
-    admin_hash: String,
+    admin_hash: Option<String>,
     secure_cookie: bool,
     store: Store,
     sessions: Mutex<HashMap<String, Session>>,
@@ -53,13 +54,13 @@ impl Access {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub(super) struct Credentials {
     username: String,
     password: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UserUpdate {
     password: Option<String>,
@@ -68,7 +69,7 @@ pub(super) struct UserUpdate {
     workspace_ids: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UserCreate {
     #[serde(flatten)]
@@ -109,17 +110,80 @@ impl ConsoleAuth {
             .map_err(|error| {
                 anyhow::anyhow!("unable to initialize console authentication: {error}")
             })?;
-        Ok(Self(Arc::new(Inner {
+        Ok(Self::with_admin(
+            store,
+            admin,
+            Some(admin_hash),
+            secure_cookie,
+        ))
+    }
+
+    /// Only construct this mode for a loopback listener.
+    pub fn local_development(store: Store, admin: &str) -> anyhow::Result<Self> {
+        let admin = username(admin).ok_or_else(|| anyhow::anyhow!("invalid CS_ADMIN_USERNAME"))?;
+        Ok(Self::with_admin(store, admin, None, false))
+    }
+
+    fn with_admin(
+        store: Store,
+        admin: String,
+        admin_hash: Option<String>,
+        secure_cookie: bool,
+    ) -> Self {
+        Self(Arc::new(Inner {
             admin,
             admin_hash,
             secure_cookie,
             store,
             sessions: Mutex::default(),
             credentials: Mutex::default(),
-        })))
+        }))
+    }
+
+    fn development_identity(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<ConsoleIdentity>, ApiError> {
+        if self.0.admin_hash.is_some() {
+            return Ok(None);
+        }
+        // Check Host as well as the loopback listener to reject browser DNS rebinding.
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let is_local = hosts
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<Authority>().ok())
+            .is_some_and(|authority| {
+                let host = authority.host();
+                let ip = host
+                    .strip_prefix('[')
+                    .and_then(|value| value.strip_suffix(']'))
+                    .unwrap_or(host);
+                host.eq_ignore_ascii_case("localhost")
+                    || ip.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())
+            });
+        if !is_local || hosts.next().is_some() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "开发模式仅允许通过 localhost 或回环地址访问",
+            ));
+        }
+        Ok(Some(ConsoleIdentity {
+            username: self.0.admin.clone(),
+            is_admin: true,
+            can_write: true,
+            dev_mode: true,
+        }))
     }
 
     async fn access(&self, headers: &HeaderMap) -> Result<Access, ApiError> {
+        if let Some(identity) = self.development_identity(headers)? {
+            return Ok(Access {
+                identity,
+                workspace_ids: Vec::new(),
+            });
+        }
         let token = session_key(headers).ok_or_else(login_required)?;
         let mut identity = {
             let mut sessions = self.0.sessions.lock().await;
@@ -300,6 +364,13 @@ pub(super) async fn require_workspace(
     Ok(no_cache(next.run(request).await))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/workspaces",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Workspace IDs visible to this user", body = serde_json::Value))
+)]
 pub(super) async fn workspaces(
     Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
     Extension(access): Extension<Access>,
@@ -341,11 +412,22 @@ fn user_summary(
     })
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/login",
+    tag = "Console",
+    request_body = Credentials,
+    responses((status = 200, description = "Session established; session cookie is set", body = cs_core::api::ConsoleIdentity), (status = 401, description = "Invalid credentials"))
+)]
 pub(super) async fn login(
     State(auth): State<ConsoleAuth>,
     headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> Result<Response, ApiError> {
+    if let Some(identity) = auth.development_identity(&headers)? {
+        return Ok(no_cache(Json(identity).into_response()));
+    }
+    let admin_hash = auth.0.admin_hash.as_ref().ok_or_else(login_required)?;
     let mut attempts = auth.0.credentials.try_lock().map_err(|_| too_many())?;
     let now = Instant::now();
     while attempts
@@ -365,7 +447,7 @@ pub(super) async fn login(
     }
     let is_admin = name == auth.0.admin;
     let row = if is_admin {
-        Some((auth.0.admin_hash.clone(), true, true))
+        Some((admin_hash.clone(), true, true))
     } else {
         sqlx::query_as::<_, (String, bool, bool)>(
             "SELECT password_hash, enabled, can_write FROM console_users WHERE username = ?",
@@ -375,8 +457,7 @@ pub(super) async fn login(
         .await
         .map_err(internal)?
     };
-    let (hash, enabled, can_write) =
-        row.unwrap_or_else(|| (auth.0.admin_hash.clone(), false, false));
+    let (hash, enabled, can_write) = row.unwrap_or_else(|| (admin_hash.clone(), false, false));
     let correct = tokio::task::spawn_blocking(move || {
         PasswordHash::new(&hash).is_ok_and(|hash| {
             Argon2::default()
@@ -393,6 +474,7 @@ pub(super) async fn login(
         username: name,
         is_admin,
         can_write,
+        dev_mode: false,
     };
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let now = Instant::now();
@@ -420,6 +502,13 @@ pub(super) async fn login(
     ))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/me",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Current console identity", body = cs_core::api::ConsoleIdentity), (status = 401, description = "Login required"))
+)]
 pub(super) async fn me(
     State(auth): State<ConsoleAuth>,
     headers: HeaderMap,
@@ -429,6 +518,13 @@ pub(super) async fn me(
     ))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/logout",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    responses((status = 204, description = "Session revoked and cookie cleared"))
+)]
 pub(super) async fn logout(State(auth): State<ConsoleAuth>, headers: HeaderMap) -> Response {
     if let Some(key) = session_key(&headers) {
         auth.0.sessions.lock().await.remove(&key);
@@ -442,6 +538,13 @@ pub(super) async fn logout(State(auth): State<ConsoleAuth>, headers: HeaderMap) 
     )
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/users",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Console users", body = [cs_core::api::ConsoleUser]))
+)]
 pub(super) async fn users(
     State(auth): State<ConsoleAuth>,
 ) -> Result<Json<Vec<ConsoleUser>>, ApiError> {
@@ -460,6 +563,14 @@ pub(super) async fn users(
     ))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/users",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    request_body = UserCreate,
+    responses((status = 201, description = "Created console user", body = cs_core::api::ConsoleUser), (status = 409, description = "Username already exists"))
+)]
 pub(super) async fn create(
     State(auth): State<ConsoleAuth>,
     Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
@@ -484,6 +595,15 @@ pub(super) async fn create(
     ))
 }
 
+#[utoipa::path(
+    patch,
+    path = "/api/v1/users/{username}",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    params(("username" = String, Path, description = "Console username")),
+    request_body = UserUpdate,
+    responses((status = 200, description = "Updated console user", body = cs_core::api::ConsoleUser), (status = 404, description = "User not found"))
+)]
 pub(super) async fn update(
     State(auth): State<ConsoleAuth>,
     Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
@@ -513,6 +633,14 @@ pub(super) async fn update(
     Ok(Json(user_summary(name, enabled, can_write, ids)?))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/users/{username}",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    params(("username" = String, Path, description = "Console username")),
+    responses((status = 204, description = "User deleted"), (status = 404, description = "User not found"))
+)]
 pub(super) async fn remove(
     State(auth): State<ConsoleAuth>,
     Path(name): Path<String>,

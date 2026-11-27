@@ -10,8 +10,8 @@
     <v-progress-linear v-if="loading" color="primary" indeterminate />
     <v-btn v-else-if="!current" @click="load">重试</v-btn>
 
-    <v-card v-else rounded="lg" variant="outlined">
-      <v-card-title>Agent 上报与离线检测</v-card-title>
+    <details v-else class="settings-section border rounded-lg bg-surface">
+      <summary class="px-4 py-3 font-weight-medium">Agent 上报与离线检测</summary>
       <v-card-subtitle class="text-wrap">来源：{{ current.updatedAt ? '数据库 · 自定义' : '数据库 · 系统默认' }} ·
         最后修改：{{ current.updatedAt ? new Date(current.updatedAt).toLocaleString() : '尚未修改' }}
       </v-card-subtitle>
@@ -34,10 +34,10 @@
           <v-btn type="submit" color="primary" variant="flat" :disabled="!dirty || !!validation" :loading="saving">保存配置</v-btn>
         </v-card-actions>
       </v-form>
-    </v-card>
+    </details>
 
-    <v-card v-if="current?.logCapture && !loading" class="mt-4" rounded="lg" variant="outlined">
-      <v-card-title>执行日志回传</v-card-title>
+    <details v-if="current?.logCapture && !loading" class="settings-section mt-3 border rounded-lg bg-surface">
+      <summary class="px-4 py-3 font-weight-medium">执行日志回传</summary>
       <v-card-subtitle class="text-wrap">标准输出和标准错误分别截取，不合并。</v-card-subtitle>
       <v-form @submit.prevent="saveLogCapture">
         <v-card-text class="pt-5">
@@ -57,26 +57,35 @@
           <v-btn type="submit" color="primary" variant="flat" :disabled="!logDirty || !!logValidation || saving">保存日志配置</v-btn>
         </v-card-actions>
       </v-form>
-    </v-card>
-    <v-card v-if="current?.retention && !loading" class="mt-4" rounded="lg" variant="outlined">
-      <v-card-title>数据保留与清理</v-card-title>
+    </details>
+    <details v-if="current?.retention && !loading" class="settings-section mt-3 border rounded-lg bg-surface">
+      <summary class="px-4 py-3 font-weight-medium">数据保留与清理</summary>
       <v-card-subtitle class="text-wrap">各工作空间分别清理。设为 0 表示关闭对应的自动清理。</v-card-subtitle>
       <v-form @submit.prevent="saveRetention">
         <v-card-text class="pt-5">
           <v-text-field v-for="field in retentionFields" :key="field.key" v-model="retentionDraft[field.key]"
             :label="field.label" type="number" min="0" :max="maxRetention" step="1"
-            :hint="`当前生效：${current.retention[field.key] || '关闭'}。${field.hint}`"
+            :hint="`默认：${field.defaultValue} ${field.unit}；当前生效：${current.retention[field.key] || '关闭'}。${field.hint}`"
             :suffix="field.unit" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" class="mb-3" />
           <p v-if="retentionDirty && retentionValidation" class="text-error text-body-2 mt-2" role="status">{{ retentionValidation }}</p>
         </v-card-text>
-        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
+        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4 flex-wrap">
+          <v-btn variant="text" :disabled="saving || retentionUsesDefaults" @click="fillRetentionDefaults">填入默认值</v-btn>
           <v-btn variant="text" :disabled="!retentionDirty || saving" @click="resetRetention">撤销未保存修改</v-btn>
           <v-spacer />
           <v-btn type="submit" color="primary" variant="flat" :disabled="!retentionDirty || !!retentionValidation || saving"
             :loading="saving">保存保留配置</v-btn>
         </v-card-actions>
       </v-form>
-    </v-card>
+    </details>
+    <details v-if="isAdmin" class="settings-section mt-3 border rounded-lg bg-surface">
+      <summary class="px-4 py-3 font-weight-medium">任务运行时</summary>
+      <ExecutionRuntimesCard />
+    </details>
+    <details v-if="isAdmin" class="settings-section mt-3 border rounded-lg bg-surface">
+      <summary class="px-4 py-3 font-weight-medium">回调通知</summary>
+      <WebhooksCard />
+    </details>
   </div>
 </template>
 
@@ -85,6 +94,8 @@ import { computed, onMounted, reactive, ref } from 'vue'
 
 import { settingsApi } from '@/api/settings'
 import { isAdmin } from '@/api/auth'
+import ExecutionRuntimesCard from '@/components/ExecutionRuntimesCard.vue'
+import WebhooksCard from '@/components/WebhooksCard.vue'
 import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings } from '@/types'
 
 const maxSeconds = 2147483647
@@ -101,9 +112,9 @@ const logFields = [
 ] as const
 const maxRetention = 4_294_967_295
 const retentionFields = [
-  { key: 'runRetentionDays', label: '执行记录保留天数', unit: '天', hint: '按完成时间删除过期记录和日志，此操作不可撤销。' },
-  { key: 'scriptReleaseRetentionCount', label: '服务端发布版本保留数', unit: '个', hint: '仍被执行记录引用的版本继续保留。' },
-  { key: 'agentReleaseRetentionCount', label: 'Agent 本地版本保留数', unit: '个', hint: '当前发布、待领取或执行中的版本继续保留。' },
+  { key: 'runRetentionDays', label: '执行记录保留天数', unit: '天', defaultValue: 30, hint: '按完成时间删除过期记录和日志，此操作不可撤销。' },
+  { key: 'scriptReleaseRetentionCount', label: '服务端发布版本保留数', unit: '个', defaultValue: 10, hint: '仍被执行记录引用的版本继续保留。' },
+  { key: 'agentReleaseRetentionCount', label: 'Agent 本地版本保留数', unit: '个', defaultValue: 5, hint: '当前发布、待领取或执行中的版本继续保留。' },
 ] as const
 
 const draft = reactive({ pollIntervalSecs: '', checkIntervalSecs: '', offlineAfterSecs: '' })
@@ -146,6 +157,7 @@ const logValidation = computed(() => {
   return ''
 })
 const retentionDirty = computed(() => retentionFields.some(({ key }) => retentionDraft[key] !== String(current.value?.retention?.[key])))
+const retentionUsesDefaults = computed(() => retentionFields.every(({ key, defaultValue }) => retentionDraft[key] === String(defaultValue)))
 const retentionValidation = computed(() => {
   for (const { key, label } of retentionFields) {
     const value = Number(retentionDraft[key])
@@ -169,6 +181,10 @@ function resetLogCapture() {
 function resetRetention() {
   const retention = current.value?.retention
   if (retention) for (const { key } of retentionFields) retentionDraft[key] = String(retention[key])
+}
+
+function fillRetentionDefaults() {
+  for (const { key, defaultValue } of retentionFields) retentionDraft[key] = String(defaultValue)
 }
 
 async function load() {
@@ -245,6 +261,10 @@ onMounted(load)
 <style scoped>
 .settings-page {
   max-width: 720px;
+}
+
+.settings-section > summary {
+  cursor: pointer;
 }
 
 @media (max-width: 359.98px) {

@@ -61,10 +61,10 @@
           <td role="cell" data-label="调度">
             <div>
               <v-chip size="small" variant="tonal" color="secondary" label>
-                {{ scheduleLabel(job.scheduleKind) }}
+                {{ job.resident ? '常驻任务' : scheduleLabel(job.scheduleKind) }}
               </v-chip>
               <div class="text-caption text-medium-emphasis mt-1 mono">
-                {{ job.scheduleExpr || '—' }}
+                {{ job.resident ? '异常退出自动重启' : job.scheduleExpr || '—' }}
               </div>
             </div>
           </td>

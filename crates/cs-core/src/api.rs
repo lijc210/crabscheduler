@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::model::{Job, JobExecutionMode, Labels, RunStatus, ScheduleKind};
 use crate::release::GitVersion;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptChangeKind {
     Added,
@@ -13,13 +13,13 @@ pub enum ScriptChangeKind {
     Deleted,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ScriptChange {
     pub path: String,
     pub kind: ScriptChangeKind,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ScriptChanges {
     pub paths: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -28,7 +28,7 @@ pub struct ScriptChanges {
     pub revision: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptCommitRequest {
     pub paths: Vec<String>,
@@ -36,7 +36,7 @@ pub struct ScriptCommitRequest {
     pub revision: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptVersionSource {
     Git,
@@ -44,7 +44,7 @@ pub enum ScriptVersionSource {
 }
 
 /// Uniform pagination envelope used by list endpoints.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Page<T> {
     pub items: Vec<T>,
@@ -65,7 +65,7 @@ impl<T> Page<T> {
 }
 
 /// A job plus derived scheduling information for the UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobView {
     #[serde(flatten)]
@@ -76,7 +76,7 @@ pub struct JobView {
 
 // ── Job management ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateJobRequest {
     pub name: String,
@@ -84,6 +84,8 @@ pub struct CreateJobRequest {
     pub description: String,
     #[serde(default)]
     pub command: String,
+    pub execution: Option<crate::model::JobExecution>,
+    pub notification: Option<crate::model::JobNotification>,
     pub script_path: Option<String>,
     pub working_dir: Option<String>,
     /// Candidate agents; an empty list allows any matching node.
@@ -95,18 +97,24 @@ pub struct CreateJobRequest {
     #[serde(default)]
     pub schedule_expr: String,
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub resident: bool,
     pub max_concurrency: Option<i64>,
     pub timeout_secs: Option<i64>,
     #[serde(default)]
     pub labels: Labels,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateJobRequest {
     pub name: Option<String>,
     pub description: Option<String>,
     pub command: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub execution: Option<Option<crate::model::JobExecution>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub notification: Option<Option<crate::model::JobNotification>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub script_path: Option<Option<String>>,
     /// An empty string clears the working directory.
@@ -120,12 +128,13 @@ pub struct UpdateJobRequest {
     pub schedule_kind: Option<ScheduleKind>,
     pub schedule_expr: Option<String>,
     pub enabled: Option<bool>,
+    pub resident: Option<bool>,
     pub max_concurrency: Option<i64>,
     pub timeout_secs: Option<i64>,
     pub labels: Option<Labels>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerJobResponse {
     pub run_id: Uuid,
@@ -133,7 +142,7 @@ pub struct TriggerJobResponse {
     pub run_ids: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobSchedulePreview {
     pub enabled: bool,
@@ -152,7 +161,7 @@ where
 // ── Script files ───────────────────────────────────────────────────────────
 
 /// One regular file inside the configured scripts directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptSummary {
     /// Path relative to the scripts directory, with `/` separators.
@@ -161,7 +170,7 @@ pub struct ScriptSummary {
     pub modified_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptListResponse {
     /// Absolute path of the configured scripts directory.
@@ -173,15 +182,17 @@ pub struct ScriptListResponse {
     pub version_source: Option<ScriptVersionSource>,
     pub released_version: Option<GitVersion>,
     pub released_scripts: Vec<String>,
+    #[serde(default)]
+    pub released_files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptPath {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptDetail {
     pub name: String,
@@ -190,7 +201,7 @@ pub struct ScriptDetail {
     pub modified_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateScriptRequest {
     pub content: String,
@@ -198,7 +209,7 @@ pub struct UpdateScriptRequest {
 
 // ── Dashboard ──────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSummary {
     pub jobs_total: i64,
@@ -215,15 +226,17 @@ pub struct DashboardSummary {
 
 // ── Console accounts ────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleIdentity {
     pub username: String,
     pub is_admin: bool,
     pub can_write: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_mode: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleUser {
     pub username: String,
@@ -234,7 +247,7 @@ pub struct ConsoleUser {
 
 // ── Agent protocol ─────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegisterRequest {
     pub name: String,
@@ -249,13 +262,13 @@ pub struct AgentRegisterRequest {
     pub capacity: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegisterResponse {
     pub agent_id: Uuid,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentReleaseStatus {
     Ready,
@@ -263,14 +276,14 @@ pub enum AgentReleaseStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentScriptRelease {
     pub version_id: String,
     pub status: AgentReleaseStatus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentOverview {
     #[serde(flatten)]
@@ -282,13 +295,13 @@ pub struct AgentOverview {
     pub local_script_release: Option<AgentLocalScriptRelease>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAgentRequest {
     pub accepts_tasks: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentHeartbeatPolicy {
     pub poll_interval_secs: u64,
@@ -303,7 +316,7 @@ fn default_log_stream_kib() -> u32 {
     256
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LogCapturePolicy {
     pub head_lines: u32,
@@ -322,7 +335,7 @@ impl Default for LogCapturePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RetentionPolicy {
     pub run_retention_days: u32,
@@ -330,7 +343,13 @@ pub struct RetentionPolicy {
     pub agent_release_retention_count: u32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub const DEFAULT_RETENTION_POLICY: RetentionPolicy = RetentionPolicy {
+    run_retention_days: 30,
+    script_release_retention_count: 10,
+    agent_release_retention_count: 5,
+};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSettings {
     pub agent_heartbeat: AgentHeartbeatPolicy,
@@ -346,7 +365,7 @@ pub const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 5;
 pub const MAX_AGENT_POLL_INTERVAL_SECS: u64 = i32::MAX as u64;
 pub const AGENT_POLL_INTERVAL_HEADER: &str = "x-cs-agent-poll-interval-secs";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentLocalScriptRelease {
     pub version_id: String,
@@ -354,7 +373,7 @@ pub struct AgentLocalScriptRelease {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentReleaseReport {
     /// Absent on agents that do not support releases.
@@ -365,7 +384,7 @@ pub struct AgentReleaseReport {
     pub failed_releases: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HeartbeatRequest {
     pub agent_id: Uuid,
@@ -373,13 +392,13 @@ pub struct HeartbeatRequest {
     pub releases: AgentReleaseReport,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HeartbeatResponse {
     pub pending_release: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PollRequest {
     pub agent_id: Uuid,
@@ -393,7 +412,7 @@ fn default_capacity() -> i64 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PollResponse {
     pub tasks: Vec<TaskAssignment>,
@@ -404,7 +423,7 @@ pub struct PollResponse {
 }
 
 /// Everything an agent needs in order to execute one queued run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskAssignment {
     pub run_id: Uuid,
@@ -413,11 +432,35 @@ pub struct TaskAssignment {
     pub command: String,
     pub working_dir: Option<String>,
     pub timeout_secs: i64,
+    #[serde(default)]
+    pub resident: bool,
     pub labels: Labels,
     pub released_script: Option<crate::release::ReleasedScript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::model::JobExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<ExecutionRuntime>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionRuntime {
+    pub id: String,
+    pub name: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Labels,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ExecutionRuntimeOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskResultRequest {
     pub run_id: Uuid,
@@ -441,7 +484,7 @@ pub fn valid_workspace_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceCatalog {
     pub default_id: String,
@@ -459,18 +502,20 @@ pub const MAX_AGENT_BATCH_BYTES: usize = 24 * 1024 * 1024;
 // Reserve 1 MiB for workspace metadata, separators and the surrounding object.
 pub const MAX_AGENT_BATCH_RESULT_BYTES: usize = MAX_AGENT_BATCH_BYTES - 1024 * 1024;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentContactRequest {
     pub registration: AgentRegisterRequest,
     pub capacity: usize,
+    #[serde(default)]
+    pub supports_execution_options: bool,
     /// Runs executing or awaiting a result receipt, across all workspaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occupied_slots: Option<usize>,
     pub workspaces: Vec<WorkspaceContact>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceContact {
     /// Omitted only when addressing the legacy/default workspace.
@@ -486,7 +531,7 @@ pub struct WorkspaceContact {
     pub results: Vec<TaskResultRequest>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentContactResponse {
     pub poll_interval_secs: u64,
@@ -501,7 +546,7 @@ pub struct AgentContactResponse {
     pub workspaces: Vec<WorkspaceContactResponse>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceContactResponse {
     pub workspace_id: String,
@@ -509,10 +554,12 @@ pub struct WorkspaceContactResponse {
     #[serde(flatten)]
     pub poll: PollResponse,
     pub results: Vec<ResultReceipt>,
+    #[serde(default)]
+    pub cancelled_run_ids: Vec<Uuid>,
     pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResultReceipt {
     pub run_id: Uuid,

@@ -79,6 +79,56 @@ fn batch(capacity: usize, workspaces: Value) -> Value {
 }
 
 #[tokio::test]
+async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_it() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (default, ops) = (temp.path().join("default"), temp.path().join("ops"));
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+    let config = config(temp.path(), &json!({"default":default,"ops":ops}));
+    let (catalog, states) = workspaces::load(config.clone()).await.unwrap();
+    let app = console_app(catalog, states).await;
+    let runtimes = json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"}}]);
+    let settings = "/settings/execution-runtimes";
+    assert_eq!(
+        call(&app, "PUT", settings, runtimes.clone(), S::OK).await,
+        runtimes
+    );
+    assert_eq!(
+        get(&app, "/workspaces/ops/execution-runtimes").await,
+        json!([{"id":"python","name":"Python"}])
+    );
+    let jobs = "/workspaces/ops/jobs";
+    let execution = json!({"runtimeId":"python","args":["main.py"],"env":{"MODE":"job"}});
+    let job = post(
+        &app,
+        jobs,
+        json!({"name":"app","scheduleKind":"manual","execution":execution}),
+        S::CREATED,
+    )
+    .await;
+    assert_eq!(job["execution"], execution);
+    let job_path = format!("{jobs}/{}", job["id"].as_str().unwrap());
+    drop(app);
+
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states).await;
+    assert_eq!(get(&app, settings).await, runtimes);
+    assert_eq!(get(&app, &job_path).await["execution"], execution);
+    post(&app, &format!("{job_path}/trigger"), Value::Null, S::OK).await;
+    let legacy_payload = batch(1, json!([{"workspaceId":"ops"}]));
+    let legacy = post(&app, "/agent/contact", legacy_payload.clone(), S::OK).await;
+    assert_eq!(legacy["workspaces"][0]["tasks"], json!([]));
+    let mut modern_payload = legacy_payload;
+    modern_payload["supportsExecutionOptions"] = json!(true);
+    let modern = post(&app, "/agent/contact", modern_payload, S::OK).await;
+    let task = &modern["workspaces"][0]["tasks"][0];
+    assert_eq!(task["runtime"], runtimes[0]);
+    assert_eq!(task["execution"], execution);
+}
+
+#[tokio::test]
 async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
     use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 
@@ -122,7 +172,7 @@ async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
     );
     let app = console_app(catalog, states).await;
     assert!(files[0].exists());
-    let policy = json!({"runRetentionDays":30,"scriptReleaseRetentionCount":1,"agentReleaseRetentionCount":5});
+    let policy = json!({"runRetentionDays":0,"scriptReleaseRetentionCount":1,"agentReleaseRetentionCount":5});
     let saved = call(
         &app,
         "PUT",
@@ -474,7 +524,14 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
         .contains("等待节点显示离线"));
     // Exercise the database guard even without the HTTP polling fast path.
     assert!(store
-        .lease_runs(id.parse().unwrap(), &Default::default(), 1, false, &[])
+        .lease_runs(
+            id.parse().unwrap(),
+            &Default::default(),
+            1,
+            false,
+            &[],
+            false
+        )
         .await
         .unwrap()
         .is_empty());
@@ -582,7 +639,7 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     let initial = get(&app, SETTINGS).await;
     assert_eq!(
         initial,
-        json!({"agentHeartbeat":{"pollIntervalSecs":5,"checkIntervalSecs":1,"offlineAfterSecs":15},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":0,"scriptReleaseRetentionCount":0,"agentReleaseRetentionCount":0},"updatedAt":null})
+        json!({"agentHeartbeat":{"pollIntervalSecs":5,"checkIntervalSecs":1,"offlineAfterSecs":15},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":30,"scriptReleaseRetentionCount":10,"agentReleaseRetentionCount":5},"updatedAt":null})
     );
     call(
         &app,

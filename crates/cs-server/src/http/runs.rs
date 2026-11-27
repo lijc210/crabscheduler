@@ -5,6 +5,7 @@ use axum::Json;
 use cs_core::api::Page;
 use cs_core::model::{JobRun, RunStatus};
 use serde::Deserialize;
+use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -13,7 +14,7 @@ use crate::store::RunFilter;
 
 use super::{resolve_pagination, PaginationQuery};
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase")]
 pub struct RunsQuery {
     #[serde(alias = "job_id")]
@@ -24,6 +25,13 @@ pub struct RunsQuery {
     pub offset: Option<i64>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/runs",
+    tag = "Jobs",
+    params(RunsQuery),
+    responses((status = 200, description = "Paginated runs", body = Page<cs_core::model::JobRun>))
+)]
 pub async fn list(
     State(state): State<AppState>,
     Query(query): Query<RunsQuery>,
@@ -63,6 +71,13 @@ pub async fn list(
     Ok(Json(page))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/runs/{id}",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Run UUID")),
+    responses((status = 200, description = "Run details", body = cs_core::model::JobRun), (status = 404, description = "Run not found"))
+)]
 pub async fn get_one(
     State(state): State<AppState>,
     Path(id): Path<String>,

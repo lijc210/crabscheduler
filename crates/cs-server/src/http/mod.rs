@@ -1,13 +1,16 @@
 pub mod agent_api;
 pub mod agents;
 pub mod auth;
-mod console;
+pub(crate) mod console;
 pub mod dashboard;
+pub(crate) mod execution_runtimes;
 pub mod jobs;
+mod openapi;
 pub mod runs;
-mod script_releases;
+pub(crate) mod script_releases;
 pub mod scripts;
-mod settings;
+pub(crate) mod settings;
+pub(crate) mod webhook_settings;
 
 use std::sync::Arc;
 
@@ -19,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
+use utoipa_swagger_ui::SwaggerUi;
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -27,7 +31,7 @@ use crate::workspaces::Workspaces;
 use self::agent_api::{heartbeat, poll, register, submit_result};
 pub use self::console::ConsoleAuth;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 pub struct PaginationQuery {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -85,6 +89,8 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
     Router::new()
         .route("/dashboard/summary", get(dashboard::summary))
         .route("/jobs", get(jobs::list).post(jobs::create))
+        .route("/execution-runtimes", get(execution_runtimes::options))
+        .route("/webhooks", get(webhook_settings::options))
         .route(
             "/jobs/{id}",
             get(jobs::get_one).patch(jobs::update).delete(jobs::remove),
@@ -153,6 +159,22 @@ pub fn workspace_router(
         .with_state(console.clone());
     let console_routes = Router::new()
         .route(
+            "/settings/webhooks",
+            get(webhook_settings::list)
+                .put(webhook_settings::save)
+                .layer(DefaultBodyLimit::max(256 * 1024))
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(default.clone()),
+        )
+        .route(
+            "/settings/execution-runtimes",
+            get(execution_runtimes::list)
+                .put(execution_runtimes::save)
+                .layer(DefaultBodyLimit::max(256 * 1024))
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(default.clone()),
+        )
+        .route(
             "/settings/agent-heartbeat",
             get(settings::get)
                 .merge(put(settings::update).layer(middleware::from_fn(auth::require_same_origin)))
@@ -209,6 +231,7 @@ pub fn workspace_router(
             "/api",
             Router::new().nest("/v1", api).fallback(api_not_found),
         )
+        .merge(SwaggerUi::new("/doc").url("/api-docs/openapi.json", openapi::document()))
         .layer(TraceLayer::new_for_http());
 
     let index = default.config.web_dir.join("index.html");
@@ -225,6 +248,12 @@ pub fn workspace_router(
     app
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/health",
+    tag = "Console",
+    responses((status = 200, description = "Service health", body = Value))
+)]
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let uptime = chrono::Utc::now()
         .signed_duration_since(state.started_at)

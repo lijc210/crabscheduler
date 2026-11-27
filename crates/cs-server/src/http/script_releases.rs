@@ -9,6 +9,7 @@ use cs_core::release::{
     is_hex, sha256, valid_path, GitVersion, Publication, ReleaseManifest, MAX_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
+use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -16,13 +17,13 @@ use crate::script_releases;
 use crate::script_snapshots;
 use crate::state::AppState;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
 pub struct HistoryQuery {
     path: Option<String>,
     before: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseOverview {
     source: ScriptVersionSource,
@@ -33,6 +34,14 @@ pub struct ReleaseOverview {
     next_version: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/script-releases",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    params(HistoryQuery),
+    responses((status = 200, description = "Commit and publication history", body = ReleaseOverview))
+)]
 pub async fn history(
     State(state): State<AppState>,
     Query(query): Query<HistoryQuery>,
@@ -86,6 +95,13 @@ pub async fn history(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/script-commits",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Uncommitted script changes", body = ScriptChanges))
+)]
 pub async fn changes(State(state): State<AppState>) -> Result<Json<ScriptChanges>, ApiError> {
     let root = state.config.scripts_dir.clone();
     let result = match state.script_source {
@@ -115,6 +131,14 @@ pub async fn changes(State(state): State<AppState>) -> Result<Json<ScriptChanges
     Ok(Json(result))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/script-commits",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    request_body = ScriptCommitRequest,
+    responses((status = 201, description = "Created version", body = GitVersion), (status = 409, description = "Change list is stale or empty"))
+)]
 pub async fn commit(
     State(state): State<AppState>,
     Json(request): Json<ScriptCommitRequest>,
@@ -210,11 +234,19 @@ async fn commit_snapshot(
     Ok(manifest.version)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct PublishRequest {
     commit: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/script-releases",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    request_body = PublishRequest,
+    responses((status = 201, description = "Published release", body = Publication), (status = 404, description = "Version not found"))
+)]
 pub async fn publish(
     State(state): State<AppState>,
     Json(request): Json<PublishRequest>,
@@ -258,6 +290,14 @@ pub async fn publish(
     Ok((StatusCode::CREATED, Json(publication)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/agent/script-releases/{commit}",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    params(("commit" = String, Path, description = "Full release commit ID")),
+    responses((status = 200, description = "Published release manifest", body = ReleaseManifest), (status = 404, description = "Release not found"))
+)]
 pub async fn manifest(
     State(state): State<AppState>,
     Path(commit): Path<String>,
@@ -265,6 +305,14 @@ pub async fn manifest(
     Ok(Json(load_manifest(&state, &commit).await?))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/agent/script-releases/{commit}/blobs/{hash}",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    params(("commit" = String, Path, description = "Full release commit ID"), ("hash" = String, Path, description = "SHA-256 of the requested file")),
+    responses((status = 200, description = "Published file bytes", content_type = "application/octet-stream", body = Vec<u8>), (status = 404, description = "Release or file not found"))
+)]
 pub async fn blob(
     State(state): State<AppState>,
     Path((commit, hash)): Path<(String, String)>,

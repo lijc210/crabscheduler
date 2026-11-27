@@ -18,8 +18,13 @@ async fn send(
     let mut req = Request::builder()
         .method(method)
         .uri(format!("/api/v1{path}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::HOST, "scheduler.test");
+        .header(header::CONTENT_TYPE, "application/json");
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        req = req.header(header::HOST, "scheduler.test");
+    }
     for (name, value) in headers {
         req = req.header(*name, *value);
     }
@@ -55,6 +60,113 @@ fn session(response: &Response) -> String {
     }
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     cookie.split(';').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn development_console_accepts_local_requests_without_a_session() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::parse_from([
+        "cs-server".into(),
+        "--database-url".into(),
+        format!("sqlite://{}/console.db", dir.path().display()),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--script-release-dir".into(),
+        dir.path().join("blobs").display().to_string(),
+    ]);
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let auth =
+        http::ConsoleAuth::local_development(states[&catalog.default_id].store.clone(), "admin")
+            .unwrap();
+    let app = http::workspace_router(catalog, states, auth);
+    let spec = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api-docs/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spec.status(), StatusCode::OK);
+    let spec = json_body(spec).await;
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/api/v1/jobs"].is_object());
+    assert!(spec["paths"]["/api/v1/workspaces/{workspaceId}/jobs"].is_object());
+    assert!(spec["paths"]["/api/v1/agent/contact"].is_object());
+    assert_eq!(
+        spec["components"]["securitySchemes"]["AgentToken"]["scheme"],
+        "bearer"
+    );
+    let doc = app
+        .clone()
+        .oneshot(Request::builder().uri("/doc").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(doc.status(), StatusCode::SEE_OTHER);
+    assert_eq!(doc.headers()[header::LOCATION], "/doc/");
+    let doc = app
+        .clone()
+        .oneshot(Request::builder().uri("/doc/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(doc.status(), StatusCode::OK);
+    let doc = to_bytes(doc.into_body(), 1024 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&doc).contains("Swagger UI"));
+    let local = [("host", "localhost:5173")];
+    let me = send(&app, "GET", "/auth/me", Value::Null, &local, S::OK).await;
+    assert!(!me.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        json_body(me).await,
+        json!({"username":"admin","isAdmin":true,"canWrite":true,"devMode":true})
+    );
+    send(&app, "GET", "/users", Value::Null, &local, S::OK).await;
+    let job = json!({"name":"local","command":"echo ok","scheduleKind":"manual"});
+    send(
+        &app,
+        "POST",
+        "/jobs",
+        job.clone(),
+        &[
+            ("host", "localhost:5173"),
+            ("origin", "http://localhost:5173"),
+        ],
+        S::CREATED,
+    )
+    .await;
+    send(
+        &app,
+        "POST",
+        "/jobs",
+        job,
+        &[("host", "localhost:5173"), ("origin", "https://other.test")],
+        S::FORBIDDEN,
+    )
+    .await;
+    send(
+        &app,
+        "GET",
+        "/workspaces/default/jobs",
+        Value::Null,
+        &[("host", "[::1]:8080")],
+        S::OK,
+    )
+    .await;
+    send(&app, "GET", "/auth/me", Value::Null, &[], S::FORBIDDEN).await;
+    send(
+        &app,
+        "POST",
+        "/agent/contact",
+        Value::Null,
+        &local,
+        S::UNAUTHORIZED,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -444,7 +556,95 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     .await;
     send(&app, "DELETE", &node, Value::Null, &member, S::FORBIDDEN).await;
 
-    let job = json!({"name":"test job","command":"echo ok","scheduleKind":"manual"});
+    for method in ["GET", "PUT"] {
+        send(
+            &app,
+            method,
+            "/settings/execution-runtimes",
+            json!([]),
+            &member,
+            S::FORBIDDEN,
+        )
+        .await;
+    }
+    let runtimes =
+        json!([{"id":"python","name":"Python","program":"python3","env":{"MODE":"runtime"}}]);
+    send(
+        &app,
+        "PUT",
+        "/settings/execution-runtimes",
+        runtimes,
+        &admin,
+        S::OK,
+    )
+    .await;
+    let options = send(
+        &app,
+        "GET",
+        "/workspaces/ops/execution-runtimes",
+        Value::Null,
+        &member,
+        S::OK,
+    )
+    .await;
+    assert_eq!(
+        json_body(options).await,
+        json!([{"id":"python","name":"Python"}])
+    );
+
+    for method in ["GET", "PUT"] {
+        send(
+            &app,
+            method,
+            "/settings/webhooks",
+            json!([]),
+            &member,
+            S::FORBIDDEN,
+        )
+        .await;
+    }
+    send(
+        &app,
+        "GET",
+        "/workspaces/default/webhooks",
+        Value::Null,
+        &member,
+        S::NOT_FOUND,
+    )
+    .await;
+    let list = json_body(
+        send(
+            &app,
+            "PUT",
+            "/settings/webhooks",
+            json!([{"name":"Alerts","url":"https://example.com/hook","headers":{"Authorization":"Bearer test-token","X-Receiver-Key":"receiver-key"}}]),
+            &admin,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(list[0]["headers"]["authorization"], "Bearer test-token");
+    assert_eq!(list[0]["headers"]["x-receiver-key"], "receiver-key");
+    send(&app, "PUT", "/settings/webhooks",
+        json!([{"name":"Bad","url":"https://example.com/hook","headers":{"Host":"attacker.example"}}]),
+        &admin, S::BAD_REQUEST).await;
+    let hook_id = &list[0]["id"];
+    let options = json_body(
+        send(
+            &app,
+            "GET",
+            "/workspaces/ops/webhooks",
+            Value::Null,
+            &member,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(options, json!([{"id":hook_id,"name":"Alerts"}]));
+    let job = json!({"name":"test job","command":"echo ok","scheduleKind":"manual",
+        "notification":{"webhookId":hook_id,"events":["failed"]}});
     let jobs = "/workspaces/ops/jobs";
     send(
         &app,
@@ -459,6 +659,10 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     )
     .await;
     let job = json_body(send(&app, "POST", jobs, job, &member, S::CREATED).await).await;
+    assert_eq!(
+        job["notification"],
+        json!({"webhookId":hook_id,"events":["failed"]})
+    );
     let id = job["id"].as_str().unwrap();
     let detail = format!("{jobs}/{id}");
     send(
@@ -470,6 +674,28 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         S::OK,
     )
     .await;
+    send(
+        &app,
+        "PATCH",
+        &detail,
+        json!({"notification":{"webhookId":hook_id,"events":[]}}),
+        &member,
+        S::BAD_REQUEST,
+    )
+    .await;
+    let cleared = json_body(
+        send(
+            &app,
+            "PATCH",
+            &detail,
+            json!({"notification":null}),
+            &member,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert!(cleared.get("notification").is_none());
     send(
         &app,
         "POST",

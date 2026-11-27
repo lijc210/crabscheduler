@@ -174,6 +174,22 @@ async fn tick(state: &AppState, states: &mut HashMap<Uuid, ScheduleState>) -> Cs
     for job in jobs {
         alive.insert(job.id);
 
+        if job.resident {
+            states.remove(&job.id);
+            if !job.resident_stopped {
+                match state.store.create_runs(job.id, TriggerKind::Schedule).await {
+                    Ok(runs) if !runs.is_empty() => {
+                        info!(job = %job.name, runs = runs.len(), "resident task started");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(job = %job.name, error = %err, "failed to start resident task");
+                    }
+                }
+            }
+            continue;
+        }
+
         // Re-arm the schedule whenever the job definition changes.
         let signature = format!(
             "{}:{}:{}:{}",

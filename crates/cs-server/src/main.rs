@@ -12,32 +12,45 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let config = Config::parse();
-    let admin = std::env::var("CS_ADMIN_USERNAME")
-        .context("set CS_ADMIN_USERNAME before starting cs-server")?;
-    let password = std::env::var("CS_ADMIN_PASSWORD")
-        .context("set CS_ADMIN_PASSWORD before starting cs-server")?;
-    let secure_cookie = std::env::var("CS_AUTH_COOKIE_SECURE")
-        .unwrap_or_else(|_| "false".into())
-        .parse::<bool>()
-        .context("CS_AUTH_COOKIE_SECURE must be true or false")?;
+    let dev = std::env::var("ENV").as_deref() == Ok("dev");
+    let console_credentials = if dev {
+        None
+    } else {
+        Some((
+            std::env::var("CS_ADMIN_USERNAME")
+                .context("set CS_ADMIN_USERNAME before starting cs-server")?,
+            std::env::var("CS_ADMIN_PASSWORD")
+                .context("set CS_ADMIN_PASSWORD before starting cs-server")?,
+            std::env::var("CS_AUTH_COOKIE_SECURE")
+                .unwrap_or_else(|_| "false".into())
+                .parse::<bool>()
+                .context("CS_AUTH_COOKIE_SECURE must be true or false")?,
+        ))
+    };
     init_tracing(&config.log);
-    let (catalog, states) = workspaces::load(config.clone()).await?;
-    let auth = http::ConsoleAuth::new(
-        states[&catalog.default_id].store.clone(),
-        &admin,
-        password,
-        secure_cookie,
-    )
-    .await?;
     let listener = tokio::net::TcpListener::bind(&config.bind)
         .await
         .map_err(|err| anyhow::anyhow!("failed to bind {}: {err}", config.bind))?;
-    for state in states.values() {
+    let addr = listener.local_addr()?;
+    anyhow::ensure!(
+        !dev || addr.ip().is_loopback(),
+        "ENV=dev requires a loopback CS_BIND (for example 127.0.0.1:8080)"
+    );
+    let (catalog, states) = workspaces::load(config.clone()).await?;
+    let store = states[&catalog.default_id].store.clone();
+    let auth = if let Some((admin, password, secure_cookie)) = console_credentials {
+        http::ConsoleAuth::new(store, &admin, password, secure_cookie).await?
+    } else {
+        let admin = std::env::var("CS_ADMIN_USERNAME").unwrap_or_else(|_| "admin".into());
+        tracing::warn!("ENV=dev: console authentication disabled on the loopback listener");
+        http::ConsoleAuth::local_development(store, &admin)?
+    };
+    for (workspace, state) in &states {
         Scheduler::spawn(state.clone());
         Scheduler::spawn_agent_offline_check(state.clone());
+        cs_server::webhooks::spawn(state.clone(), workspace.clone());
     }
     Scheduler::spawn_retention(states.clone(), catalog.default_id.clone());
-    let addr = listener.local_addr()?;
     tracing::info!(%addr, "crabscheduler server listening");
 
     if !config.web_dir.join("index.html").is_file() {

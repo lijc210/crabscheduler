@@ -10,6 +10,7 @@ use cs_core::api::{
 use cs_core::model::RunStatus;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 // Both streams of one run must fit in a single batch, even with many escaped
@@ -29,7 +30,7 @@ pub async fn execute(
             .clamp(1, cs_core::api::MAX_TASK_TIMEOUT_SECS) as u64,
     );
 
-    let mut command = if let Some(script) = &task.released_script {
+    let released = if let Some(script) = &task.released_script {
         let Some(root) = release.filter(|_| cs_core::release::valid_path(&script.path)) else {
             return failure(
                 agent_id,
@@ -38,7 +39,36 @@ pub async fn execute(
                 "required script version is not installed".to_owned(),
             );
         };
-        let mut command = Command::new(root.join(&script.path));
+        Some((root, &script.path))
+    } else {
+        None
+    };
+    let mut command = if let Some(id) = task
+        .execution
+        .as_ref()
+        .and_then(|options| options.runtime_id.as_ref())
+    {
+        let Some(runtime) = task.runtime.as_ref().filter(|runtime| runtime.id == *id) else {
+            return failure(
+                agent_id,
+                task,
+                started,
+                format!("runtime `{id}` is no longer configured"),
+            );
+        };
+        let mut command = Command::new(&runtime.program);
+        command.args(&runtime.args).envs(&runtime.env);
+        if let Some((root, path)) = released {
+            command.current_dir(root).arg(Path::new(".").join(path));
+        } else if let Some(dir) = &task.working_dir {
+            command.current_dir(dir);
+        }
+        if let Some(execution) = &task.execution {
+            command.args(&execution.args);
+        }
+        command
+    } else if let Some((root, path)) = released {
+        let mut command = Command::new(root.join(path));
         command.current_dir(root);
         command
     } else {
@@ -48,6 +78,9 @@ pub async fn execute(
         }
         command
     };
+    if let Some(execution) = &task.execution {
+        command.envs(&execution.env);
+    }
     command
         .env_remove("CS_AGENT_TOKEN")
         .env_remove("CS_ADMIN_USERNAME")
@@ -67,7 +100,14 @@ pub async fn execute(
                 agent_id,
                 task,
                 started,
-                format!("failed to spawn command: {err}"),
+                if let Some(runtime) = &task.runtime {
+                    format!(
+                        "failed to start runtime `{}` ({}): {err}",
+                        runtime.name, runtime.program
+                    )
+                } else {
+                    format!("failed to spawn command: {err}")
+                },
             )
         }
     };
@@ -75,7 +115,12 @@ pub async fn execute(
     let stdout_task = tokio::spawn(read_stream(child.stdout.take(), log_capture));
     let stderr_task = tokio::spawn(read_stream(child.stderr.take(), log_capture));
 
-    let (status, exit_code, error) = match tokio::time::timeout(timeout, child.wait()).await {
+    let wait_result = if task.resident {
+        Ok(child.wait().await)
+    } else {
+        tokio::time::timeout(timeout, child.wait()).await
+    };
+    let (status, exit_code, error) = match wait_result {
         Ok(Ok(status)) if status.success() => (RunStatus::Succeeded, status.code(), None),
         Ok(Ok(status)) => (
             RunStatus::Failed,
@@ -119,6 +164,67 @@ pub async fn execute(
         stderr: (!stderr.is_empty()).then_some(stderr),
         error,
         duration_ms: Some(duration_ms),
+    }
+}
+
+/// Execute a resident assignment under a local restart supervisor.
+///
+/// Failed starts/exits use exponential backoff. A clean exit completes the run;
+/// the server will not start it again unless the job is re-enabled or triggered.
+pub async fn execute_managed(
+    agent_id: Uuid,
+    task: &TaskAssignment,
+    release: Option<&Path>,
+    log_capture: LogCapturePolicy,
+    mut stop: watch::Receiver<bool>,
+) -> TaskResultRequest {
+    if !task.resident {
+        return execute(agent_id, task, release, log_capture).await;
+    }
+
+    let started = Instant::now();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        if *stop.borrow() {
+            return stopped_result(agent_id, task, started);
+        }
+
+        let result = tokio::select! {
+            result = execute(agent_id, task, release, log_capture) => result,
+            _ = stop.changed() => return stopped_result(agent_id, task, started),
+        };
+
+        if !matches!(result.status, RunStatus::Failed | RunStatus::Timeout) {
+            return TaskResultRequest {
+                duration_ms: Some(started.elapsed().as_millis() as i64),
+                ..result
+            };
+        }
+
+        tracing::warn!(
+            run = %task.run_id,
+            error = ?result.error,
+            retry_in_secs = backoff.as_secs(),
+            "resident task failed; restarting"
+        );
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = stop.changed() => return stopped_result(agent_id, task, started),
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+fn stopped_result(agent_id: Uuid, task: &TaskAssignment, started: Instant) -> TaskResultRequest {
+    TaskResultRequest {
+        run_id: task.run_id,
+        agent_id,
+        status: RunStatus::Canceled,
+        exit_code: None,
+        output: None,
+        stderr: None,
+        error: Some("resident task stopped because it is no longer enabled".to_owned()),
+        duration_ms: Some(started.elapsed().as_millis() as i64),
     }
 }
 
@@ -354,6 +460,71 @@ mod tests {
         capture.finish()
     }
 
+    fn resident_task(command: String) -> TaskAssignment {
+        TaskAssignment {
+            run_id: Uuid::new_v4(),
+            job_id: Uuid::new_v4(),
+            job_name: "resident-test".into(),
+            command,
+            working_dir: None,
+            timeout_secs: 1,
+            resident: true,
+            labels: Default::default(),
+            released_script: None,
+            execution: None,
+            runtime: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resident_restarts_failed_process_and_stops_after_clean_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let counter = root.path().join("starts");
+        let command = format!(
+            "n=$(cat '{}' 2>/dev/null || echo 0); n=$((n + 1)); \
+             printf '%s' \"$n\" > '{}'; \
+             if [ \"$n\" -lt 2 ]; then exit 7; fi; echo started; exit 0",
+            counter.display(),
+            counter.display(),
+        );
+        let task = resident_task(command);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let result = execute_managed(
+            Uuid::new_v4(),
+            &task,
+            None,
+            LogCapturePolicy::default(),
+            stop_rx,
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Succeeded);
+        assert_eq!(std::fs::read_to_string(counter).unwrap(), "2");
+        assert!(result.duration_ms.unwrap() >= 1_000);
+        assert_eq!(result.output.as_deref(), Some("started\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resident_process_is_stopped_when_job_is_disabled() {
+        let task = resident_task("sleep 30".into());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let execution = tokio::spawn(async move {
+            execute_managed(
+                Uuid::new_v4(),
+                &task,
+                None,
+                LogCapturePolicy::default(),
+                stop_rx,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop_tx.send(true).unwrap();
+        let result = execution.await.unwrap();
+        assert_eq!(result.status, RunStatus::Canceled);
+    }
+
     #[test]
     fn head_and_tail_do_not_overlap_and_keep_incomplete_final_line() {
         let policy = LogCapturePolicy {
@@ -479,12 +650,15 @@ mod tests {
     #[tokio::test]
     async fn execution_returns_distinct_streams_and_failure_diagnostic() {
         let task = TaskAssignment {
+            execution: None,
+            runtime: None,
             run_id: Uuid::new_v4(),
             job_id: Uuid::new_v4(),
             job_name: "test".into(),
             command: "printf 'a1\\na2\\na3\\n'; printf 'b1\\nb2\\nb3\\n' >&2; exit 5".into(),
             working_dir: None,
             timeout_secs: 5,
+            resident: false,
             labels: Default::default(),
             released_script: None,
         };
@@ -504,5 +678,66 @@ mod tests {
         assert_eq!(result.status, RunStatus::Failed);
         assert_eq!(result.exit_code, Some(5));
         assert!(result.error.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_runtime_receives_literal_arguments_and_job_environment_overrides() {
+        use cs_core::{api::ExecutionRuntime, model::JobExecution, release::ReleasedScript};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("script with space.txt"),
+            "printf '%s|%s|%s' \"$MODE\" \"$INHERITED\" \"$1\"",
+        )
+        .unwrap();
+        let mut task = TaskAssignment {
+            run_id: Uuid::new_v4(),
+            job_id: Uuid::new_v4(),
+            job_name: "test".into(),
+            command: String::new(),
+            working_dir: None,
+            timeout_secs: 5,
+            resident: false,
+            labels: Default::default(),
+            released_script: Some(ReleasedScript {
+                commit: "test".into(),
+                path: "script with space.txt".into(),
+            }),
+            execution: Some(JobExecution {
+                runtime_id: Some("test".into()),
+                args: vec!["literal value; $?".into()],
+                env: [("MODE".into(), "job".into())].into(),
+            }),
+            runtime: Some(ExecutionRuntime {
+                id: "test".into(),
+                name: "Test Runtime".into(),
+                program: "/bin/sh".into(),
+                args: vec!["-e".into()],
+                env: [
+                    ("MODE".into(), "runtime".into()),
+                    ("INHERITED".into(), "yes".into()),
+                ]
+                .into(),
+            }),
+        };
+        let agent = Uuid::new_v4();
+        let policy = LogCapturePolicy::default();
+        let success = execute(agent, &task, Some(root.path()), policy).await;
+        assert_eq!(success.status, RunStatus::Succeeded);
+        assert_eq!(success.output.as_deref(), Some("job|yes|literal value; $?"));
+
+        task.runtime.as_mut().unwrap().program = root.path().join("missing").display().to_string();
+        let failed = execute(agent, &task, Some(root.path()), policy).await;
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert!(failed
+            .error
+            .unwrap()
+            .contains("failed to start runtime `Test Runtime`"));
+
+        task.runtime = None;
+        let failed = execute(agent, &task, Some(root.path()), policy).await;
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert!(failed.error.unwrap().contains("no longer configured"));
     }
 }

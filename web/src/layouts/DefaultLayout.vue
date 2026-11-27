@@ -41,7 +41,8 @@
           <v-icon icon="mdi-account-circle-outline" size="20" />
           <span class="text-truncate" :title="consoleIdentity?.username">{{ consoleIdentity?.username }}</span>
           <v-spacer />
-          <v-btn icon="mdi-logout" variant="text" size="small" aria-label="退出登录" title="退出登录"
+          <v-chip v-if="consoleIdentity?.devMode" size="x-small" color="warning" variant="tonal">本地开发</v-chip>
+          <v-btn v-else icon="mdi-logout" variant="text" size="small" aria-label="退出登录" title="退出登录"
             :loading="loggingOut" @click="signOut" />
         </div>
         <div v-if="logoutError" role="alert" class="text-error text-caption mb-2">{{ logoutError }}</div>

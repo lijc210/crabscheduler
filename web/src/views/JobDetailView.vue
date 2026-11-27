@@ -28,7 +28,7 @@
             {{ job.enabled ? '已启用' : '已暂停' }}
           </v-chip>
           <v-chip size="small" variant="tonal" color="secondary" label>
-            {{ scheduleLabel(job.scheduleKind) }}
+            {{ job.resident ? '常驻任务' : scheduleLabel(job.scheduleKind) }}
           </v-chip>
         </div>
         <div class="page-subtitle">{{ job.description || '暂无描述' }}</div>
@@ -73,7 +73,12 @@
             <span class="section-title">执行脚本</span>
           </v-card-title>
           <v-card-text class="px-5">
-            <pre class="code-block mono">{{ job.scriptPath || job.command }}</pre>
+            <template v-if="job.execution?.runtimeId">
+              <div class="mb-1">运行时：<code>{{ job.execution.runtimeId }}</code></div>
+              <pre v-if="job.scriptPath" class="code-block mono">{{ job.scriptPath }}</pre>
+              <pre v-if="job.execution.args.length" class="code-block mono">{{ formatArgs(job.execution.args) }}</pre>
+            </template>
+            <pre v-else class="code-block mono">{{ job.scriptPath || job.command }}</pre>
             <div class="text-caption text-medium-emphasis mt-3 break-anywhere">
               工作目录：
               <span class="mono">{{ job.workingDir || '（Agent 默认目录）' }}</span>
@@ -88,11 +93,11 @@
             <span class="section-title">调度信息</span>
           </v-card-title>
           <v-card-text class="px-5">
-            <div class="info-row">
+            <div v-if="!job.resident" class="info-row">
               <span class="info-label">调度表达式</span>
               <span class="mono">{{ job.scheduleExpr || '—' }}</span>
             </div>
-            <div class="info-row">
+            <div v-if="!job.resident" class="info-row">
               <span class="info-label">下次运行</span>
               <span>
                 {{ formatDateTime(job.nextRunAt) }}
@@ -103,9 +108,13 @@
               <span class="info-label">最大并发批次</span>
               <span>{{ job.maxConcurrency }}</span>
             </div>
-            <div class="info-row">
+            <div v-if="!job.resident" class="info-row">
               <span class="info-label">超时</span>
               <span>{{ job.timeoutSecs }} 秒</span>
+            </div>
+            <div v-else class="info-row">
+              <span class="info-label">重启策略</span>
+              <span>异常退出自动重启；正常退出后停止</span>
             </div>
             <div class="info-row">
               <span class="info-label">执行方式</span>
@@ -262,6 +271,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { agentsApi, jobsApi } from '@/api'
 import { canWriteWorkspace } from '@/api/auth'
 import JobFormDialog from '@/components/JobFormDialog.vue'
+import { formatArgs } from '@/utils/executionOptions'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'

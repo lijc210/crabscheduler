@@ -5,9 +5,10 @@ use chrono::Utc;
 use cs_core::api::{
     CreateJobRequest, JobSchedulePreview, JobView, TriggerJobResponse, UpdateJobRequest,
 };
-use cs_core::model::{Job, JobExecutionMode, ScheduleKind, TriggerKind};
+use cs_core::model::{Job, JobExecution, JobExecutionMode, ScheduleKind, TriggerKind};
 use cs_core::{schedule, CsError, CsResult};
 use serde::Deserialize;
+use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -16,13 +17,20 @@ use crate::store::RunFilter;
 
 use super::{resolve_pagination, PaginationQuery};
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase")]
 pub struct JobsQuery {
     pub enabled: Option<bool>,
     pub agent_id: Option<Uuid>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs",
+    tag = "Jobs",
+    params(JobsQuery),
+    responses((status = 200, description = "Jobs visible in the current workspace", body = [JobView]))
+)]
 pub async fn list(
     State(state): State<AppState>,
     Query(query): Query<JobsQuery>,
@@ -35,16 +43,28 @@ pub async fn list(
     Ok(Json(jobs.into_iter().map(to_view).collect()))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/jobs",
+    tag = "Jobs",
+    request_body = CreateJobRequest,
+    responses((status = 201, description = "Job created", body = JobView), (status = 400, description = "Invalid job configuration"))
+)]
 pub async fn create(
     State(state): State<AppState>,
     Json(request): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<JobView>), ApiError> {
     let now = Utc::now();
+    if let Some(notification) = &request.notification {
+        super::webhook_settings::validate_job_notification(&state, notification).await?;
+    }
     let job = Job {
         id: Uuid::new_v4(),
         name: request.name.trim().to_owned(),
         description: request.description.trim().to_owned(),
         command: request.command,
+        execution: normalized_execution(&state, request.execution).await?,
+        notification: request.notification,
         script_path: request.script_path,
         working_dir: normalize_optional(request.working_dir),
         agent_ids: request
@@ -54,6 +74,8 @@ pub async fn create(
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(true),
+        resident: request.resident,
+        resident_stopped: false,
         max_concurrency: request.max_concurrency.unwrap_or(1),
         timeout_secs: request.timeout_secs.unwrap_or(300),
         labels: request.labels,
@@ -68,6 +90,13 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(to_view(job))))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs/{id}",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Job UUID")),
+    responses((status = 200, description = "Job", body = JobView), (status = 404, description = "Job not found"))
+)]
 pub async fn get_one(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -76,6 +105,14 @@ pub async fn get_one(
     Ok(Json(to_view(job)))
 }
 
+#[utoipa::path(
+    patch,
+    path = "/api/v1/jobs/{id}",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Job UUID")),
+    request_body = UpdateJobRequest,
+    responses((status = 200, description = "Updated job", body = JobView), (status = 400, description = "Invalid job configuration"))
+)]
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -91,6 +128,17 @@ pub async fn update(
     }
     if let Some(command) = request.command {
         job.command = command;
+    }
+    if let Some(execution) = request.execution {
+        job.execution = normalized_execution(&state, execution).await?;
+    }
+    if let Some(notification) = request.notification {
+        if let Some(notification) = &notification {
+            if job.notification.as_ref() != Some(notification) {
+                super::webhook_settings::validate_job_notification(&state, notification).await?;
+            }
+        }
+        job.notification = notification;
     }
     if let Some(path) = request.script_path {
         job.script_path = path;
@@ -115,6 +163,15 @@ pub async fn update(
     }
     if let Some(enabled) = request.enabled {
         job.enabled = enabled;
+        if enabled {
+            job.resident_stopped = false;
+        }
+    }
+    if let Some(resident) = request.resident {
+        job.resident = resident;
+        if resident {
+            job.resident_stopped = false;
+        }
     }
     if let Some(max_concurrency) = request.max_concurrency {
         job.max_concurrency = max_concurrency;
@@ -134,6 +191,13 @@ pub async fn update(
     Ok(Json(to_view(job)))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/jobs/{id}",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Job UUID")),
+    responses((status = 204, description = "Job deleted"))
+)]
 pub async fn remove(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -144,11 +208,23 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/jobs/{id}/trigger",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Job UUID")),
+    responses((status = 200, description = "Queued run IDs", body = TriggerJobResponse), (status = 409, description = "Concurrency limit reached"))
+)]
 pub async fn trigger(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<TriggerJobResponse>, ApiError> {
-    let job = state.store.get_job(parse_id(&id)?).await?;
+    let mut job = state.store.get_job(parse_id(&id)?).await?;
+    if job.resident && job.resident_stopped {
+        job.resident_stopped = false;
+        job.updated_at = Utc::now();
+        state.store.save_job(&job).await?;
+    }
     let run_ids = state.store.create_runs(job.id, TriggerKind::Manual).await?;
     let run_id = run_ids.first().copied().ok_or_else(|| {
         ApiError::conflict(format!(
@@ -161,6 +237,13 @@ pub async fn trigger(
     Ok(Json(TriggerJobResponse { run_id, run_ids }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs/{id}/schedule-preview",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Job UUID")),
+    responses((status = 200, description = "Upcoming schedule", body = JobSchedulePreview))
+)]
 pub async fn schedule_preview(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -192,6 +275,13 @@ pub async fn schedule_preview(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs/{id}/runs",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Job UUID"), PaginationQuery),
+    responses((status = 200, description = "Paginated job runs", body = cs_core::api::Page<cs_core::model::JobRun>))
+)]
 pub async fn runs(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -244,7 +334,13 @@ fn validate_job(job: &Job) -> CsResult<()> {
                 "发布脚本需要有效的相对路径，工作目录固定为版本根目录",
             ));
         }
-    } else if job.command.trim().is_empty() {
+    } else if job
+        .execution
+        .as_ref()
+        .and_then(|options| options.runtime_id.as_ref())
+        .is_none()
+        && job.command.trim().is_empty()
+    {
         return Err(CsError::validation("job command must not be empty"));
     }
     if job.max_concurrency < 1 {
@@ -256,10 +352,44 @@ fn validate_job(job: &Job) -> CsResult<()> {
     {
         return Err(CsError::validation("全部执行时至少选择一个节点或标签"));
     }
+    if job.resident && job.execution_mode == JobExecutionMode::All {
+        return Err(CsError::validation("常驻任务只能选择一个执行节点"));
+    }
     if job.timeout_secs < 1 {
         return Err(CsError::validation("timeoutSecs must be at least 1"));
     }
+    if job.resident && job.max_concurrency != 1 {
+        return Err(CsError::validation("常驻任务的最大并发批次必须为 1"));
+    }
     schedule::validate(job.schedule_kind, &job.schedule_expr)
+}
+
+async fn normalized_execution(
+    state: &AppState,
+    execution: Option<JobExecution>,
+) -> CsResult<Option<JobExecution>> {
+    let Some(options) = execution else {
+        return Ok(None);
+    };
+    super::execution_runtimes::validate_process_options(&options.args, &options.env)?;
+    if let Some(id) = &options.runtime_id {
+        if !state
+            .primary_store
+            .execution_runtimes()
+            .await?
+            .iter()
+            .any(|runtime| runtime.id == *id)
+        {
+            return Err(CsError::validation("所选运行时不存在"));
+        }
+    } else if !options.args.is_empty() {
+        return Err(CsError::validation(
+            "只有选择自定义运行时时才能单独配置参数",
+        ));
+    } else if options.env.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(options))
 }
 
 fn parse_id(raw: &str) -> Result<Uuid, ApiError> {

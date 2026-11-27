@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use chrono::Utc;
 use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
-use cs_core::model::{Job, JobExecutionMode, JobRun, RunStatus, ScheduleKind, TriggerKind};
+use cs_core::model::{
+    Job, JobExecutionMode, JobNotification, JobRun, NotificationEvent, RunStatus, ScheduleKind,
+    TriggerKind,
+};
 use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 use cs_server::store::{RunFilter, Store};
 use uuid::Uuid;
@@ -15,6 +18,8 @@ fn temp_database() -> (String, tempfile::TempDir) {
 fn sample_job() -> Job {
     let now = Utc::now();
     Job {
+        execution: None,
+        notification: None,
         id: Uuid::new_v4(),
         name: "test-job".to_owned(),
         description: String::new(),
@@ -26,6 +31,8 @@ fn sample_job() -> Job {
         schedule_kind: ScheduleKind::Manual,
         schedule_expr: String::new(),
         enabled: true,
+        resident: false,
+        resident_stopped: false,
         max_concurrency: 1,
         timeout_secs: 30,
         labels: BTreeMap::new(),
@@ -57,6 +64,174 @@ async fn register(store: &Store, name: &str) -> Uuid {
         })
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    job.resident = true;
+    store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "resident-agent").await;
+
+    let run_id = store
+        .create_runs(job.id, TriggerKind::Schedule)
+        .await
+        .unwrap()[0];
+    let assigned = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(assigned[0].run_id, run_id);
+    assert!(assigned[0].resident);
+
+    job.enabled = false;
+    job.updated_at = Utc::now();
+    store.save_job(&job).await.unwrap();
+    assert_eq!(
+        store.cancelled_run_ids(agent_id, &[run_id]).await.unwrap(),
+        vec![run_id]
+    );
+    store
+        .finish_run(&TaskResultRequest {
+            run_id,
+            agent_id,
+            status: RunStatus::Canceled,
+            exit_code: None,
+            output: None,
+            stderr: None,
+            error: Some("disabled".into()),
+            duration_ms: Some(10),
+        })
+        .await
+        .unwrap();
+
+    job.enabled = true;
+    job.resident_stopped = false;
+    job.updated_at = Utc::now();
+    store.save_job(&job).await.unwrap();
+    let next_run = store
+        .create_runs(job.id, TriggerKind::Schedule)
+        .await
+        .unwrap()[0];
+    store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: next_run,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: None,
+            stderr: None,
+            error: None,
+            duration_ms: Some(10),
+        })
+        .await
+        .unwrap();
+    assert!(store.get_job(job.id).await.unwrap().resident_stopped);
+}
+
+#[tokio::test]
+async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    let hook = Uuid::new_v4();
+    job.max_concurrency = 5;
+    job.notification = Some(JobNotification {
+        webhook_id: hook,
+        events: vec![
+            NotificationEvent::Started,
+            NotificationEvent::Succeeded,
+            NotificationEvent::Failed,
+        ],
+    });
+    store.insert_job(&job).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    create_run(&store, job.id).await.unwrap().unwrap();
+    let queued_events: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued_events, 0);
+    for _ in 0..4 {
+        create_run(&store, job.id).await.unwrap().unwrap();
+    }
+    let agent_id = register(&store, "notifier").await;
+    let tasks = store
+        .lease_runs(agent_id, &BTreeMap::new(), 5, false, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 5);
+    for (task, status) in tasks.iter().zip([
+        RunStatus::Succeeded,
+        RunStatus::Failed,
+        RunStatus::Timeout,
+        RunStatus::Canceled,
+    ]) {
+        let result = TaskResultRequest {
+            run_id: task.run_id,
+            agent_id,
+            status,
+            exit_code: None,
+            output: Some("not sent".into()),
+            stderr: None,
+            error: None,
+            duration_ms: None,
+        };
+        store.finish_run_once(&result).await.unwrap();
+        store.finish_run_once(&result).await.unwrap();
+    }
+    assert_eq!(
+        store
+            .expire_leases(Utc::now() + chrono::Duration::minutes(5), 60)
+            .await
+            .unwrap(),
+        1
+    );
+    // An event excluded by the subscription is not queued.
+    job.notification.as_mut().unwrap().events = vec![NotificationEvent::Succeeded];
+    store.save_job(&job).await.unwrap();
+    create_run(&store, job.id).await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .lease_runs(agent_id, &BTreeMap::new(), 1, false, &[], false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(store);
+    drop(pool);
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let entries: Vec<(String, String)> =
+        sqlx::query_as("SELECT webhook_id, payload FROM webhook_outbox ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 9);
+    for ((id, raw), (event, status)) in
+        entries
+            .into_iter()
+            .zip([("started", "running"); 5].into_iter().chain([
+                ("succeeded", "succeeded"),
+                ("failed", "failed"),
+                ("failed", "timeout"),
+                ("failed", "failed"),
+            ]))
+    {
+        assert_eq!(id, hook.to_string());
+        let partial: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(partial["jobId"], job.id.to_string());
+        assert_eq!(partial["agentId"], agent_id.to_string());
+        assert_eq!(partial["event"], event);
+        assert_eq!(partial["status"], status);
+        assert!(!raw.contains("not sent"));
+    }
 }
 
 #[tokio::test]
@@ -114,7 +289,7 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
         .await
         .unwrap();
     assert!(store
-        .lease_runs(agent, &labels, 2, false, &[])
+        .lease_runs(agent, &labels, 2, false, &[], false)
         .await
         .unwrap()
         .is_empty());
@@ -123,7 +298,14 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
         Some(first.clone())
     );
     let assigned = store
-        .lease_runs(agent, &labels, 2, false, std::slice::from_ref(&second))
+        .lease_runs(
+            agent,
+            &labels,
+            2,
+            false,
+            std::slice::from_ref(&second),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(assigned.len(), 1);
@@ -168,7 +350,7 @@ async fn run_retention_uses_completion_time_and_retries_log_removal_after_restar
         runs.push(create_run(&store, job.id).await.unwrap().unwrap().id);
     }
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 3, false, &[])
+        .lease_runs(agent_id, &BTreeMap::new(), 3, false, &[], false)
         .await
         .unwrap();
     let expired = tasks[0].run_id;
@@ -269,7 +451,7 @@ async fn job_run_lifecycle() {
         .expect("agent registered");
 
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[])
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[], false)
         .await
         .expect("lease succeeds");
     assert_eq!(tasks.len(), 1);
@@ -280,7 +462,7 @@ async fn job_run_lifecycle() {
 
     // While the run is leased, a second poll must not hand it out again.
     assert!(store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[])
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[], false)
         .await
         .expect("poll succeeds")
         .is_empty());
@@ -413,6 +595,10 @@ async fn legacy_run_logs_migrate_only_after_durable_write() {
 
     for _ in 0..2 {
         let store = Store::connect(&url).await.unwrap();
+        let retention = store.runtime_settings().await.unwrap().retention;
+        assert_eq!(retention.run_retention_days, 0);
+        assert_eq!(retention.script_release_retention_count, 0);
+        assert_eq!(retention.agent_release_retention_count, 0);
         let saved = store.get_run(run).await.unwrap();
         assert_eq!(saved.output.as_deref(), Some("legacy stdout"));
         assert_eq!(saved.error.as_deref(), Some("legacy error"));
@@ -450,13 +636,13 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
     }
 
     let tasks = store
-        .lease_runs(other, &job.labels, 1, false, &[])
+        .lease_runs(other, &job.labels, 1, false, &[], false)
         .await
         .unwrap();
     assert!(tasks.is_empty(), "unselected agents must not claim the job");
     assert!(
         store
-            .lease_runs(first, &BTreeMap::new(), 1, false, &[])
+            .lease_runs(first, &BTreeMap::new(), 1, false, &[], false)
             .await
             .unwrap()
             .is_empty(),
@@ -464,11 +650,11 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
     );
 
     let first_tasks = store
-        .lease_runs(first, &job.labels, 1, false, &[])
+        .lease_runs(first, &job.labels, 1, false, &[], false)
         .await
         .unwrap();
     let second_tasks = store
-        .lease_runs(second, &job.labels, 1, false, &[])
+        .lease_runs(second, &job.labels, 1, false, &[], false)
         .await
         .unwrap();
     assert_eq!(first_tasks.len(), 1);
@@ -502,7 +688,7 @@ async fn ineligible_runs_do_not_block_later_eligible_runs() {
     store.insert_job(&eligible).await.unwrap();
     let run = create_run(&store, eligible.id).await.unwrap().unwrap();
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, false, &[])
+        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);

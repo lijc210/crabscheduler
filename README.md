@@ -13,6 +13,7 @@
 
 - **调度**：控制台新建任务可选 Cron（5/6 段）或固定间隔（`30s` / `5m` / `2h` / `1d`）；仍可手动触发任务
 - **分发**：Agent 主动轮询，服务端以租约（lease）方式原子分配任务
+- **常驻任务**：保持一个常驻进程运行，异常退出或 Agent 失联后自动重启；禁用任务会停止进程，正常退出后保持停止
 - **节点选择**：任务可选择多个候选执行节点，每次运行只由其中一个节点领取；不选择则自动分配。已有标签要求仍生效
 - **故障恢复**：租约过期自动标记失败；心跳超时的节点显示为离线
 - **并发控制**：单任务并发上限在 SQL 层原子校验，避免超发
@@ -49,11 +50,13 @@ flowchart LR
 
 执行流程：
 
-1. 调度循环每秒扫描启用中的 Cron/间隔任务，到期则按 `maxConcurrency` 入队；
+1. 调度循环每秒扫描启用中的 Cron/间隔任务，到期则按 `maxConcurrency` 入队；常驻任务在没有活动实例时自动入队；
 2. Agent 轮询 `POST /api/v1/agent/poll`，服务端以租约原子领取任务（`queued → running`）；
-3. Agent 在本地通过 `sh -c` 执行命令，超时会杀掉子进程；
+3. Agent 在本地通过 `sh -c` 执行命令，普通任务超时会杀掉子进程；常驻任务对异常退出按 1–60 秒退避重启，不设置执行超时；
 4. Agent 回传 `POST /api/v1/agent/runs/result`，记录状态、退出码、输出与耗时；
 5. 服务端将停止上报或超过任务总截止时间的运行标记为失败，避免任务永久卡死。
+
+常驻任务在任务编辑窗口中启用。任务必须只选择一个执行节点（`first_available` 或 `random_one`），每个任务最多同时运行一个实例。关闭“启用任务”会通过 Agent 心跳协商停止进程；重新启用会再次启动。异常启动失败、非零退出或 Agent 离线后，服务端/Agent 会分别负责重试；进程正常退出则记为成功并停止自动启动，重新启用或手动触发可再次运行。
 
 ## 目录结构
 
@@ -146,10 +149,11 @@ cargo run -p cs-server --release
 | 变量                    | 默认值                           | 说明                                        |
 | ----------------------- | -------------------------------- | ------------------------------------------- |
 | `CS_BIND`               | `127.0.0.1:8080`                 | HTTP 监听地址                               |
+| `ENV`                   | 不设置                           | 精确设为 `dev` 时启用仅本机的控制台免登录模式 |
 | `CS_DATABASE_URL`       | `sqlite://data/crabscheduler.db` | 数据库连接串                                |
 | `CS_AGENT_TOKEN`        | 必填                             | Agent 鉴权 Bearer Token，至少 16 字符，不接受旧版默认令牌 |
-| `CS_ADMIN_USERNAME`     | 必填                             | 内置管理员用户名，不区分大小写 |
-| `CS_ADMIN_PASSWORD`     | 必填                             | 内置管理员密码，12–256 字节；修改后重启服务 |
+| `CS_ADMIN_USERNAME`     | 非开发模式必填                    | 内置管理员用户名，不区分大小写 |
+| `CS_ADMIN_PASSWORD`     | 非开发模式必填                    | 内置管理员密码，12–256 字节；修改后重启服务 |
 | `CS_AUTH_COOKIE_SECURE` | `false`                          | 经 HTTPS 提供控制台时设为 `true`，要求浏览器仅经 HTTPS 发送会话 Cookie |
 | `CS_WEB_DIR`            | `web/dist`                       | 前端构建产物目录                            |
 | `CS_SCRIPTS_DIR`        | `{"default":"scripts"}`          | 工作空间 ID 到脚本目录的 JSON 对象（只接受此格式，纯路径会被拒绝） |
@@ -165,6 +169,8 @@ cargo run -p cs-server --release
 
 空间授权限制的是控制台访问，不隔离 Agent 上运行的命令。请只向可信人员授予读写权限。
 普通用户的权限和 Argon2id 密码哈希保存在主 SQLite 数据库。退出、停用、删除、重置密码或修改权限会注销相应会话；会话最长 8 小时，服务重启后需重新登录。
+
+本机开发时，在 `.env.server` 中设 `ENV=dev` 并重启后端，可直接以管理员身份打开控制台，无需密码或会话 Cookie。后端只允许监听回环地址（例如 `127.0.0.1:8080`），控制台也只接受 `localhost` 或回环地址作为访问主机名。不要把此模式通过代理、隧道或对外监听的前端暴露给其他机器。Agent 的 Bearer Token 不受影响。取消 `ENV=dev` 并重启后恢复正常登录。
 
 Agent 配置：
 
@@ -198,7 +204,7 @@ CS_AGENT_WORKSPACES=default,ops
 
 任务结束后，服务端将 Agent 回传的输出和错误写到对应工作空间数据库旁的 `<数据库文件名>.run-logs/`，例如 `data/crabscheduler.db.run-logs/`。每次有日志的执行生成一个 JSON 文件，按任务 ID 分目录。SQLite 仅保存执行状态、退出码、耗时以及文件校验引用；列表接口不加载日志，打开执行详情时才读取文件。删除任务时也会清理该任务的日志。
 
-在「参数配置 → 数据保留与清理」设置执行记录保留天数。例如设为 `30`，即可保留最近 30 天内完成的执行。三个保留参数都保存在主数据库中，默认 `0`（关闭清理）；保存后无需重启。服务端在启动时、保留配置变更后及每小时检查过期记录和对应日志文件。排队中和执行中的任务不受影响，日志删除失败后会重试。SQLite 文件不会自动缩小，释放的空间可由后续写入重用。
+在「参数配置 → 数据保留与清理」可设置执行记录、服务端发布版本和 Agent 本地版本的保留期限或数量。新部署默认保留最近 30 天的已完成执行记录、最近 10 个服务端发布版本和最近 5 个 Agent 本地版本。升级不会覆盖原有设置；管理员可点击「填入默认值」，再保存使其生效。设为 `0` 可关闭对应的自动清理。保留参数保存在主数据库中，保存后无需重启。服务端在启动时、保留配置变更后及每小时检查过期记录和对应日志文件。排队中和执行中的任务不受影响，日志删除失败后会重试。SQLite 文件不会自动缩小，释放的空间可由后续写入重用。
 
 升级时服务端会在启动阶段自动迁移已有日志，文件写成功后才清空对应的旧数据库字段。迁移期间 API 尚不可用，历史记录较多时请预留启动时间。请在升级前备份数据库，并保证数据库所在目录有足够空间且可写。迁移不会自动压缩 SQLite 文件。部署、重建容器或恢复备份时，请将数据库和对应的 `.run-logs/` 目录一起保留，并勿将日志目录暴露为静态文件。内存数据库使用临时日志目录，进程退出后不保留。
 
@@ -216,10 +222,32 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 
 保存后服务端立即应用离线策略，Agent 在下一次上报响应中收到新间隔。请将离线超时设置得明显大于上报间隔；如果要大幅缩短超时，建议先缩短上报间隔，等节点按新频率上报后再调整超时。容器重建时需保留主 SQLite 数据库，才能保留页面修改。
 
+### 任务运行时
+
+管理员在「参数配置 → 任务运行时」配置全局运行时，包括固定标识、显示名称、Agent 上的可执行文件、默认参数和环境变量。Agent 不探测、不安装运行时，也不按是否安装它来筛选节点。请事先在 Agent 主机或镜像中安装所需程序；程序找不到或无法启动时，该次执行正常标记失败并回传诊断。
+
+新建或编辑任务时可选择运行时，也可保留默认执行方式。控制台里的默认参数和任务参数都用命令行格式，例如 `-jar "my app.jar"`。空白分隔参数，单引号或双引号可保留参数中的空格；Agent 逐项传参，不经 Shell，不展开变量，也不处理管道或重定向。API 中的 `args` 仍为 JSON 字符串数组。对发布文件，顺序是「默认参数 → 文件路径 → 任务参数」，工作目录是已发布版本根目录，可选择没有可执行位的脚本或 JAR。例如 Python 配置 `python3` 和 `-u` 后选择已发布的 `main.py`；Java 运行发布 JAR 可以配置 `java` 和 `-jar`。对节点本地文件可关闭发布脚本选项，直接填任务参数，如 `-jar app.jar` 或 `index.js`，并指定工作目录。
+
+控制台中，任务和运行时的环境变量都用 `.env` 格式输入，每行一个 `NAME=value`，例如 `APP_ENV=production`。支持 `#` 注释、空值和引号；值包含 `#` 或首尾空格时请加引号。不展开 `$VAR`，也不执行命令。API 中的 `env` 字段仍为 JSON 字符串对象。任务设置覆盖运行时的同名变量，变量只注入该次执行的进程。默认执行方式也支持任务环境变量。这些配置不是密钥库，请勿填写凭据。移除运行时后，仍引用它的任务在执行时会报错。升级时同时更新服务端和 Agent：旧 Agent 仍能运行原有任务，但不会领取需要新执行选项的任务，以免忽略参数或环境变量。
+
+### 回调通知
+
+管理员在「参数配置 → 回调通知」添加 Webhook 名称、地址和可选的自定义请求头 JSON 对象（默认 `{}`），例如 `{"Authorization":"Bearer …","X-API-Key":"…"}`。请求头按配置原样随 JSON POST 发送。出于传输安全考虑，`Host`、`Content-Length`、`Content-Type` 等由 HTTP 客户端管理的头不可配置；请求头值保存在服务端数据库中，管理员 API 可读取，请妥善保护数据库和管理员账号。地址供各工作空间共用，普通用户只能看到名称。有任务编辑权限的用户可在任务中选择一个 Webhook，并勾选事件：
+
+| 事件 | 触发时机 | 回调 `status` |
+| --- | --- | --- |
+| `started` | Agent 领取任务，记录进入运行中；排队不通知 | `running` |
+| `succeeded` | 执行成功 | `succeeded` |
+| `failed` | 执行失败或超时 | `failed` 或 `timeout` |
+
+取消不通知；多节点任务按每条执行记录分别通知。服务端异步向公网 HTTP(S) 地址发送 JSON POST，拒绝内网地址和重定向。请求体包含 `eventId`、`event`、`status`、`workspaceId`、`jobId`、`jobName`、`runId`、`agentId`、`trigger`、`exitCode`、`startedAt`、`finishedAt`，不包含日志或环境变量。接收端返回 2xx 即成功，其他情况最多重试两次（约 5 秒、30 秒后）；重试可能乱序或重复，可用 `eventId` 去重。服务重启不会丢失已入队的通知，移除 Webhook 后，尚未发送的通知将被跳过。投递结果不影响任务状态。
+
 ## API 概览
 
 所有接口位于 `/api/v1`，JSON 字段为 camelCase，时间均为 UTC RFC3339。
-下表中的任务、脚本、发布、运行、节点、总览及 Agent 版本下载接口支持在路径前加 `/workspaces/{id}`；不加前缀时使用默认空间。`/workspaces`、`/health`、参数配置和批量上报接口是全局入口。
+下表中的任务、运行时和 Webhook 选项、脚本、发布、运行、节点、总览及 Agent 版本下载接口支持在路径前加 `/workspaces/{id}`；不加前缀时使用默认空间。`/workspaces`、`/health`、参数配置和批量上报接口是全局入口。
+
+交互式 API 文档可访问服务端 `/doc`；OpenAPI 3.1 JSON 规范由 `/api-docs/openapi.json` 提供，可下载或导入 Apifox、Postman 等工具。规范从 Axum handler 与共享请求/响应类型生成，包含控制台 Cookie 和 Agent Bearer Token 鉴权定义。多工作空间 API 会同时列出默认空间路径及 `/workspaces/{id}` 作用域路径。
 
 | 方法             | 路径                          | 说明                                                         |
 | ---------------- | ----------------------------- | ------------------------------------------------------------ |
@@ -232,7 +260,11 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 | GET              | `/workspaces`                 | 获取授权空间的 `ids`、`defaultId`（无授权时为 `null`）和 `gitRepositories` |
 | GET              | `/dashboard/summary`          | 仪表盘统计                                                   |
 | GET/POST         | `/jobs`                       | 任务列表（可按 `agentId` 匹配候选节点和标签）/ 创建任务        |
-| GET/PATCH/DELETE | `/jobs/{id}`                  | 任务详情 / 更新 / 删除                                       |
+| GET/PATCH/DELETE | `/jobs/{id}`                  | 任务详情 / 更新 / 删除；创建或更新支持 `execution`（`runtimeId`、`args`、`env`）和 `notification`（`webhookId`、`events`），传 `null` 清除相应设置 |
+| GET              | `/execution-runtimes`         | 列出可选运行时（仅 `id` 和 `name`） |
+| GET/PUT          | `/settings/execution-runtimes` | 管理员读取或整体保存运行时数组（`id`、`name`、`program`、`args`、`env`） |
+| GET              | `/webhooks`                   | 列出可选 Webhook（仅 `id` 和 `name`） |
+| GET/PUT          | `/settings/webhooks`          | 管理员读取或整体保存 Webhook 数组（`id`、`name`、`url`、可选 `headers` 字符串映射），新建项省略 `id` |
 | POST             | `/jobs/{id}/trigger`          | 立即手动运行                                                 |
 | GET              | `/jobs/{id}/schedule-preview` | 预览未来最多 10 次计划触发时间（暂停或仅手动任务不返回时间） |
 | GET              | `/jobs/{id}/runs`             | 任务的运行历史（分页，不含日志）                             |
@@ -247,7 +279,7 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 | PUT              | `/settings/retention`         | 管理员保存 `runRetentionDays`、`scriptReleaseRetentionCount`、`agentReleaseRetentionCount`，返回生效配置 |
 | PATCH            | `/agents/{id}`                | 管理员设置 `acceptsTasks`（`true` 恢复，`false` 停止接收新任务） |
 | DELETE           | `/agents/{id}`                | 管理员清理离线节点的记录；仍在线、有未完成执行或有任务绑定时返回 `409` |
-| GET              | `/scripts`                    | 列出脚本和目录，返回 `versionSource`（`git` 或 `snapshot`）及当前目录的 `releasedVersion` 和 `releasedScripts` |
+| GET              | `/scripts`                    | 列出脚本和目录，含 `versionSource`、`releasedVersion`、可直接执行的 `releasedScripts` 和全部 `releasedFiles` |
 | POST             | `/scripts`                    | 新建空脚本，不覆盖同名文件                                   |
 | POST             | `/script-directories`         | 新建目录（上级目录需存在）                                   |
 | GET              | `/scripts/{path}`             | 读取脚本，支持子目录                                         |

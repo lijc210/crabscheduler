@@ -10,7 +10,7 @@ use cs_core::api::{
     DEFAULT_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS,
     MAX_AGENT_BATCH_RESULT_BYTES, MAX_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_WORKSPACES,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -18,6 +18,11 @@ use uuid::Uuid;
 
 const FLUSH_WINDOW: Duration = Duration::from_millis(150);
 type Install = JoinHandle<(String, anyhow::Result<PathBuf>)>;
+
+struct RunningRun {
+    release_commit: Option<String>,
+    stop: watch::Sender<bool>,
+}
 
 struct ReleaseFailure {
     commit: String,
@@ -32,7 +37,7 @@ struct Workspace {
     ready: VecDeque<(String, PathBuf)>,
     failed: VecDeque<ReleaseFailure>,
     installing: Option<Install>,
-    running: HashMap<Uuid, Option<String>>,
+    running: HashMap<Uuid, RunningRun>,
     pending_release: Option<String>,
     results: VecDeque<TaskResultRequest>,
 }
@@ -137,7 +142,7 @@ impl Workspace {
         let protected = self
             .running
             .values()
-            .filter_map(|id| id.as_deref())
+            .filter_map(|run| run.release_commit.as_deref())
             .chain(current)
             .chain(self.pending_release.as_deref())
             .collect();
@@ -286,6 +291,7 @@ async fn main() -> anyhow::Result<()> {
             });
         }
         let request = AgentContactRequest {
+            supports_execution_options: true,
             registration: registration.clone(),
             occupied_slots: Some(running + pending),
             capacity: if periodic && shutdown.is_none() {
@@ -327,6 +333,11 @@ async fn main() -> anyhow::Result<()> {
                             transient = true;
                         }
                     }
+                    for run_id in &reply.cancelled_run_ids {
+                        if let Some(run) = ws.running.get(run_id) {
+                            let _ = run.stop.send(true);
+                        }
+                    }
                     let Some(agent_id) = reply.agent_id else {
                         continue;
                     };
@@ -344,11 +355,16 @@ async fn main() -> anyhow::Result<()> {
                         }
                         leased += 1;
                         running += 1;
+                        let (stop_tx, stop_rx) = watch::channel(false);
                         ws.running.insert(
                             task.run_id,
-                            task.released_script
-                                .as_ref()
-                                .map(|script| script.commit.clone()),
+                            RunningRun {
+                                release_commit: task
+                                    .released_script
+                                    .as_ref()
+                                    .map(|script| script.commit.clone()),
+                                stop: stop_tx,
+                            },
                         );
                         let tx = completed_tx.clone();
                         let release = task.released_script.as_ref().and_then(|script| {
@@ -359,9 +375,14 @@ async fn main() -> anyhow::Result<()> {
                         });
                         let log_capture = response.log_capture;
                         tokio::spawn(async move {
-                            let result =
-                                executor::execute(agent_id, &task, release.as_deref(), log_capture)
-                                    .await;
+                            let result = executor::execute_managed(
+                                agent_id,
+                                &task,
+                                release.as_deref(),
+                                log_capture,
+                                stop_rx,
+                            )
+                            .await;
                             let _ = tx.send((index, result)).await;
                         });
                     }

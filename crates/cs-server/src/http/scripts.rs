@@ -6,12 +6,20 @@ use cs_core::api::{ScriptDetail, ScriptListResponse, ScriptPath, UpdateScriptReq
 use crate::error::ApiError;
 use crate::state::AppState;
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/scripts",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Script tree and publication metadata", body = ScriptListResponse))
+)]
 pub async fn list(State(state): State<AppState>) -> Result<Json<ScriptListResponse>, ApiError> {
     let mut listing = state.scripts.list().await?;
     listing.release_enabled = true;
     listing.version_source = Some(state.script_source);
     if let Some(manifest) = state.store.active_release().await? {
         listing.released_version = Some(manifest.version);
+        listing.released_files = manifest.files.iter().map(|f| f.path.clone()).collect();
         listing.released_scripts = manifest
             .files
             .into_iter()
@@ -22,6 +30,14 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<ScriptListRespon
     Ok(Json(listing))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/scripts",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    request_body = ScriptPath,
+    responses((status = 201, description = "Created empty script", body = ScriptDetail))
+)]
 pub async fn create(
     State(state): State<AppState>,
     Json(request): Json<ScriptPath>,
@@ -30,6 +46,14 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/script-directories",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    request_body = ScriptPath,
+    responses((status = 201, description = "Created script directory", body = ScriptPath))
+)]
 pub async fn create_directory(
     State(state): State<AppState>,
     Json(request): Json<ScriptPath>,
@@ -38,6 +62,14 @@ pub async fn create_directory(
     Ok((StatusCode::CREATED, Json(ScriptPath { name })))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/scripts/{name}",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    params(("name" = String, Path, description = "Script path relative to the scripts directory")),
+    responses((status = 200, description = "Script content", body = ScriptDetail))
+)]
 pub async fn get_one(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -45,6 +77,15 @@ pub async fn get_one(
     Ok(Json(state.scripts.read(&name).await?))
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/scripts/{name}",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    params(("name" = String, Path, description = "Script path relative to the scripts directory")),
+    request_body = UpdateScriptRequest,
+    responses((status = 200, description = "Updated script", body = ScriptDetail))
+)]
 pub async fn update(
     State(state): State<AppState>,
     Path(name): Path<String>,

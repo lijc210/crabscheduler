@@ -11,6 +11,7 @@ mod script_snapshots;
 pub mod scripts;
 pub mod state;
 pub mod store;
+pub mod webhooks;
 pub mod workspaces;
 
 pub use config::Config;

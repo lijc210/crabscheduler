@@ -20,167 +20,157 @@
           {{ error }}
         </v-alert>
 
-        <v-row dense>
-          <v-col cols="12" md="6">
-            <v-text-field
-              v-model="form.name"
-              label="任务名称"
-              placeholder="例如 nightly-report"
-              hide-details="auto"
-            />
-          </v-col>
-          <v-col cols="12" md="6">
-            <v-select v-model="form.executionMode" :items="executionOptions" label="执行方式"
-              :hint="executionHint" persistent-hint />
-          </v-col>
-          <v-col cols="12" md="6">
-            <v-select v-model="form.targetMode" :items="targetOptions" label="选择候选节点的方式" hide-details="auto" />
-          </v-col>
-          <v-col v-if="form.targetMode !== 'labels'" cols="12" md="6">
-            <v-autocomplete
-              v-model="form.agentIds"
-              :items="agentOptions"
-              :loading="agentsLoading"
-              :disabled="agentsLoading"
-              multiple
-              chips
-              closable-chips
-              item-title="title"
-              item-value="value"
-              label="候选执行节点"
-              :hint="form.executionMode === 'all' && form.targetMode === 'nodes' ? '至少选择一个节点' : '留空则不限制节点名单'"
-              persistent-hint
-              no-data-text="还没有注册的执行节点"
-            />
-            <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
-          </v-col>
-          <v-col v-if="form.targetMode !== 'nodes'" cols="12" md="6">
-            <v-autocomplete v-model="form.labelIds" :items="labelOptions" :loading="agentsLoading"
-              :disabled="agentsLoading" multiple chips closable-chips label="任务匹配标签"
-              hint="节点必须匹配所有所选标签" persistent-hint no-data-text="节点尚未上报任务匹配标签" />
-            <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
-          </v-col>
+        <v-tabs v-model="activeTab" color="primary" grow class="mb-3">
+          <v-tab value="basic">基本</v-tab>
+          <v-tab value="execution">执行节点</v-tab>
+          <v-tab value="notifications">回调通知</v-tab>
+        </v-tabs>
 
-          <v-col cols="12">
-            <v-text-field v-model="form.description" label="描述（可选）" hide-details="auto" />
-          </v-col>
+        <v-window v-model="activeTab" :touch="false">
+          <v-window-item value="basic">
+            <v-row dense>
+              <v-col cols="12">
+                <v-text-field v-model="form.name" label="任务名称" placeholder="例如 nightly-report" hide-details="auto" />
+              </v-col>
+              <v-col cols="12">
+                <v-text-field v-model="form.description" label="描述（可选）" hide-details="auto" />
+              </v-col>
+              <v-col cols="12">
+                <v-switch v-model="form.resident" color="primary" label="常驻任务" density="compact" hide-details />
+                <div v-if="form.resident" class="text-caption text-medium-emphasis">
+                  Agent 会持续运行此任务；异常退出后自动退避重启，正常退出后停止。禁用任务会停止进程。
+                </div>
+              </v-col>
+              <v-col v-if="!form.resident" cols="12" md="6">
+                <v-select v-model="form.scheduleKind" :items="scheduleOptions" item-title="title" item-value="value"
+                  label="调度方式" hide-details="auto" />
+              </v-col>
+              <v-col v-if="!form.resident && form.scheduleKind === 'cron'" cols="12">
+                <div class="text-body-2 font-weight-medium mb-2">Cron 表达式（UTC）</div>
+                <template v-if="legacyCronExpr">
+                  <div class="text-caption text-medium-emphasis mb-2">
+                    当前任务使用非六段语法，保存时将保留 <code>{{ legacyCronExpr }}</code>。
+                  </div>
+                  <v-btn size="small" variant="tonal" @click="legacyCronExpr = ''">改为六段</v-btn>
+                </template>
+                <template v-else>
+                  <v-row dense>
+                    <v-col v-for="(field, index) in cronFields" :key="field.label" cols="4" sm="2">
+                      <v-text-field v-model="form.cronParts[index]" :label="field.label"
+                        :placeholder="field.placeholder" class="mono" hide-details />
+                    </v-col>
+                  </v-row>
+                  <div class="text-caption text-medium-emphasis mt-2">
+                    <code>*</code> 表示任意值；星期为 1–7（周日到周六）。例如 <code>0 */5 * * * *</code> 表示每 5 分钟触发。
+                  </div>
+                </template>
+              </v-col>
+              <v-col v-else-if="!form.resident && form.scheduleKind === 'interval'" cols="12">
+                <v-text-field v-model="form.intervalExpr" label="间隔" hint="例如 30s、5m、2h、1d"
+                  placeholder="5m" persistent-hint />
+              </v-col>
+              <v-col v-if="!form.resident" cols="6">
+                <v-text-field v-model="form.maxConcurrency" type="number" min="1"
+                  label="最大并发批次" hint="一次触发算一个批次" hide-details="auto" />
+              </v-col>
+              <v-col v-if="!form.resident" cols="6">
+                <v-text-field v-model="form.timeoutSecs" type="number" min="1" label="超时（秒）" hide-details="auto" />
+              </v-col>
+              <v-col cols="12">
+                <v-switch v-model="form.enabled" color="primary" label="启用任务" density="compact" hide-details />
+              </v-col>
+            </v-row>
+          </v-window-item>
 
-          <v-col cols="12">
-            <v-switch v-model="managedScript" color="primary" hide-details
-              label="执行已发布的脚本版本" @update:model-value="selectedScript = null" />
-            <div v-if="managedScript && !scriptsLoading && !scriptsError" class="text-body-2 mb-2">
-              <template v-if="releasedVersion">
-                当前发布版本：<code :title="releasedVersion.id">{{ releasedVersion.id.slice(0, 12) }}</code>
-                <span v-if="releasedVersion.summary" class="text-medium-emphasis"> · {{ releasedVersion.summary }}</span>
-              </template>
-              <template v-else>当前发布版本：{{ releasedVersion === null ? '尚未发布' : '无法获取' }}</template>
-            </div>
-            <ScriptPathPicker
-              :key="`${open}:${managedScript}`"
-              v-model="selectedScript"
-              :paths="scriptPaths"
-              :loading="scriptsLoading"
-              :hint="scriptHint"
-              :empty-text="managedScript ? '还没有可执行的已发布脚本' : '脚本目录中还没有脚本'"
-            />
-            <div v-if="scriptsError" class="text-caption text-error mt-1">{{ scriptsError }}</div>
-            <div
-              v-else-if="!scriptsLoading && !scriptPaths.length && (managedScript || !(isEditing && legacyCommand))"
-              class="text-caption text-medium-emphasis mt-1"
-            >
-              {{ managedScript ? '当前没有已发布脚本，请先到' : '脚本目录中还没有脚本，请先到' }}
-              <router-link to="/scripts" class="text-primary">脚本管理</router-link>
-              {{ managedScript ? '发布版本。' : '创建。' }}
-            </div>
-          </v-col>
+          <v-window-item value="execution">
+            <v-row dense>
+              <v-col cols="12" md="6">
+                <v-select v-model="form.executionMode" :items="executionOptions" label="执行方式"
+                  :hint="executionHint" persistent-hint />
+              </v-col>
+              <v-col cols="12" md="6">
+                <v-select v-model="form.targetMode" :items="targetOptions" label="选择候选节点的方式" hide-details="auto" />
+              </v-col>
+              <v-col v-if="form.targetMode !== 'labels'" cols="12">
+                <v-autocomplete v-model="form.agentIds" :items="agentOptions" :loading="agentsLoading"
+                  :disabled="agentsLoading" multiple chips closable-chips item-title="title" item-value="value"
+                  label="候选执行节点"
+                  :hint="form.executionMode === 'all' && form.targetMode === 'nodes' ? '至少选择一个节点' : '留空则不限制节点名单'"
+                  persistent-hint no-data-text="还没有注册的执行节点" />
+                <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
+              </v-col>
+              <v-col v-if="form.targetMode !== 'nodes'" cols="12">
+                <v-autocomplete v-model="form.labelIds" :items="labelOptions" :loading="agentsLoading"
+                  :disabled="agentsLoading" multiple chips closable-chips label="任务匹配标签"
+                  hint="节点必须匹配所有所选标签" persistent-hint no-data-text="节点尚未上报任务匹配标签" />
+                <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
+              </v-col>
+              <v-col cols="12" md="6">
+                <v-select v-model="runtimeId" :items="runtimeOptions" :loading="runtimesLoading" label="运行时"
+                  :error-messages="runtimesError ? [runtimesError] : []"
+                  hint="Agent 不检查安装情况；找不到可执行文件时，本次执行失败。" persistent-hint />
+              </v-col>
+              <v-col v-if="runtimeId" cols="12" md="6">
+                <v-textarea v-model="executionArgs" label="任务参数" rows="2" auto-grow
+                  :placeholder='managedScript ? `--verbose "my report"` : `-jar "my app.jar"`'
+                  :hint="managedScript ? '在默认参数与发布文件路径后追加。用空格分隔，含空格的参数请加引号。' : '在默认参数后追加。用空格分隔，含空格的参数请加引号。'"
+                  persistent-hint />
+              </v-col>
+              <v-col cols="12">
+                <v-textarea v-model="executionEnv" label="任务环境变量（.env 格式，可选）" rows="2" auto-grow
+                  :placeholder="'APP_ENV=production\nLOG_LEVEL=debug'"
+                  hint="每行一个 NAME=value，同名时覆盖运行时配置。请勿填写密钥。" persistent-hint />
+              </v-col>
+              <v-col cols="12">
+                <v-switch v-model="managedScript" color="primary" hide-details label="执行已发布的脚本版本"
+                  @update:model-value="selectedScript = null" />
+                <template v-if="managedScript || !runtimeId">
+                  <div v-if="managedScript && !scriptsLoading && !scriptsError" class="text-body-2 mb-2">
+                    <template v-if="releasedVersion">
+                      当前发布版本：<code :title="releasedVersion.id">{{ releasedVersion.id.slice(0, 12) }}</code>
+                      <span v-if="releasedVersion.summary" class="text-medium-emphasis"> · {{ releasedVersion.summary }}</span>
+                    </template>
+                    <template v-else>当前发布版本：{{ releasedVersion === null ? '尚未发布' : '无法获取' }}</template>
+                  </div>
+                  <ScriptPathPicker :key="`${open}:${managedScript}`" v-model="selectedScript" :paths="scriptPaths"
+                    :loading="scriptsLoading" :hint="scriptHint"
+                    :empty-text="managedScript ? '还没有符合条件的已发布文件' : '脚本目录中还没有脚本'" />
+                  <div v-if="scriptsError" class="text-caption text-error mt-1">{{ scriptsError }}</div>
+                  <div v-else-if="!scriptsLoading && !scriptPaths.length && (managedScript || !(isEditing && legacyCommand))"
+                    class="text-caption text-medium-emphasis mt-1">
+                    {{ managedScript ? '当前没有已发布脚本，请先到' : '脚本目录中还没有脚本，请先到' }}
+                    <router-link to="/scripts" class="text-primary">脚本管理</router-link>
+                    {{ managedScript ? '发布版本。' : '创建。' }}
+                  </div>
+                </template>
+              </v-col>
+              <v-col v-if="!managedScript" cols="12">
+                <v-text-field v-model="form.workingDir" label="工作目录（可选）" placeholder="/srv/app" hide-details="auto" />
+              </v-col>
+            </v-row>
+          </v-window-item>
 
-          <v-col v-if="!managedScript" cols="12" md="6">
-            <v-text-field
-              v-model="form.workingDir"
-              label="工作目录（可选）"
-              placeholder="/srv/app"
-              hide-details="auto"
-            />
-          </v-col>
-
-          <v-col cols="12" md="6">
-            <v-select
-              v-model="form.scheduleKind"
-              :items="scheduleOptions"
-              item-title="title"
-              item-value="value"
-              label="调度方式"
-              hide-details="auto"
-            />
-          </v-col>
-
-          <v-col v-if="form.scheduleKind === 'cron'" cols="12">
-            <div class="text-body-2 font-weight-medium mb-2">Cron 表达式（UTC）</div>
-            <template v-if="legacyCronExpr">
-              <div class="text-caption text-medium-emphasis mb-2">
-                当前任务使用非六段语法，保存时将保留 <code>{{ legacyCronExpr }}</code>。
-              </div>
-              <v-btn size="small" variant="tonal" @click="legacyCronExpr = ''">改为六段</v-btn>
-            </template>
-            <template v-else>
-              <v-row dense>
-                <v-col v-for="(field, index) in cronFields" :key="field.label" cols="4" sm="2">
-                  <v-text-field
-                    v-model="form.cronParts[index]"
-                    :label="field.label"
-                    :placeholder="field.placeholder"
-                    class="mono"
-                    hide-details
-                  />
-                </v-col>
-              </v-row>
-              <div class="text-caption text-medium-emphasis mt-2">
-                <code>*</code> 表示任意值；星期为 1–7（周日到周六）。
-                例如 <code>0 */5 * * * *</code> 表示每 5 分钟触发。
-              </div>
-            </template>
-          </v-col>
-
-          <v-col v-else-if="form.scheduleKind === 'interval'" cols="12">
-            <v-text-field
-              v-model="form.intervalExpr"
-              label="间隔"
-              hint="例如 30s、5m、2h、1d"
-              placeholder="5m"
-              persistent-hint
-            />
-          </v-col>
-
-          <v-col cols="6" md="3">
-            <v-text-field
-              v-model="form.maxConcurrency"
-              type="number"
-              min="1"
-              label="最大并发批次"
-              hint="一次触发算一个批次"
-              hide-details="auto"
-            />
-          </v-col>
-          <v-col cols="6" md="3">
-            <v-text-field
-              v-model="form.timeoutSecs"
-              type="number"
-              min="1"
-              label="超时（秒）"
-              hide-details="auto"
-            />
-          </v-col>
-
-          <v-col cols="12">
-            <v-switch
-              v-model="form.enabled"
-              color="primary"
-              label="启用任务"
-              density="compact"
-              hide-details
-            />
-          </v-col>
-        </v-row>
+          <v-window-item value="notifications">
+            <v-row dense>
+              <v-col cols="12">
+                <v-select v-model="webhookId" :items="webhookOptions" label="回调通知" :loading="webhooksLoading"
+                  :disabled="webhooksLoading || !!webhooksError" :error-messages="webhooksError" hide-details="auto" />
+              </v-col>
+              <v-col v-if="webhookId" cols="12">
+                <v-select v-model="notificationEvents" :items="notificationOptions" label="通知事件"
+                  multiple chips :disabled="webhooksLoading || !!webhooksError" hide-details="auto" />
+                <div class="text-caption text-medium-emphasis mt-2">失败通知包含执行失败和超时；手动取消不会通知。</div>
+              </v-col>
+              <v-col v-if="!webhooksLoading && !webhooksError && !webhooks.length" cols="12">
+                <div class="text-body-2 text-medium-emphasis">
+                  尚未配置可用的 Webhook。请先到
+                  <router-link to="/settings" class="text-primary">参数配置 → 回调通知</router-link>
+                  添加通知地址。
+                </div>
+              </v-col>
+            </v-row>
+          </v-window-item>
+        </v-window>
       </v-card-text>
 
       <v-card-actions class="px-6 pb-5">
@@ -199,8 +189,11 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 
 import { agentsApi, jobsApi, scriptsApi } from '@/api'
+import { executionRuntimesApi } from '@/api/executionRuntimes'
+import { webhooksApi } from '@/api/webhooks'
 import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
-import type { Agent, GitVersion, JobExecutionMode, JobView, ScheduleKind, ScriptSummary } from '@/types'
+import type { Agent, ExecutionRuntimeOption, GitVersion, JobExecution, JobExecutionMode, JobView, NotificationEvent, ScheduleKind, ScriptSummary, WebhookOption } from '@/types'
+import { formatArgs, formatEnv, parseArgs, parseEnv } from '@/utils/executionOptions'
 
 const { xs } = useDisplay()
 
@@ -223,6 +216,7 @@ interface JobFormState {
   targetMode: 'nodes' | 'labels' | 'both'
   executionMode: JobExecutionMode
   scheduleKind: ScheduleKind
+  resident: boolean
   cronParts: string[]
   intervalExpr: string
   maxConcurrency: string
@@ -250,6 +244,7 @@ function emptyForm(): JobFormState {
     targetMode: 'nodes',
     executionMode: 'random_one',
     scheduleKind: 'interval',
+    resident: false,
     cronParts: [...defaultCron],
     intervalExpr: '5m',
     maxConcurrency: '1',
@@ -259,7 +254,11 @@ function emptyForm(): JobFormState {
 }
 
 const form = reactive<JobFormState>(emptyForm())
+watch(() => form.resident, (resident) => {
+  if (!resident && form.scheduleKind === 'manual') form.scheduleKind = 'interval'
+})
 const saving = ref(false)
+const activeTab = ref('basic')
 const error = ref<string | null>(null)
 const legacyCronExpr = ref('')
 
@@ -274,6 +273,61 @@ const legacyCommand = ref('')
 const managedScript = ref(false)
 const releasedVersion = ref<GitVersion | null>()
 const releasedScripts = ref<string[]>([])
+const releasedFiles = ref<string[]>([])
+const runtimeId = ref('')
+const executionArgs = ref('')
+const executionEnv = ref('')
+const runtimes = ref<ExecutionRuntimeOption[]>([])
+const runtimesLoading = ref(false)
+const runtimesError = ref('')
+const webhookId = ref('')
+const notificationEvents = ref<NotificationEvent[]>([])
+const webhooks = ref<WebhookOption[]>([])
+const webhooksLoading = ref(false)
+const webhooksError = ref('')
+const notificationOptions = [
+  { title: '任务开始', value: 'started' },
+  { title: '执行成功', value: 'succeeded' },
+  { title: '执行失败（含超时）', value: 'failed' },
+]
+const webhookOptions = computed(() => [
+  { title: '不发送通知', value: '' },
+  ...webhooks.value.map(hook => ({ title: hook.name, value: hook.id })),
+  ...(webhookId.value && !webhooks.value.some(hook => hook.id === webhookId.value)
+    ? [{ title: webhooksLoading.value || webhooksError.value ? '已配置的 Webhook' : '已移除的 Webhook', value: webhookId.value }] : []),
+])
+
+async function loadWebhooks() {
+  webhooksLoading.value = true
+  webhooksError.value = ''
+  webhooks.value = []
+  try {
+    webhooks.value = await webhooksApi.options()
+  } catch {
+    webhooksError.value = '无法加载 Webhook，保存不会修改原有通知配置。'
+  } finally {
+    webhooksLoading.value = false
+  }
+}
+const runtimeOptions = computed(() => [
+  { title: '默认（Shell／直接执行发布脚本）', value: '' },
+  ...runtimes.value.map(runtime => ({ title: runtime.name, value: runtime.id })),
+  ...(runtimeId.value && !runtimes.value.some(runtime => runtime.id === runtimeId.value)
+    ? [{ title: `${runtimeId.value}（未找到）`, value: runtimeId.value }] : []),
+])
+
+async function loadRuntimes() {
+  runtimesLoading.value = true
+  runtimesError.value = ''
+  try {
+    runtimes.value = await executionRuntimesApi.options()
+  } catch (err) {
+    runtimes.value = []
+    runtimesError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    runtimesLoading.value = false
+  }
+}
 
 const agents = ref<Agent[]>([])
 const agentsLoading = ref(false)
@@ -333,7 +387,7 @@ async function loadAgents(): Promise<void> {
 }
 
 const scriptPaths = computed(() => {
-  const paths = managedScript.value ? [...releasedScripts.value] : scripts.value.map((script) => script.name)
+  const paths = managedScript.value ? [...(runtimeId.value ? releasedFiles.value : releasedScripts.value)] : scripts.value.map((script) => script.name)
   const existing = props.job?.scriptPath
   if (managedScript.value && existing && !paths.includes(existing)) paths.push(existing)
   return paths
@@ -373,6 +427,7 @@ async function loadScripts(job?: JobView | null): Promise<void> {
     scriptsDir.value = data.dir
     releasedVersion.value = data.releasedVersion
     releasedScripts.value = data.releasedScripts ?? []
+    releasedFiles.value = data.releasedFiles ?? releasedScripts.value
     if (job?.command && !job.scriptPath) {
       const command = job.command.trim()
       selectedScript.value = data.items.find((script) =>
@@ -408,11 +463,18 @@ watch(
   (visible) => {
     if (!visible) return
     error.value = null
+    activeTab.value = 'basic'
     const job = props.job
     selectedScript.value = job?.scriptPath ?? null
     managedScript.value = !job || Boolean(job.scriptPath)
     releasedVersion.value = undefined
     releasedScripts.value = []
+    releasedFiles.value = []
+    runtimeId.value = job?.execution?.runtimeId ?? ''
+    executionArgs.value = formatArgs(job?.execution?.args)
+    executionEnv.value = formatEnv(job?.execution?.env)
+    webhookId.value = job?.notification?.webhookId ?? ''
+    notificationEvents.value = [...(job?.notification?.events ?? [])]
     legacyCommand.value = job?.command ?? ''
     legacyCronExpr.value = ''
     const defaults = emptyForm()
@@ -437,6 +499,7 @@ watch(
             targetMode: Object.keys(job.labels).length ? (job.agentIds.length ? 'both' : 'labels') : 'nodes',
             executionMode: job.executionMode,
             scheduleKind: job.scheduleKind,
+            resident: job.resident,
             maxConcurrency: String(job.maxConcurrency),
             timeoutSecs: String(job.timeoutSecs),
             enabled: job.enabled,
@@ -445,6 +508,8 @@ watch(
     )
     void loadScripts(job)
     void loadAgents()
+    void loadRuntimes()
+    void loadWebhooks()
   },
   { immediate: true },
 )
@@ -464,7 +529,7 @@ async function submit() {
   }
 
   const scriptPath = managedScript.value ? selectedScript.value : null
-  const command = managedScript.value ? '' : selectedScript.value
+  const command = managedScript.value || runtimeId.value ? '' : selectedScript.value
     ? scriptCommand(selectedScript.value)
     : isEditing.value
       ? legacyCommand.value.trim()
@@ -473,8 +538,24 @@ async function submit() {
     error.value = '请选择已发布的脚本'
     return
   }
-  if (!managedScript.value && !command) {
+  if (!managedScript.value && !runtimeId.value && !command) {
     error.value = selectedScript.value ? '脚本路径包含 Windows 命令不支持的字符' : '请选择要执行的脚本'
+    return
+  }
+  if (managedScript.value && !runtimeId.value && scriptPath && !releasedScripts.value.includes(scriptPath)
+    && (props.job?.scriptPath !== scriptPath || props.job.execution?.runtimeId)) {
+    error.value = '该发布文件需要指定运行时，或选择可直接执行的脚本。'
+    return
+  }
+
+  let execution: JobExecution | null
+  try {
+    const env = parseEnv(executionEnv.value)
+    execution = runtimeId.value || Object.keys(env).length
+      ? { runtimeId: runtimeId.value || null, args: runtimeId.value ? parseArgs(executionArgs.value) : [], env }
+      : null
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
     return
   }
 
@@ -493,27 +574,27 @@ async function submit() {
     return
   }
 
-  const maxConcurrency = Number(form.maxConcurrency)
+  const maxConcurrency = form.resident ? 1 : Number(form.maxConcurrency)
   if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
     error.value = '最大并发必须是正整数'
     return
   }
 
   const timeoutSecs = Number(form.timeoutSecs)
-  if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1) {
+  if (!form.resident && (!Number.isInteger(timeoutSecs) || timeoutSecs < 1)) {
     error.value = '超时时间必须是正整数'
     return
   }
 
   let scheduleExpr = ''
-  if (form.scheduleKind === 'cron') {
+  if (!form.resident && form.scheduleKind === 'cron') {
     const parts = form.cronParts.map((part) => part.trim())
     if (!legacyCronExpr.value && parts.some((part) => !part || /\s/.test(part))) {
       error.value = '请填写 Cron 的全部六段，每段内不能包含空格'
       return
     }
     scheduleExpr = legacyCronExpr.value || parts.join(' ')
-  } else if (form.scheduleKind === 'interval') {
+  } else if (!form.resident && form.scheduleKind === 'interval') {
     scheduleExpr = form.intervalExpr.trim()
     if (!scheduleExpr) {
       error.value = '请填写调度间隔'
@@ -521,16 +602,25 @@ async function submit() {
     }
   }
 
+  if (webhookId.value && !notificationEvents.value.length && !webhooksError.value && !webhooksLoading.value) {
+    error.value = '请选择至少一个通知事件，或关闭回调通知'
+    return
+  }
+
   const payload = {
     name,
     description: form.description.trim(),
     command: command ?? '',
+    execution,
+    notification: webhooksError.value || webhooksLoading.value ? undefined : webhookId.value
+      ? { webhookId: webhookId.value, events: notificationEvents.value } : null,
     scriptPath,
     workingDir: managedScript.value ? '' : form.workingDir.trim(),
     agentIds,
     executionMode: form.executionMode,
-    scheduleKind: form.scheduleKind,
-    scheduleExpr,
+    scheduleKind: form.resident ? 'manual' : form.scheduleKind,
+    scheduleExpr: form.resident ? '' : scheduleExpr,
+    resident: form.resident,
     enabled: form.enabled,
     maxConcurrency,
     timeoutSecs,

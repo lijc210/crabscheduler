@@ -10,7 +10,7 @@ use uuid::Uuid;
 pub type Labels = BTreeMap<String, String>;
 
 /// How a job decides when it should run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleKind {
     /// Standard cron expression. 5 fields (minute granularity) or 6 fields
@@ -52,7 +52,7 @@ impl FromStr for ScheduleKind {
 }
 
 /// Lifecycle of a single job execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     /// Waiting in the queue for an agent to pick it up.
@@ -111,7 +111,7 @@ impl FromStr for RunStatus {
 }
 
 /// What caused a run to be created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerKind {
     Schedule,
@@ -146,7 +146,7 @@ impl FromStr for TriggerKind {
 }
 
 /// Presence of an executor node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
     Online,
@@ -180,7 +180,7 @@ impl FromStr for AgentStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobExecutionMode {
     #[default]
@@ -212,8 +212,18 @@ impl std::str::FromStr for JobExecutionMode {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobExecution {
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Labels,
+}
+
 /// A scheduled unit of work owned by the control plane.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: Uuid,
@@ -221,6 +231,10 @@ pub struct Job {
     pub description: String,
     /// Shell command executed by the agent.
     pub command: String,
+    #[serde(default)]
+    pub execution: Option<JobExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<JobNotification>,
     #[serde(default)]
     pub script_path: Option<String>,
     pub working_dir: Option<String>,
@@ -232,6 +246,11 @@ pub struct Job {
     pub schedule_kind: ScheduleKind,
     pub schedule_expr: String,
     pub enabled: bool,
+    /// Keep one long-running execution alive and restart it after failures.
+    #[serde(default)]
+    pub resident: bool,
+    #[serde(skip)]
+    pub resident_stopped: bool,
     /// Maximum number of trigger batches with queued or running executions.
     pub max_concurrency: i64,
     pub timeout_secs: i64,
@@ -241,8 +260,23 @@ pub struct Job {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationEvent {
+    Started,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobNotification {
+    pub webhook_id: Uuid,
+    pub events: Vec<NotificationEvent>,
+}
+
 /// One execution of a [`Job`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobRun {
     pub id: Uuid,
@@ -270,7 +304,7 @@ pub struct JobRun {
 }
 
 /// A registered executor node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Agent {
     pub id: Uuid,

@@ -19,6 +19,14 @@ use crate::state::AppState;
 use crate::workspaces::Workspaces;
 
 /// Register (or re-register) an executor node.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/register",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = AgentRegisterRequest,
+    responses((status = 200, description = "Registered agent", body = AgentRegisterResponse), (status = 401, description = "Invalid agent token"))
+)]
 pub async fn register(
     State(state): State<AppState>,
     Json(request): Json<AgentRegisterRequest>,
@@ -48,6 +56,14 @@ async fn register_node(
 }
 
 /// Explicit heartbeat for long-running agents.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/heartbeat",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = HeartbeatRequest,
+    responses((status = 204, description = "Heartbeat accepted; poll interval is returned in a response header"), (status = 200, description = "Heartbeat accepted with a pending release", body = HeartbeatResponse))
+)]
 pub async fn heartbeat(
     State(state): State<AppState>,
     Json(request): Json<HeartbeatRequest>,
@@ -104,12 +120,20 @@ fn valid_report(report: AgentReleaseReport) -> AgentReleaseReport {
 }
 
 /// Heartbeat and lease work in one round trip.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/poll",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = PollRequest,
+    responses((status = 200, description = "Leased tasks and release state", body = PollResponse), (status = 401, description = "Invalid agent token"))
+)]
 pub async fn poll(
     State(state): State<AppState>,
     Json(request): Json<PollRequest>,
 ) -> Result<Response, ApiError> {
     let capacity = request.capacity.clamp(1, 64);
-    let poll = poll_node(&state, request, capacity, false).await?;
+    let poll = poll_node(&state, request, capacity, false, false).await?;
     Ok(with_poll_interval(&state, Json(poll).into_response()))
 }
 
@@ -118,6 +142,7 @@ async fn poll_node(
     request: PollRequest,
     capacity: i64,
     reports_runs: bool,
+    supports_execution_options: bool,
 ) -> Result<PollResponse, ApiError> {
     let agent = state.store.get_agent(request.agent_id).await?;
     let can_take_tasks = capacity > 0 && agent.accepts_tasks;
@@ -153,10 +178,32 @@ async fn poll_node(
         (None, None)
     };
     let tasks = if can_take_tasks {
-        state
+        let runtimes = if supports_execution_options {
+            state.primary_store.execution_runtimes().await?
+        } else {
+            Vec::new()
+        };
+        let mut tasks = state
             .store
-            .lease_runs(agent.id, &agent.labels, capacity, reports_runs, ready)
-            .await?
+            .lease_runs(
+                agent.id,
+                &agent.labels,
+                capacity,
+                reports_runs,
+                ready,
+                supports_execution_options,
+            )
+            .await?;
+        for task in &mut tasks {
+            if let Some(id) = task
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.runtime_id.as_ref())
+            {
+                task.runtime = runtimes.iter().find(|runtime| runtime.id == *id).cloned();
+            }
+        }
+        tasks
     } else {
         Vec::new()
     };
@@ -182,6 +229,14 @@ pub struct BatchState {
     pub states: Arc<Workspaces>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/contact",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = AgentContactRequest,
+    responses((status = 200, description = "Workspace-specific poll results and receipts", body = AgentContactResponse), (status = 400, description = "Invalid batch request"))
+)]
 pub async fn contact(
     State(batch): State<BatchState>,
     Json(request): Json<AgentContactRequest>,
@@ -238,11 +293,19 @@ pub async fn contact(
                 current_release: None,
             },
             results: Vec::new(),
+            cancelled_run_ids: Vec::new(),
             error: None,
         };
         if let Some(state) = batch.states.get(&reply.workspace_id) {
-            if let Err(err) =
-                contact_workspace(state, &request.registration, entry, &mut reply, capacity).await
+            if let Err(err) = contact_workspace(
+                state,
+                &request.registration,
+                entry,
+                &mut reply,
+                capacity,
+                request.supports_execution_options,
+            )
+            .await
             {
                 reply.error = Some(err.message().to_owned());
             }
@@ -277,6 +340,7 @@ async fn contact_workspace(
     entry: WorkspaceContact,
     reply: &mut WorkspaceContactResponse,
     capacity: usize,
+    supports_execution_options: bool,
 ) -> Result<(), ApiError> {
     if entry
         .active_run_ids
@@ -308,6 +372,7 @@ async fn contact_workspace(
     };
     reply.agent_id = Some(agent_id);
     if let Some(run_ids) = &entry.active_run_ids {
+        reply.cancelled_run_ids = state.store.cancelled_run_ids(agent_id, run_ids).await?;
         state.store.renew_runs(agent_id, run_ids).await?;
     }
     for result in entry.results {
@@ -342,12 +407,21 @@ async fn contact_workspace(
         },
         capacity as i64,
         entry.active_run_ids.is_some(),
+        supports_execution_options,
     )
     .await?;
     Ok(())
 }
 
 /// Store the outcome of a leased run.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/runs/result",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = TaskResultRequest,
+    responses((status = 204, description = "Run result accepted"), (status = 400, description = "Invalid result status"))
+)]
 pub async fn submit_result(
     State(state): State<AppState>,
     Json(request): Json<TaskResultRequest>,
