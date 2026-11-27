@@ -107,6 +107,14 @@ Compose 默认启动 Server（含 Web 界面）和一个 Agent。任务在 Agent
 `agent-data` 保存 Agent 的脚本缓存。Compose 不会导入宿主机已有的数据库或脚本。
 请备份 `server-data` 和 `scripts`，停机保留数据时使用 `docker compose down`，不要加 `-v`。
 
+GitHub Release 发布后，CI 会自动构建并推送 Server 与 Agent 的多架构镜像（`linux/amd64`、`linux/arm64`）到
+GitHub Packages / GHCR：`ghcr.io/lijc210/crabscheduler-server`、`ghcr.io/lijc210/crabscheduler-agent`，
+以及同时运行 Server 和 Agent 的组合镜像 `ghcr.io/lijc210/crabscheduler`。
+稳定版本会生成完整版本号、`major.minor` 和 `latest` 标签（例如 `v1.2.3` 会生成 `1.2.3`、`1.2`、`latest`）；
+预发布版本只生成对应的预发布版本标签。
+组合镜像使用 `CS_*` 环境变量配置两项服务；Agent 默认通过 `http://127.0.0.1:8080` 连接同容器内的 Server。
+独立的 Server、Agent 镜像及现有 Compose 配置仍可分别部署。
+
 ### 本地开发
 
 环境要求：Rust stable、Node.js ≥ 20。
@@ -245,7 +253,7 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 ## API 概览
 
 所有接口位于 `/api/v1`，JSON 字段为 camelCase，时间均为 UTC RFC3339。
-下表中的任务、运行时和 Webhook 选项、脚本、发布、运行、节点、总览及 Agent 版本下载接口支持在路径前加 `/workspaces/{id}`；不加前缀时使用默认空间。`/workspaces`、`/health`、参数配置和批量上报接口是全局入口。
+下表中的任务、工作流、工作流记录、运行时和 Webhook 选项、脚本、发布、运行、节点、总览及 Agent 版本下载接口支持在路径前加 `/workspaces/{id}`；不加前缀时使用默认空间。`/workspaces`、`/health`、参数配置和批量上报接口是全局入口。
 
 交互式 API 文档可访问服务端 `/doc`；OpenAPI 3.1 JSON 规范由 `/api-docs/openapi.json` 提供，可下载或导入 Apifox、Postman 等工具。规范从 Axum handler 与共享请求/响应类型生成，包含控制台 Cookie 和 Agent Bearer Token 鉴权定义。多工作空间 API 会同时列出默认空间路径及 `/workspaces/{id}` 作用域路径。
 
@@ -268,6 +276,11 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 | POST             | `/jobs/{id}/trigger`          | 立即手动运行                                                 |
 | GET              | `/jobs/{id}/schedule-preview` | 预览未来最多 10 次计划触发时间（暂停或仅手动任务不返回时间） |
 | GET              | `/jobs/{id}/runs`             | 任务的运行历史（分页，不含日志）                             |
+| GET/POST         | `/workflows`                  | 工作流列表 / 创建（`name`、`scheduleKind`、`scheduleExpr`、按顺序排列的 `stepJobIds`） |
+| GET/PUT/DELETE   | `/workflows/{id}`             | 工作流详情 / 更新 / 删除；运行中的工作流不可修改或删除       |
+| POST             | `/workflows/{id}/trigger`     | 手动触发一次工作流，返回 `workflowRunId`                     |
+| GET              | `/workflow-runs`              | 工作流执行记录（分页，步骤状态摘要）                         |
+| GET              | `/workflow-runs/{id}`         | 工作流运行详情和步骤执行记录                                 |
 | GET              | `/runs`                       | 工作空间运行记录（支持 `jobId`、`agentId`、`status` 过滤，不含日志） |
 | GET              | `/runs/{id}`                  | 运行详情（`output` 为 stdout 或历史输出，`stderr` 为标准错误，`error` 为执行错误） |
 | GET              | `/agents`                     | 执行节点列表，含在线状态、接收任务设置、启动容量 `capacity`、容量覆盖 `capacityOverride`、脚本版本和当前空间执行中数量 `runningCount` |
@@ -297,6 +310,8 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 新建任务可按节点或按任务匹配标签选择候选节点（标签由 `CS_AGENT_LABELS` 上报）。多个标签需全部匹配。随机执行在触发时从在线且接收任务的候选节点中选一个；全部执行为触发时每个匹配的已注册节点生成一条记录，离线或停止接收的节点恢复后可领取。最大并发按批次计算，每次触发算一个批次，批次内还有排队或运行中的记录就占用一个名额。
 
 任务接口使用 `agentIds`（节点 UUID 数组）和 `labels`（键值对象）限制候选节点，传空数组或空对象可解除相应限制；两项同时设置时须同时满足。`executionMode` 可设为 `random_one` 或 `all`；`all` 要求至少一个节点或标签。新建时 API 省略 `executionMode` 保留兼容行为 `first_available`（由符合条件的节点领取一次），更新时省略则保留原值。手动触发响应的 `runIds` 包含本批次全部执行记录，`runId` 仍指向其中第一条。分配到指定节点的排队记录通过 `targetAgentId` 标识目标。
+
+工作流按 `stepJobIds` 的顺序串行执行，只有前一步成功后才会排入下一步；失败会将剩余步骤标记为跳过。工作流步骤任务不会单独进入任务调度或普通任务记录列表，也不能通过单任务接口触发。步骤必须是普通单节点执行任务，不能是常驻任务或 `executionMode: all`。每个任务最多属于一个工作流；删除工作流后任务恢复为普通任务，其原有调度设置会保留。
 
 控制台接口使用登录 Cookie。未授权的空间返回 `404`；只读用户尝试写入授权空间时返回 `403`。不带空间前缀的兼容接口仍指向服务端默认空间，并检查该空间的授权。`/health` 不需登录，`/agent/*` 继续使用独立的 Agent Bearer Token。
 

@@ -66,6 +66,54 @@ export interface JobView extends Job {
   nextRunAt?: string | null
 }
 
+export interface Workflow {
+  id: string
+  name: string
+  description: string
+  scheduleKind: ScheduleKind
+  scheduleExpr: string
+  enabled: boolean
+  stepJobIds: string[]
+  stepJobNames: string[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface WorkflowView extends Workflow {
+  nextRunAt?: string | null
+}
+
+export type WorkflowRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled'
+
+export interface WorkflowRunStep {
+  jobId: string
+  jobName: string
+  position: number
+  status: 'waiting' | 'queued' | 'running' | 'succeeded' | 'failed' | 'skipped'
+  jobRun: JobRun | null
+}
+
+export interface WorkflowRun {
+  id: string
+  workflowId: string
+  workflowName: string | null
+  status: WorkflowRunStatus
+  trigger: TriggerKind
+  queuedAt: string
+  startedAt: string | null
+  finishedAt: string | null
+  steps: WorkflowRunStep[]
+}
+
+export interface SaveWorkflowInput {
+  name: string
+  description: string
+  scheduleKind: ScheduleKind
+  scheduleExpr: string
+  enabled: boolean
+  stepJobIds: string[]
+}
+
 export interface JobSchedulePreview {
   enabled: boolean
   runTimes: string[]

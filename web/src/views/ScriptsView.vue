@@ -37,9 +37,23 @@
     <v-col cols="12" md="4" lg="3">
       <v-card class="surface-card h-100">
         <v-card-title class="px-4 pt-4 d-flex align-center ga-2">
-          <span class="section-title">脚本目录</span>
+          <div class="min-w-0">
+            <div class="section-title">脚本目录</div>
+            <div v-if="releaseInfoLoaded" class="text-caption text-medium-emphasis workspace-version-summary"
+              :title="currentReleaseTitle">
+              <div class="workspace-version-line">
+                当前版本：{{ releasedVersion ? releasedVersion.summary || '（无版本说明）' : '尚未发布' }}
+              </div>
+              <div class="workspace-version-time">
+                {{ releasePublishedAt ? `发布于 ${formatDateTime(releasePublishedAt)}` : releasedVersion ? '发布时间暂不可用' : '' }}
+              </div>
+            </div>
+          </div>
           <v-spacer />
           <v-chip size="x-small" variant="tonal" color="secondary">{{ scripts.length }}</v-chip>
+          <v-btn icon="mdi-refresh" size="small" variant="text" :loading="refreshing"
+            :disabled="saving || creating" aria-label="刷新脚本目录和当前文件" title="刷新脚本目录和当前文件"
+            @click="refreshScripts" />
           <v-btn v-if="compact && activeName" size="small" variant="text" aria-controls="script-directory"
             :aria-expanded="directoryOpen" :append-icon="directoryOpen ? 'mdi-chevron-up' : 'mdi-chevron-down'"
             :aria-label="directoryOpen ? '收起脚本目录' : '展开脚本目录'"
@@ -100,7 +114,7 @@
             <v-icon icon="mdi-file-code-outline" size="18" />
             <span ref="editorHeading" tabindex="-1" class="mono break-anywhere editor-heading">{{ activeName }}</span>
             <v-chip v-if="dirty" size="x-small" color="warning" variant="tonal">未保存</v-chip>
-            <v-btn size="small" variant="text" @click="openVersions(activeName)">脚本版本</v-btn>
+            <v-btn size="small" variant="text" @click="openVersions(activeName, true)">脚本历史</v-btn>
             <v-spacer />
             <span class="text-caption text-medium-emphasis">
               {{ formatBytes(currentSize) }} · 修改于 {{ formatDateTime(savedModifiedAt) }}
@@ -191,7 +205,8 @@
     </v-card>
   </v-dialog>
 
-  <ScriptReleaseDialog v-if="versionsOpen" :path="versionPath" :source="versionSource" @close="versionsOpen = false" @published="loadList" />
+  <ScriptReleaseDialog v-if="versionsOpen" :path="versionPath" :source="versionSource"
+    :history-only="historyOnly" @close="versionsOpen = false" @published="loadList" />
 
   <v-dialog v-model="commitOpen" max-width="500" :persistent="committing">
     <v-card>
@@ -214,8 +229,8 @@
           </ul>
         </template>
         <p v-else class="mb-3 text-body-2">没有可提交的改动。</p>
-        <v-text-field v-model="commitMessage" label="提交说明" maxlength="1000" autofocus
-          :disabled="committing || checkingChanges || !changedPaths.length" :error-messages="commitError" @keyup.enter="commitVersion" />
+        <v-textarea v-model="commitMessage" label="提交说明" maxlength="1000" rows="3" auto-grow max-rows="6" autofocus
+          :disabled="committing || checkingChanges || !changedPaths.length" :error-messages="commitError" />
       </v-card-text>
       <v-card-actions>
         <v-btn :disabled="committing || checkingChanges" @click="refreshChanges()">刷新清单</v-btn>
@@ -239,7 +254,7 @@ import { useDisplay } from 'vuetify'
 import { scriptsApi } from '@/api'
 import { canWriteWorkspace } from '@/api/auth'
 import ScriptReleaseDialog from '@/components/ScriptReleaseDialog.vue'
-import type { ScriptChanges, ScriptSummary, ScriptVersionSource } from '@/types'
+import type { GitVersion, ScriptChanges, ScriptSummary, ScriptVersionSource } from '@/types'
 import { formatBytes, formatDateTime, formatRelative } from '@/utils/format'
 import { scriptChangeLabels } from '@/utils/scriptVersions'
 
@@ -252,10 +267,15 @@ const expanded = ref(new Set<string>())
 const currentDirectory = ref('')
 const dir = ref('')
 const loading = ref(false)
+const refreshing = ref(false)
 const error = ref<string | null>(null)
+const releasedVersion = ref<GitVersion | null>(null)
+const releasePublishedAt = ref<string | null>(null)
+const releaseInfoLoaded = ref(false)
 const versionSource = ref<ScriptVersionSource>('git')
 const versionsOpen = ref(false)
 const versionPath = ref<string>()
+const historyOnly = ref(false)
 const commitOpen = ref(false)
 const commitMessage = ref('')
 const commitError = ref('')
@@ -267,8 +287,9 @@ const changesError = ref('')
 const checkingChanges = ref(false)
 let changesRequest = 0
 
-function openVersions(path?: string) {
+function openVersions(path?: string, fileHistory = false) {
   versionPath.value = path
+  historyOnly.value = fileHistory
   versionsOpen.value = true
 }
 
@@ -337,6 +358,10 @@ const confirmOpen = ref(false)
 const savedSnackbar = ref(false)
 const savedMessage = ref('')
 
+const currentReleaseTitle = computed(() => releasedVersion.value
+  ? `当前版本：${releasedVersion.value.summary || '（无版本说明）'} · 版本 ID：${releasedVersion.value.id}${releasePublishedAt.value ? ` · 发布于 ${formatDateTime(releasePublishedAt.value)}` : ''}`
+  : '当前空间尚无已发布版本')
+
 const dirty = computed(() => activeName.value !== null && content.value !== savedContent.value)
 const canCommit = computed(() => !dirty.value && !saving.value && !checkingChanges.value &&
   !changesError.value && changedPaths.value.length > 0 && Boolean(commitMessage.value.trim()))
@@ -403,24 +428,62 @@ function toggleDirectory(name: string): void {
   if (!expanded.value.delete(name)) expanded.value.add(name)
 }
 
-async function loadList(): Promise<void> {
+async function loadList(): Promise<boolean> {
   loading.value = true
   error.value = null
   try {
     const data = await scriptsApi.list()
     scripts.value = data.items
     versionSource.value = data.versionSource ?? 'git'
+    releasedVersion.value = data.releasedVersion ?? null
+    releasePublishedAt.value = null
+    if (releasedVersion.value) {
+      try {
+        const releaseHistory = await scriptsApi.history()
+        releasePublishedAt.value = releaseHistory.publications
+          .find((publication) => publication.commit === releasedVersion.value?.id)?.publishedAt ?? null
+      } catch {
+        // The version remains useful when publication history is unavailable.
+      }
+    }
+    releaseInfoLoaded.value = true
     directories.value = data.directories ?? []
     const available = new Set(directories.value)
     expanded.value = new Set([...expanded.value].filter((name) => available.has(name)))
     if (!available.has(currentDirectory.value)) currentDirectory.value = ''
     dir.value = data.dir
     if (!commitOpen.value) void refreshChanges()
+    return true
   } catch (err) {
     error.value = messageOf(err)
+    return false
   } finally {
     loading.value = false
   }
+}
+
+function refreshScripts(): void {
+  if (refreshing.value || saving.value || creating.value) return
+  const selectedName = activeName.value
+  const refresh = async () => {
+    refreshing.value = true
+    try {
+      const loaded = await loadList()
+      if (!loaded || !selectedName) return
+      if (scripts.value.some((script) => script.name === selectedName)) {
+        await loadScript(selectedName)
+      } else {
+        activeName.value = null
+        content.value = ''
+        savedContent.value = ''
+        savedModifiedAt.value = ''
+        error.value = `脚本「${selectedName}」已不在目录中。`
+      }
+    } finally {
+      refreshing.value = false
+    }
+  }
+  withUnsavedGuard(refresh)
 }
 
 async function loadScript(name: string): Promise<void> {
@@ -614,6 +677,23 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.workspace-version-summary {
+  max-width: min(100%, 22rem);
+  min-width: 0;
+}
+
+.workspace-version-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-version-time {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .editor-card {

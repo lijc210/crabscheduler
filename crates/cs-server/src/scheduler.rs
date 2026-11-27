@@ -82,11 +82,12 @@ impl Scheduler {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut states: HashMap<Uuid, ScheduleState> = HashMap::new();
+            let mut workflow_states: HashMap<Uuid, ScheduleState> = HashMap::new();
 
             info!("scheduler loop started");
             loop {
                 ticker.tick().await;
-                if let Err(err) = tick(&state, &mut states).await {
+                if let Err(err) = tick(&state, &mut states, &mut workflow_states).await {
                     error!(error = %err, "scheduler tick failed");
                 }
             }
@@ -165,7 +166,11 @@ async fn clean_release_blobs(states: &Workspaces, defaults: &AppState) -> CsResu
     Ok(())
 }
 
-async fn tick(state: &AppState, states: &mut HashMap<Uuid, ScheduleState>) -> CsResult<()> {
+async fn tick(
+    state: &AppState,
+    states: &mut HashMap<Uuid, ScheduleState>,
+    workflow_states: &mut HashMap<Uuid, ScheduleState>,
+) -> CsResult<()> {
     let now = Utc::now();
     let jobs = state.store.list_schedulable_jobs().await?;
     let mut alive = HashSet::with_capacity(jobs.len());
@@ -244,6 +249,61 @@ async fn tick(state: &AppState, states: &mut HashMap<Uuid, ScheduleState>) -> Cs
 
     states.retain(|id, _| alive.contains(id));
     *state.planned_runs.write().await = planned_runs;
+
+    let workflows = state.store.list_schedulable_workflows().await?;
+    let mut active_workflows = HashSet::with_capacity(workflows.len());
+    for workflow in workflows {
+        active_workflows.insert(workflow.id);
+        let signature = format!(
+            "{}:{}:{}:{}",
+            workflow.schedule_kind,
+            workflow.schedule_expr,
+            workflow.enabled,
+            workflow.updated_at.timestamp_millis()
+        );
+        let entry = workflow_states
+            .entry(workflow.id)
+            .or_insert_with(|| ScheduleState {
+                signature: signature.clone(),
+                next_due: schedule::next_after(
+                    workflow.schedule_kind,
+                    &workflow.schedule_expr,
+                    now,
+                )
+                .ok()
+                .flatten(),
+            });
+        if entry.signature != signature {
+            *entry = ScheduleState {
+                signature,
+                next_due: schedule::next_after(
+                    workflow.schedule_kind,
+                    &workflow.schedule_expr,
+                    now,
+                )
+                .ok()
+                .flatten(),
+            };
+        }
+        if entry.next_due.is_some_and(|due| due <= now) {
+            match state
+                .store
+                .create_workflow_run(workflow.id, TriggerKind::Schedule)
+                .await
+            {
+                Ok(run_id) => info!(workflow = %workflow.name, %run_id, "workflow run queued"),
+                Err(err) => {
+                    warn!(workflow = %workflow.name, error = %err, "failed to queue workflow")
+                }
+            }
+            entry.next_due =
+                schedule::next_after(workflow.schedule_kind, &workflow.schedule_expr, now)
+                    .ok()
+                    .flatten();
+        }
+    }
+    workflow_states.retain(|id, _| active_workflows.contains(id));
+    state.store.advance_workflow_runs().await?;
 
     Ok(())
 }

@@ -6,6 +6,9 @@
     </div>
     <div class="d-flex align-center flex-wrap ga-2">
       <RefreshIntervalSelect v-model="refreshSecs" />
+      <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">
+        刷新
+      </v-btn>
       <v-btn color="primary" prepend-icon="mdi-calendar-clock" to="/jobs">
         管理任务
       </v-btn>

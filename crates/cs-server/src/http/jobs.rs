@@ -220,6 +220,9 @@ pub async fn trigger(
     Path(id): Path<String>,
 ) -> Result<Json<TriggerJobResponse>, ApiError> {
     let mut job = state.store.get_job(parse_id(&id)?).await?;
+    if state.store.is_workflow_job(job.id).await? {
+        return Err(CsError::conflict("此任务属于工作流，请从工作流管理中触发整个流程").into());
+    }
     if job.resident && job.resident_stopped {
         job.resident_stopped = false;
         job.updated_at = Utc::now();

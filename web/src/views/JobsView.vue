@@ -11,6 +11,11 @@
     </div>
   </div>
 
+  <v-tabs class="mb-4" color="primary" aria-label="任务类型">
+    <v-tab to="/jobs">任务管理</v-tab>
+    <v-tab to="/workflows">工作流管理</v-tab>
+  </v-tabs>
+
   <v-alert
     v-if="error"
     type="error"

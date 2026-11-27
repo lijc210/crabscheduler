@@ -4,8 +4,18 @@
       <h1 class="page-title">执行记录</h1>
       <div class="page-subtitle">所有任务的运行历史，点击行查看输出详情</div>
     </div>
-    <RefreshIntervalSelect v-model="refreshSecs" />
+    <div class="d-flex align-center flex-wrap ga-2">
+      <RefreshIntervalSelect v-model="refreshSecs" />
+      <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">
+        刷新
+      </v-btn>
+    </div>
   </div>
+
+  <v-tabs class="mb-4" color="primary" aria-label="执行记录类型">
+    <v-tab to="/runs">任务记录</v-tab>
+    <v-tab to="/workflow-runs">工作流记录</v-tab>
+  </v-tabs>
 
   <v-alert
     v-if="error"

@@ -149,6 +149,44 @@ pub struct JobSchedulePreview {
     pub run_times: Vec<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveWorkflowRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub schedule_kind: ScheduleKind,
+    #[serde(default)]
+    pub schedule_expr: String,
+    pub enabled: Option<bool>,
+    /// Ordered task IDs; each task starts after the previous one succeeds.
+    pub step_job_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowView {
+    #[serde(flatten)]
+    pub workflow: crate::model::Workflow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunPage {
+    pub items: Vec<crate::model::WorkflowRun>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerWorkflowResponse {
+    pub workflow_run_id: Uuid,
+}
+
 /// Distinguish a missing field (`None`) from an explicit `null` (`Some(None)`).
 fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where

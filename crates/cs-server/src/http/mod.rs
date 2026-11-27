@@ -11,6 +11,7 @@ pub(crate) mod script_releases;
 pub mod scripts;
 pub(crate) mod settings;
 pub(crate) mod webhook_settings;
+pub mod workflows;
 
 use std::sync::Arc;
 
@@ -98,6 +99,16 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         .route("/jobs/{id}/trigger", post(jobs::trigger))
         .route("/jobs/{id}/schedule-preview", get(jobs::schedule_preview))
         .route("/jobs/{id}/runs", get(jobs::runs))
+        .route("/workflows", get(workflows::list).post(workflows::create))
+        .route(
+            "/workflows/{id}",
+            get(workflows::get_one)
+                .put(workflows::update)
+                .delete(workflows::remove),
+        )
+        .route("/workflows/{id}/trigger", post(workflows::trigger))
+        .route("/workflow-runs", get(workflows::list_runs))
+        .route("/workflow-runs/{id}", get(workflows::get_run))
         .route("/runs", get(runs::list))
         .route("/runs/{id}", get(runs::get_one))
         .route("/scripts", get(scripts::list).post(scripts::create))

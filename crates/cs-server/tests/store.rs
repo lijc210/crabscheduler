@@ -4,7 +4,7 @@ use chrono::Utc;
 use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
 use cs_core::model::{
     Job, JobExecutionMode, JobNotification, JobRun, NotificationEvent, RunStatus, ScheduleKind,
-    TriggerKind,
+    TriggerKind, Workflow, WorkflowRunStatus,
 };
 use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 use cs_server::store::{RunFilter, Store};
@@ -133,6 +133,161 @@ async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
         .await
         .unwrap();
     assert!(store.get_job(job.id).await.unwrap().resident_stopped);
+}
+
+#[tokio::test]
+async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let first = sample_job();
+    let second = sample_job();
+    store.insert_job(&first).await.unwrap();
+    store.insert_job(&second).await.unwrap();
+
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "ordered workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        step_job_ids: vec![first.id, second.id],
+        step_job_names: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    assert_eq!(store.list_jobs(None, None).await.unwrap().len(), 0);
+
+    let workflow_run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store.advance_workflow_runs().await.unwrap();
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Queued);
+    assert_eq!(run.steps[0].status, "queued");
+    assert_eq!(run.steps[1].status, "waiting");
+
+    let agent_id = register(&store, "workflow-agent").await;
+    let assigned = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(assigned.len(), 1);
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: assigned[0].run_id,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: None,
+            stderr: None,
+            error: None,
+            duration_ms: Some(5),
+        })
+        .await
+        .unwrap();
+    store.advance_workflow_runs().await.unwrap();
+
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    assert_eq!(run.steps[0].status, "succeeded");
+    assert_eq!(run.steps[1].status, "queued");
+    let assigned = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].job_id, second.id);
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: assigned[0].run_id,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: None,
+            stderr: None,
+            error: None,
+            duration_ms: Some(5),
+        })
+        .await
+        .unwrap();
+    store.advance_workflow_runs().await.unwrap();
+    assert_eq!(
+        store
+            .get_workflow_run(workflow_run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn failed_workflow_step_skips_downstream_steps() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let first = sample_job();
+    let second = sample_job();
+    store.insert_job(&first).await.unwrap();
+    store.insert_job(&second).await.unwrap();
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "failure workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        step_job_ids: vec![first.id, second.id],
+        step_job_names: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    let workflow_run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store.advance_workflow_runs().await.unwrap();
+
+    let agent_id = register(&store, "workflow-failure-agent").await;
+    let assigned = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: assigned[0].run_id,
+            agent_id,
+            status: RunStatus::Failed,
+            exit_code: Some(1),
+            output: None,
+            stderr: None,
+            error: Some("step failed".into()),
+            duration_ms: Some(5),
+        })
+        .await
+        .unwrap();
+    store.advance_workflow_runs().await.unwrap();
+
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Failed);
+    assert_eq!(run.steps[0].status, "failed");
+    assert_eq!(run.steps[1].status, "skipped");
+    assert!(store
+        .list_runs(&RunFilter {
+            job_id: None,
+            agent_id: None,
+            status: None,
+            limit: 50,
+            offset: 0,
+        })
+        .await
+        .unwrap()
+        .items
+        .is_empty());
 }
 
 #[tokio::test]

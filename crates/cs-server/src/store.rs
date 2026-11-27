@@ -11,7 +11,8 @@ use cs_core::api::{
     TaskResultRequest, DEFAULT_RETENTION_POLICY, MAX_TASK_TIMEOUT_SECS,
 };
 use cs_core::model::{
-    Agent, AgentStatus, Job, JobExecutionMode, JobRun, Labels, RunStatus, ScheduleKind, TriggerKind,
+    Agent, AgentStatus, Job, JobExecutionMode, JobRun, Labels, RunStatus, ScheduleKind,
+    TriggerKind, Workflow, WorkflowRun, WorkflowRunStatus, WorkflowRunStep,
 };
 use cs_core::release::{GitVersion, Publication, ReleaseManifest, ReleasedScript};
 use cs_core::{CsError, CsResult};
@@ -318,7 +319,8 @@ impl Store {
         let eligibility = job_eligibility("?", "?");
         let sql = format!(
             "SELECT {JOB_COLUMNS} FROM jobs j
-            WHERE (? IS NULL OR enabled = ?) AND (? IS NULL OR ({eligibility}))
+            WHERE NOT EXISTS (SELECT 1 FROM workflow_steps ws WHERE ws.job_id = j.id)
+              AND (? IS NULL OR enabled = ?) AND (? IS NULL OR ({eligibility}))
             ORDER BY created_at DESC"
         );
         let agent_id = agent.map(|agent| agent.id.to_string());
@@ -342,7 +344,9 @@ impl Store {
     pub async fn list_schedulable_jobs(&self) -> CsResult<Vec<Job>> {
         let sql = format!(
             "SELECT {JOB_COLUMNS} FROM jobs \
-             WHERE enabled = 1 AND (resident = 1 OR schedule_kind IN ('cron', 'interval')) ORDER BY created_at ASC"
+             WHERE enabled = 1 AND (resident = 1 OR schedule_kind IN ('cron', 'interval'))
+               AND NOT EXISTS (SELECT 1 FROM workflow_steps ws WHERE ws.job_id = jobs.id)
+             ORDER BY created_at ASC"
         );
         let rows = sqlx::query(&sql)
             .fetch_all(&self.pool)
@@ -427,7 +431,444 @@ impl Store {
         Ok(())
     }
 
+    pub async fn list_workflows(&self) -> CsResult<Vec<Workflow>> {
+        let rows = sqlx::query("SELECT * FROM workflows ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut workflows = Vec::with_capacity(rows.len());
+        for row in &rows {
+            workflows.push(self.row_to_workflow(row).await?);
+        }
+        Ok(workflows)
+    }
+
+    pub async fn get_workflow(&self, id: Uuid) -> CsResult<Workflow> {
+        let row = sqlx::query("SELECT * FROM workflows WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| CsError::not_found(format!("workflow `{id}` not found")))?;
+        self.row_to_workflow(&row).await
+    }
+
+    async fn row_to_workflow(&self, row: &SqliteRow) -> CsResult<Workflow> {
+        let id = parse_uuid(&row.try_get::<String, _>("id").map_err(db_err)?)?;
+        let steps = sqlx::query(
+            "SELECT ws.job_id, j.name FROM workflow_steps ws JOIN jobs j ON j.id = ws.job_id WHERE ws.workflow_id = ? ORDER BY ws.position",
+        )
+        .bind(id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(Workflow {
+            id,
+            name: row.try_get("name").map_err(db_err)?,
+            description: row.try_get("description").map_err(db_err)?,
+            schedule_kind: ScheduleKind::from_str(
+                &row.try_get::<String, _>("schedule_kind").map_err(db_err)?,
+            )
+            .map_err(CsError::internal)?,
+            schedule_expr: row.try_get("schedule_expr").map_err(db_err)?,
+            enabled: row.try_get::<i64, _>("enabled").map_err(db_err)? != 0,
+            step_job_ids: steps
+                .iter()
+                .map(|step| parse_uuid(&step.try_get::<String, _>("job_id").map_err(db_err)?))
+                .collect::<CsResult<Vec<_>>>()?,
+            step_job_names: steps
+                .iter()
+                .map(|step| step.try_get("name").map_err(db_err))
+                .collect::<CsResult<Vec<_>>>()?,
+            created_at: parse_ts(&row.try_get::<String, _>("created_at").map_err(db_err)?)?,
+            updated_at: parse_ts(&row.try_get::<String, _>("updated_at").map_err(db_err)?)?,
+        })
+    }
+
+    pub async fn save_workflow(&self, workflow: &Workflow) -> CsResult<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflows WHERE id = ?)")
+                .bind(workflow.id.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if exists {
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id = ? AND status IN ('queued', 'running'))",
+            )
+            .bind(workflow.id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if active {
+                return Err(CsError::conflict("工作流运行期间不能修改步骤或调度配置"));
+            }
+            sqlx::query(
+                "UPDATE workflows SET name = ?, description = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&workflow.name)
+            .bind(&workflow.description)
+            .bind(workflow.schedule_kind.as_str())
+            .bind(&workflow.schedule_expr)
+            .bind(i64::from(workflow.enabled))
+            .bind(to_ts(workflow.updated_at))
+            .bind(workflow.id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query("DELETE FROM workflow_steps WHERE workflow_id = ?")
+                .bind(workflow.id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO workflows (id, name, description, schedule_kind, schedule_expr, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(workflow.id.to_string())
+            .bind(&workflow.name)
+            .bind(&workflow.description)
+            .bind(workflow.schedule_kind.as_str())
+            .bind(&workflow.schedule_expr)
+            .bind(i64::from(workflow.enabled))
+            .bind(to_ts(workflow.created_at))
+            .bind(to_ts(workflow.updated_at))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        for (position, job_id) in workflow.step_job_ids.iter().enumerate() {
+            let job = sqlx::query(
+                "SELECT resident, execution_mode FROM jobs WHERE id = ? AND NOT EXISTS (SELECT 1 FROM workflow_steps WHERE job_id = ?)",
+            )
+            .bind(job_id.to_string())
+            .bind(job_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| CsError::validation(format!("任务 `{job_id}` 不存在或已加入其他工作流")))?;
+            let resident: i64 = job.try_get("resident").map_err(db_err)?;
+            let execution_mode = JobExecutionMode::from_str(
+                &job.try_get::<String, _>("execution_mode").map_err(db_err)?,
+            )
+            .map_err(CsError::internal)?;
+            if resident != 0 || execution_mode == JobExecutionMode::All {
+                return Err(CsError::validation(
+                    "工作流步骤不能是常驻任务或全部节点执行任务",
+                ));
+            }
+            sqlx::query("INSERT INTO workflow_steps (id, workflow_id, job_id, position) VALUES (?, ?, ?, ?)")
+                .bind(Uuid::new_v4().to_string())
+                .bind(workflow.id.to_string())
+                .bind(job_id.to_string())
+                .bind(position as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
+    }
+
+    pub async fn is_workflow_job(&self, id: Uuid) -> CsResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_steps WHERE job_id = ?)")
+            .bind(id.to_string())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn delete_workflow(&self, id: Uuid) -> CsResult<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id = ? AND status IN ('queued', 'running'))",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if active {
+            return Err(CsError::conflict("工作流运行期间不能删除"));
+        }
+        let result = sqlx::query("DELETE FROM workflows WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(CsError::not_found(format!("workflow `{id}` not found")));
+        }
+        tx.commit().await.map_err(db_err)
+    }
+
+    pub async fn list_schedulable_workflows(&self) -> CsResult<Vec<Workflow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM workflows WHERE enabled = 1 AND schedule_kind IN ('cron', 'interval') ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut workflows = Vec::with_capacity(rows.len());
+        for row in &rows {
+            workflows.push(self.row_to_workflow(row).await?);
+        }
+        Ok(workflows)
+    }
+
+    pub async fn create_workflow_run(&self, id: Uuid, trigger: TriggerKind) -> CsResult<Uuid> {
+        let workflow = self.get_workflow(id).await?;
+        if workflow.step_job_ids.is_empty() {
+            return Err(CsError::validation("工作流至少需要一个任务步骤"));
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let run_id = Uuid::new_v4();
+        let now = to_ts(Utc::now());
+        sqlx::query(
+            "INSERT INTO workflow_runs (id, workflow_id, workflow_name, status, trigger, queued_at) VALUES (?, ?, ?, 'queued', ?, ?)",
+        )
+        .bind(run_id.to_string())
+        .bind(workflow.id.to_string())
+        .bind(&workflow.name)
+        .bind(trigger.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        for (position, job_id) in workflow.step_job_ids.iter().enumerate() {
+            let job_name: String = sqlx::query_scalar("SELECT name FROM jobs WHERE id = ?")
+                .bind(job_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| CsError::validation(format!("任务 `{job_id}` 已不存在")))?;
+            sqlx::query(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, job_id, job_name, position, status) VALUES (?, ?, ?, ?, ?, 'waiting')",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(run_id.to_string())
+            .bind(job_id.to_string())
+            .bind(job_name)
+            .bind(position as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(run_id)
+    }
+
+    pub async fn advance_workflow_runs(&self) -> CsResult<()> {
+        sqlx::query(
+            "UPDATE workflow_run_steps SET
+                 status = (SELECT CASE WHEN status = 'succeeded' THEN 'succeeded' ELSE 'failed' END FROM job_runs WHERE id = job_run_id),
+                 finished_at = COALESCE((SELECT finished_at FROM job_runs WHERE id = job_run_id), ?)
+             WHERE status IN ('queued', 'running') AND job_run_id IN (
+                 SELECT id FROM job_runs WHERE status IN ('succeeded', 'failed', 'timeout', 'canceled')
+             )",
+        )
+        .bind(to_ts(Utc::now()))
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ?
+             WHERE status = 'waiting' AND workflow_run_id IN (
+                 SELECT id FROM workflow_runs WHERE status IN ('queued', 'running')
+             ) AND EXISTS (
+                 SELECT 1 FROM workflow_run_steps failed
+                 WHERE failed.workflow_run_id = workflow_run_steps.workflow_run_id
+                   AND failed.status IN ('failed', 'skipped')
+             )",
+        )
+        .bind(to_ts(Utc::now()))
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE status IN ('queued', 'running')
+             AND EXISTS (SELECT 1 FROM workflow_run_steps s WHERE s.workflow_run_id = workflow_runs.id AND s.status = 'failed')",
+        )
+        .bind(to_ts(Utc::now()))
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE status IN ('queued', 'running')
+             AND NOT EXISTS (SELECT 1 FROM workflow_run_steps s WHERE s.workflow_run_id = workflow_runs.id AND s.status NOT IN ('succeeded'))",
+        )
+        .bind(to_ts(Utc::now()))
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let ready: Vec<String> = sqlx::query_scalar(
+            "SELECT current.id FROM workflow_run_steps current
+             JOIN workflow_runs r ON r.id = current.workflow_run_id
+             WHERE current.status = 'waiting' AND r.status IN ('queued', 'running')
+               AND NOT EXISTS (
+                 SELECT 1 FROM workflow_run_steps previous
+                 WHERE previous.workflow_run_id = current.workflow_run_id
+                   AND previous.position < current.position AND previous.status != 'succeeded'
+               )
+             ORDER BY r.queued_at, current.position LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        for step_id in ready {
+            let parsed = parse_uuid(&step_id)?;
+            if let Err(err) = self
+                .create_runs_inner(
+                    self.workflow_step_job_id(parsed).await?,
+                    TriggerKind::Schedule,
+                    Some(parsed),
+                )
+                .await
+            {
+                tracing::warn!(step = %parsed, error = %err, "workflow step could not be queued yet");
+            }
+        }
+        Ok(())
+    }
+
+    async fn workflow_step_job_id(&self, step_id: Uuid) -> CsResult<Uuid> {
+        let job_id: String =
+            sqlx::query_scalar("SELECT job_id FROM workflow_run_steps WHERE id = ?")
+                .bind(step_id.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)?;
+        parse_uuid(&job_id)
+    }
+
+    pub async fn list_workflow_runs(
+        &self,
+        workflow_id: Option<Uuid>,
+        limit: i64,
+        offset: i64,
+    ) -> CsResult<(Vec<WorkflowRun>, i64)> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workflow_runs WHERE (? IS NULL OR workflow_id = ?)",
+        )
+        .bind(workflow_id.map(|id| id.to_string()))
+        .bind(workflow_id.map(|id| id.to_string()))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let rows = sqlx::query(
+            "SELECT * FROM workflow_runs WHERE (? IS NULL OR workflow_id = ?) ORDER BY queued_at DESC LIMIT ? OFFSET ?",
+        )
+        .bind(workflow_id.map(|id| id.to_string()))
+        .bind(workflow_id.map(|id| id.to_string()))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut runs = Vec::with_capacity(rows.len());
+        for row in rows {
+            runs.push(self.row_to_workflow_run(&row, false).await?);
+        }
+        Ok((runs, total))
+    }
+
+    pub async fn get_workflow_run(&self, id: Uuid) -> CsResult<WorkflowRun> {
+        let row = sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| CsError::not_found(format!("workflow run `{id}` not found")))?;
+        self.row_to_workflow_run(&row, true).await
+    }
+
+    async fn row_to_workflow_run(
+        &self,
+        row: &SqliteRow,
+        include_steps: bool,
+    ) -> CsResult<WorkflowRun> {
+        let id = parse_uuid(&row.try_get::<String, _>("id").map_err(db_err)?)?;
+        let mut steps = Vec::new();
+        let rows = sqlx::query(
+            "SELECT * FROM workflow_run_steps WHERE workflow_run_id = ? ORDER BY position",
+        )
+        .bind(id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        for step in rows {
+            let job_run_id: Option<String> = step.try_get("job_run_id").map_err(db_err)?;
+            let job_run = if include_steps {
+                match job_run_id {
+                    Some(run_id) => {
+                        let exists: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM job_runs WHERE id = ?)",
+                        )
+                        .bind(&run_id)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(db_err)?;
+                        if exists {
+                            Some(self.get_run(parse_uuid(&run_id)?).await?)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            steps.push(WorkflowRunStep {
+                job_id: parse_uuid(&step.try_get::<String, _>("job_id").map_err(db_err)?)?,
+                job_name: step.try_get("job_name").map_err(db_err)?,
+                position: step.try_get("position").map_err(db_err)?,
+                status: step.try_get("status").map_err(db_err)?,
+                job_run,
+            });
+        }
+        Ok(WorkflowRun {
+            id,
+            workflow_id: parse_uuid(&row.try_get::<String, _>("workflow_id").map_err(db_err)?)?,
+            workflow_name: Some(row.try_get("workflow_name").map_err(db_err)?),
+            status: WorkflowRunStatus::from_str(
+                &row.try_get::<String, _>("status").map_err(db_err)?,
+            )
+            .map_err(CsError::internal)?,
+            trigger: TriggerKind::from_str(&row.try_get::<String, _>("trigger").map_err(db_err)?)
+                .map_err(CsError::internal)?,
+            queued_at: parse_ts(&row.try_get::<String, _>("queued_at").map_err(db_err)?)?,
+            started_at: parse_optional_ts(row.try_get("started_at").map_err(db_err)?)?,
+            finished_at: parse_optional_ts(row.try_get("finished_at").map_err(db_err)?)?,
+            steps,
+        })
+    }
+
     pub async fn delete_job(&self, id: Uuid) -> CsResult<()> {
+        let in_workflow: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_steps WHERE job_id = ?)")
+                .bind(id.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)?;
+        if in_workflow {
+            return Err(CsError::conflict(
+                "任务属于工作流，请先从工作流中移除后再删除",
+            ));
+        }
         let result = sqlx::query("DELETE FROM jobs WHERE id = ?")
             .bind(id.to_string())
             .execute(&self.pool)
@@ -521,13 +962,45 @@ impl Store {
     /// Queue all runs for one trigger atomically. The write transaction serializes
     /// the SQL concurrency check and target selection with other database writes.
     pub async fn create_runs(&self, job_id: Uuid, trigger: TriggerKind) -> CsResult<Vec<Uuid>> {
+        self.create_runs_inner(job_id, trigger, None).await
+    }
+
+    async fn create_runs_inner(
+        &self,
+        job_id: Uuid,
+        trigger: TriggerKind,
+        workflow_step_run_id: Option<Uuid>,
+    ) -> CsResult<Vec<Uuid>> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
         let job_id = job_id.to_string();
-        let (mode, path, commit, has_capacity): (String, Option<String>, Option<String>, bool) =
+        if let Some(step_id) = workflow_step_run_id {
+            let ready: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM workflow_run_steps current
+                 JOIN workflow_runs r ON r.id = current.workflow_run_id
+                 WHERE current.id = ? AND current.status = 'waiting' AND r.status IN ('queued', 'running')
+                   AND NOT EXISTS (SELECT 1 FROM workflow_run_steps previous
+                       WHERE previous.workflow_run_id = current.workflow_run_id
+                         AND previous.position < current.position AND previous.status != 'succeeded'))",
+            )
+            .bind(step_id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if !ready {
+                return Ok(Vec::new());
+            }
+        }
+        let (mode, path, commit, enabled, has_capacity): (
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+        ) =
             sqlx::query_as(
                 "WITH active AS (SELECT s.commit_id, s.manifest FROM script_publications p
                    JOIN script_releases s ON s.commit_id = p.commit_id WHERE p.scope = ?
@@ -537,6 +1010,7 @@ impl Store {
                         WHERE value ->> '$.path' = j.script_path
                         AND (value ->> '$.executable' = 1 OR j.execution ->> '$.runtimeId' IS NOT NULL))
                         THEN active.commit_id END,
+                    j.enabled = 1,
                     (SELECT COUNT(DISTINCT COALESCE(r.trigger_id, r.id)) FROM job_runs r
                      WHERE r.job_id = j.id AND r.status IN ('queued', 'running')) < j.max_concurrency
                  FROM jobs j LEFT JOIN active ON 1 = 1 WHERE j.id = ?",
@@ -546,7 +1020,41 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?
-            .ok_or_else(|| CsError::not_found(format!("job `{job_id}` not found")))?;
+             .ok_or_else(|| CsError::not_found(format!("job `{job_id}` not found")))?;
+
+        if let Some(step_id) = workflow_step_run_id.filter(|_| !enabled) {
+            let finished_at = to_ts(Utc::now());
+            let workflow_run_id: String =
+                sqlx::query_scalar("SELECT workflow_run_id FROM workflow_run_steps WHERE id = ?")
+                    .bind(step_id.to_string())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            sqlx::query(
+                "UPDATE workflow_run_steps SET status = 'failed', finished_at = ? WHERE id = ?",
+            )
+            .bind(&finished_at)
+            .bind(step_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query("UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?")
+                .bind(&finished_at)
+                .bind(&workflow_run_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query(
+                "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ? WHERE workflow_run_id = ? AND status = 'waiting'",
+            )
+            .bind(&finished_at)
+            .bind(&workflow_run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok(Vec::new());
+        }
 
         if let Some(path) = path.as_ref().filter(|_| commit.is_none()) {
             return Err(CsError::conflict(format!(
@@ -558,6 +1066,9 @@ impl Store {
         }
 
         let mode = JobExecutionMode::from_str(&mode).map_err(CsError::internal)?;
+        if workflow_step_run_id.is_some() && mode == JobExecutionMode::All {
+            return Err(CsError::validation("工作流步骤不能配置为全部节点执行"));
+        }
         let targets = match mode {
             JobExecutionMode::FirstAvailable => vec![None],
             JobExecutionMode::RandomOne | JobExecutionMode::All => {
@@ -590,8 +1101,8 @@ impl Store {
         for target in targets {
             let run_id = Uuid::new_v4();
             sqlx::query("INSERT INTO job_runs
-                (id, job_id, status, trigger, queued_at, script_path, script_commit, target_agent_id, trigger_id)
-                VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)")
+                (id, job_id, status, trigger, queued_at, script_path, script_commit, target_agent_id, trigger_id, workflow_step_run_id)
+                VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)")
                 .bind(run_id.to_string())
                 .bind(&job_id)
                 .bind(trigger.as_str())
@@ -600,10 +1111,21 @@ impl Store {
                 .bind(&commit)
                 .bind(target)
                 .bind(&trigger_id)
+                .bind(workflow_step_run_id.map(|id| id.to_string()))
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             run_ids.push(run_id);
+        }
+        if let Some(step_id) = workflow_step_run_id {
+            sqlx::query(
+                "UPDATE workflow_run_steps SET status = 'queued', job_run_id = ? WHERE id = ? AND status = 'waiting'",
+            )
+            .bind(run_ids[0].to_string())
+            .bind(step_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(run_ids)
@@ -636,8 +1158,9 @@ impl Store {
     }
 
     pub async fn list_runs(&self, filter: &RunFilter) -> CsResult<Page<JobRun>> {
-        let mut count_qb =
-            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM job_runs r WHERE 1 = 1");
+        let mut count_qb = QueryBuilder::<Sqlite>::new(
+            "SELECT COUNT(*) FROM job_runs r WHERE r.workflow_step_run_id IS NULL",
+        );
         push_run_filters(&mut count_qb, filter);
         let total: i64 = count_qb
             .build_query_scalar()
@@ -646,7 +1169,7 @@ impl Store {
             .map_err(db_err)?;
 
         let mut qb = QueryBuilder::<Sqlite>::new(format!(
-            "SELECT {RUN_COLUMNS} FROM job_runs r LEFT JOIN jobs j ON j.id = r.job_id WHERE 1 = 1"
+            "SELECT {RUN_COLUMNS} FROM job_runs r LEFT JOIN jobs j ON j.id = r.job_id WHERE r.workflow_step_run_id IS NULL"
         ));
         push_run_filters(&mut qb, filter);
         qb.push(" ORDER BY r.queued_at DESC LIMIT ")
@@ -742,6 +1265,28 @@ impl Store {
                 .map_err(db_err)?;
 
             if result.rows_affected() == 1 {
+                if let Some(step_run_id) = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT workflow_step_run_id FROM job_runs WHERE id = ?",
+                )
+                .bind(run_id.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)?
+                {
+                    sqlx::query("UPDATE workflow_run_steps SET status = 'running' WHERE id = ? AND status = 'queued'")
+                        .bind(&step_run_id)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(db_err)?;
+                    sqlx::query(
+                        "UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = (SELECT workflow_run_id FROM workflow_run_steps WHERE id = ?)",
+                    )
+                    .bind(to_ts(now))
+                    .bind(step_run_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(db_err)?;
+                }
                 let script_commit: Option<String> = row.try_get("script_commit").map_err(db_err)?;
                 tasks.push(TaskAssignment {
                     run_id,
@@ -1057,12 +1602,66 @@ impl Store {
         .map_err(db_err)?;
 
         if let Some(job_id) = job_id {
+            let finished_at = to_ts(Utc::now());
             if status == RunStatus::Succeeded {
                 sqlx::query("UPDATE jobs SET resident_stopped = 1 WHERE id = ? AND resident = 1")
                     .bind(&job_id)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
+            }
+            let workflow_step: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, workflow_run_id FROM workflow_run_steps WHERE job_run_id = ?",
+            )
+            .bind(result.run_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if let Some((step_id, workflow_run_id)) = workflow_step {
+                let step_status = if status == RunStatus::Succeeded {
+                    "succeeded"
+                } else {
+                    "failed"
+                };
+                sqlx::query(
+                    "UPDATE workflow_run_steps SET status = ?, finished_at = ? WHERE id = ?",
+                )
+                .bind(step_status)
+                .bind(&finished_at)
+                .bind(&step_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if status == RunStatus::Succeeded {
+                    sqlx::query(
+                        "UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE id = ? AND NOT EXISTS (
+                            SELECT 1 FROM workflow_run_steps WHERE workflow_run_id = ? AND status != 'succeeded'
+                        )",
+                    )
+                    .bind(&finished_at)
+                    .bind(&workflow_run_id)
+                    .bind(&workflow_run_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                } else {
+                    sqlx::query(
+                        "UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?",
+                    )
+                    .bind(&finished_at)
+                    .bind(&workflow_run_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    sqlx::query(
+                        "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ? WHERE workflow_run_id = ? AND status = 'waiting'",
+                    )
+                    .bind(&finished_at)
+                    .bind(&workflow_run_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
             }
             if let Some(log) = log {
                 self.run_logs

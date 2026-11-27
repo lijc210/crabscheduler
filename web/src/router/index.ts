@@ -36,6 +36,12 @@ const router = createRouter({
           meta: { title: '任务详情' },
         },
         {
+          path: 'workflows',
+          name: 'workflows',
+          component: () => import('@/views/WorkflowsView.vue'),
+          meta: { title: '工作流管理' },
+        },
+        {
           path: 'scripts',
           name: 'scripts',
           component: () => import('@/views/ScriptsView.vue'),
@@ -46,6 +52,12 @@ const router = createRouter({
           name: 'runs',
           component: () => import('@/views/RunsView.vue'),
           meta: { title: '执行记录' },
+        },
+        {
+          path: 'workflow-runs',
+          name: 'workflow-runs',
+          component: () => import('@/views/WorkflowRunsView.vue'),
+          meta: { title: '工作流记录' },
         },
         {
           path: 'agents',

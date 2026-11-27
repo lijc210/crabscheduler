@@ -9,6 +9,10 @@
     </div>
     <div class="d-flex align-center flex-wrap ga-2">
       <RefreshIntervalSelect v-model="refreshSecs" />
+      <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" :disabled="retiring || updating"
+        @click="reload">
+        刷新
+      </v-btn>
       <v-btn variant="outlined" :prepend-icon="listView ? 'mdi-view-grid-outline' : 'mdi-view-list-outline'"
         @click="listView = !listView">
         {{ listView ? '卡片视图' : '列表视图' }}
