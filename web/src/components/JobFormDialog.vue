@@ -164,7 +164,7 @@
               <v-col v-if="!webhooksLoading && !webhooksError && !webhooks.length" cols="12">
                 <div class="text-body-2 text-medium-emphasis">
                   尚未配置可用的 Webhook。请先到
-                  <router-link to="/settings" class="text-primary">参数配置 → 回调通知</router-link>
+                  <router-link to="/settings" class="text-primary">配置管理 → 回调通知</router-link>
                   添加通知地址。
                 </div>
               </v-col>

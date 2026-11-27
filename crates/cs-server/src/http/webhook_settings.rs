@@ -174,7 +174,7 @@ fn validate_headers(
     Ok(normalized_headers)
 }
 
-pub(super) async fn validate_job_notification(
+pub(crate) async fn validate_job_notification(
     state: &AppState,
     notification: &JobNotification,
 ) -> Result<(), ApiError> {

@@ -234,7 +234,7 @@ impl ConsoleAuth {
         .expect("generated session cookie is valid")
     }
 
-    async fn revoke(&self, username: &str) {
+    pub(crate) async fn revoke(&self, username: &str) {
         self.0.sessions.lock().await.retain(|_, session| {
             session.identity.is_admin || session.identity.username != username
         });

@@ -4,8 +4,8 @@
       <h1 class="page-title">任务管理</h1>
       <div class="page-subtitle">定义调度规则与执行命令，任务由在线节点认领执行</div>
     </div>
-    <div v-if="canWriteWorkspace" class="d-flex ga-2">
-      <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreate">
+    <div class="d-flex flex-wrap align-center ga-2">
+      <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">
         新建任务
       </v-btn>
     </div>

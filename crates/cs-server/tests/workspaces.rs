@@ -33,6 +33,8 @@ fn config(base: &Path, roots: &Value) -> Config {
         TOKEN.into(),
         "--script-release-dir".into(),
         base.join("blobs").display().to_string(),
+        "--backup-dir".into(),
+        base.join("backups").display().to_string(),
     ])
 }
 
@@ -208,6 +210,66 @@ async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
     .unwrap();
     assert!(files[1..].iter().all(|path| path.exists()));
     cleanup.abort();
+}
+
+#[tokio::test]
+async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("default");
+    std::fs::create_dir(&root).unwrap();
+    let config = config(temp.path(), &json!({"default":root}));
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states).await;
+
+    let policy = get(&app, "/backups/policy").await;
+    assert_eq!(policy["intervalHours"], 24);
+    assert_eq!(policy["keepCount"], 10);
+
+    let job = post(
+        &app,
+        "/workspaces/default/jobs",
+        json!({"name":"backup-job","command":"echo safe","scheduleKind":"manual"}),
+        S::CREATED,
+    )
+    .await;
+    let entry = post(&app, "/backups/tasks", Value::Null, S::OK).await;
+    let file = get(
+        &app,
+        &format!("/backups/tasks/{}", entry["id"].as_str().unwrap()),
+    )
+    .await;
+    assert!(file["content"]
+        .as_str()
+        .unwrap()
+        .contains("crabscheduler.io/backup/v1"));
+
+    let document = json!({
+        "apiVersion":"crabscheduler.io/backup/v1",
+        "kind":"tasks",
+        "workspaces":[{"id":"default","items":[{
+            "id":job["id"], "name":"restored-name", "description":"", "command":"echo safe",
+            "execution":null, "notification":null, "scriptPath":null, "workingDir":null,
+            "agentIds":[], "executionMode":"first_available", "scheduleKind":"manual",
+            "scheduleExpr":"", "enabled":false, "resident":false, "maxConcurrency":1,
+            "timeoutSecs":300, "labels":{}, "createdAt":job["createdAt"], "updatedAt":job["updatedAt"]
+        }]}]
+    });
+    let restored = post(
+        &app,
+        "/backups/tasks/restore",
+        json!({"document":document,"workspaceIds":["default"],"mode":"overwrite"}),
+        S::OK,
+    )
+    .await;
+    assert_eq!(restored["imported"], 1);
+    let restored_job = get(
+        &app,
+        &format!("/workspaces/default/jobs/{}", job["id"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(restored_job["name"], "restored-name");
 }
 
 #[tokio::test]

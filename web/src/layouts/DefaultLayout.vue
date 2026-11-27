@@ -227,7 +227,7 @@ const navItems = computed(() => [
   { title: '脚本管理', icon: 'mdi-file-code-outline', to: '/scripts' },
   { title: '执行记录', icon: 'mdi-history', to: '/runs' },
   { title: '执行节点', icon: 'mdi-server-network', to: '/agents' },
-  { title: '参数配置', icon: 'mdi-tune-variant', to: '/settings' },
+  { title: '配置管理', icon: 'mdi-tune-variant', to: '/settings' },
   ...(isAdmin.value ? [{ title: '用户管理', icon: 'mdi-account-cog-outline', to: '/users' }] : []),
 ])
 </script>

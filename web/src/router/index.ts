@@ -69,7 +69,7 @@ const router = createRouter({
           path: 'settings',
           name: 'settings',
           component: () => import('@/views/SettingsView.vue'),
-          meta: { title: '参数配置', global: true },
+          meta: { title: '配置管理', global: true },
         },
         {
           path: 'users',

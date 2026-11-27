@@ -27,6 +27,7 @@ async fn application(store: &Store, root: &Path, blobs: &Path) -> AppState {
         web_dir: blobs.join("no-web"),
         scripts_dir: root.canonicalize().unwrap(),
         script_release_dir: blobs.into(),
+        backup_dir: blobs.parent().unwrap().join("backups"),
         log: "info".into(),
     };
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())

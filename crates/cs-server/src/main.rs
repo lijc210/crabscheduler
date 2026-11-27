@@ -51,6 +51,13 @@ async fn main() -> anyhow::Result<()> {
         cs_server::webhooks::spawn(state.clone(), workspace.clone());
     }
     Scheduler::spawn_retention(states.clone(), catalog.default_id.clone());
+    let backups = cs_server::backups::BackupService::new(
+        states.clone(),
+        &catalog.default_id,
+        config.backup_dir.clone(),
+        auth.clone(),
+    );
+    cs_server::backups::spawn(&backups);
     tracing::info!(%addr, "crabscheduler server listening");
 
     if !config.web_dir.join("index.html").is_file() {

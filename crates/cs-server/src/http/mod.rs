@@ -15,7 +15,7 @@ pub mod workflows;
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::routing::{delete, get, post, put};
 use axum::{middleware, Extension, Json, Router};
 use cs_core::api::{WorkspaceCatalog, MAX_AGENT_BATCH_BYTES};
@@ -25,6 +25,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use utoipa_swagger_ui::SwaggerUi;
 
+use crate::backups::{BackupKind, BackupService};
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::workspaces::Workspaces;
@@ -168,6 +169,34 @@ pub fn workspace_router(
         .layer(DefaultBodyLimit::max(64 * 1024))
         .route_layer(middleware::from_fn(console::require_admin))
         .with_state(console.clone());
+    let backup_service = BackupService::new(
+        (*batch.states).clone(),
+        &catalog.default_id,
+        default.config.backup_dir.clone(),
+        console.clone(),
+    );
+    let backup_routes = Router::new()
+        .route(
+            "/backups/policy",
+            get(backup_policy).merge(
+                put(save_backup_policy).layer(middleware::from_fn(auth::require_same_origin)),
+            ),
+        )
+        .route(
+            "/backups/{kind}",
+            get(list_backups)
+                .merge(post(create_backup).layer(middleware::from_fn(auth::require_same_origin)))
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/backups/{kind}/{id}", get(read_backup))
+        .route(
+            "/backups/{kind}/restore",
+            post(restore_backup)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+                .layer(middleware::from_fn(auth::require_same_origin)),
+        )
+        .layer(middleware::from_fn(console::require_admin))
+        .with_state(backup_service);
     let console_routes = Router::new()
         .route(
             "/settings/webhooks",
@@ -203,6 +232,7 @@ pub fn workspace_router(
             put(settings::update_retention).with_state(default.clone()),
         )
         .merge(user_routes)
+        .merge(backup_routes)
         .route_layer(middleware::from_fn_with_state(
             console.clone(),
             console::require_console,
@@ -278,6 +308,52 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 
 async fn api_not_found() -> ApiError {
     ApiError::not_found("API endpoint not found")
+}
+
+async fn backup_policy(
+    State(backups): State<BackupService>,
+) -> Result<Json<crate::backups::BackupPolicy>, ApiError> {
+    Ok(Json(backups.policy().await?))
+}
+
+async fn save_backup_policy(
+    State(backups): State<BackupService>,
+    Json(policy): Json<crate::backups::BackupPolicy>,
+) -> Result<Json<crate::backups::BackupPolicy>, ApiError> {
+    Ok(Json(backups.save_policy(policy).await?))
+}
+
+async fn list_backups(
+    State(backups): State<BackupService>,
+    Path(kind): Path<String>,
+) -> Result<Json<Vec<crate::backups::BackupEntry>>, ApiError> {
+    let kind = kind.parse::<BackupKind>()?;
+    Ok(Json(backups.list(kind).await?))
+}
+
+async fn create_backup(
+    State(backups): State<BackupService>,
+    Path(kind): Path<String>,
+) -> Result<Json<crate::backups::BackupEntry>, ApiError> {
+    let kind = kind.parse::<BackupKind>()?;
+    Ok(Json(backups.create(kind).await?))
+}
+
+async fn read_backup(
+    State(backups): State<BackupService>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<Json<crate::backups::BackupFile>, ApiError> {
+    let kind = kind.parse::<BackupKind>()?;
+    Ok(Json(backups.read(kind, &id).await?))
+}
+
+async fn restore_backup(
+    State(backups): State<BackupService>,
+    Path(kind): Path<String>,
+    Json(request): Json<crate::backups::RestoreRequest>,
+) -> Result<Json<crate::backups::RestoreResult>, ApiError> {
+    let kind = kind.parse::<BackupKind>()?;
+    Ok(Json(backups.restore(kind, request).await?))
 }
 
 async fn root_hint() -> &'static str {

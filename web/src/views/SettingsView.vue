@@ -1,7 +1,7 @@
 <template>
   <div class="settings-page">
-    <h1 class="text-h5 font-weight-bold mb-1">参数配置</h1>
-    <p class="text-body-2 text-medium-emphasis mb-5">适用于所有工作空间。配置保存在数据库中，重启后保留。</p>
+    <h1 class="text-h5 font-weight-bold mb-1">配置管理</h1>
+    <p class="text-body-2 text-medium-emphasis mb-5">管理全局与工作空间参数，以及 YAML 备份和恢复。</p>
 
     <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
     <v-alert v-if="saved" type="success" variant="tonal" class="mb-4" role="status">
@@ -86,6 +86,10 @@
       <summary class="px-4 py-3 font-weight-medium">回调通知</summary>
       <WebhooksCard />
     </details>
+    <details v-if="isAdmin" class="settings-section mt-3 border rounded-lg bg-surface">
+      <summary class="px-4 py-3 font-weight-medium">备份与恢复</summary>
+      <BackupManagementCard />
+    </details>
   </div>
 </template>
 
@@ -96,6 +100,7 @@ import { settingsApi } from '@/api/settings'
 import { isAdmin } from '@/api/auth'
 import ExecutionRuntimesCard from '@/components/ExecutionRuntimesCard.vue'
 import WebhooksCard from '@/components/WebhooksCard.vue'
+import BackupManagementCard from '@/components/BackupManagementCard.vue'
 import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings } from '@/types'
 
 const maxSeconds = 2147483647

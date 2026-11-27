@@ -42,6 +42,10 @@ pub struct Config {
     )]
     pub script_release_dir: PathBuf,
 
+    /// Private directory for automatic and manual YAML configuration backups.
+    #[arg(long, env = "CS_BACKUP_DIR", default_value = "data/backups")]
+    pub backup_dir: PathBuf,
+
     /// Tracing filter, e.g. `info`, `debug`, `cs_server=debug,tower_http=debug`.
     #[arg(long, env = "CS_LOG", default_value = "info")]
     pub log: String,

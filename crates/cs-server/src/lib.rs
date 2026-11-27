@@ -1,5 +1,6 @@
 //! Crabscheduler control plane.
 
+pub mod backups;
 pub mod config;
 pub mod error;
 pub mod http;

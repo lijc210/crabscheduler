@@ -327,7 +327,7 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn validate_job(job: &Job) -> CsResult<()> {
+pub(crate) fn validate_job(job: &Job) -> CsResult<()> {
     if job.name.trim().is_empty() {
         return Err(CsError::validation("job name must not be empty"));
     }
@@ -367,7 +367,7 @@ fn validate_job(job: &Job) -> CsResult<()> {
     schedule::validate(job.schedule_kind, &job.schedule_expr)
 }
 
-async fn normalized_execution(
+pub(crate) async fn normalized_execution(
     state: &AppState,
     execution: Option<JobExecution>,
 ) -> CsResult<Option<JobExecution>> {

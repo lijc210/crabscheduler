@@ -1,0 +1,879 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use cs_core::model::{Job, Workflow};
+use cs_core::{CsError, CsResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::Row;
+use tokio::sync::Mutex;
+use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
+
+use crate::http::ConsoleAuth;
+use crate::store::Store;
+use crate::workspaces::Workspaces;
+
+const API_VERSION: &str = "crabscheduler.io/backup/v1";
+const MAX_INTERVAL_HOURS: u32 = 8_760;
+const MAX_KEEP_COUNT: u32 = 100;
+
+#[derive(Clone)]
+pub struct BackupService {
+    states: Arc<Workspaces>,
+    primary: Store,
+    auth: ConsoleAuth,
+    directory: Arc<PathBuf>,
+    lock: Arc<Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPolicy {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub keep_count: u32,
+    #[serde(default)]
+    pub last_backup_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntry {
+    pub id: String,
+    pub kind: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupFile {
+    pub file_name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreRequest {
+    pub document: Value,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    pub mode: RestoreMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    #[default]
+    Merge,
+    Overwrite,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub imported: usize,
+    pub skipped: usize,
+    pub workspaces: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupKind {
+    Tasks,
+    Workflows,
+    Settings,
+    Users,
+}
+
+impl BackupKind {
+    pub const ALL: [Self; 4] = [Self::Tasks, Self::Workflows, Self::Settings, Self::Users];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tasks => "tasks",
+            Self::Workflows => "workflows",
+            Self::Settings => "settings",
+            Self::Users => "users",
+        }
+    }
+}
+
+impl std::str::FromStr for BackupKind {
+    type Err = CsError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "tasks" => Ok(Self::Tasks),
+            "workflows" => Ok(Self::Workflows),
+            "settings" => Ok(Self::Settings),
+            "users" => Ok(Self::Users),
+            _ => Err(CsError::validation("未知的备份类型")),
+        }
+    }
+}
+
+impl BackupService {
+    pub fn new(
+        states: Workspaces,
+        default_id: &str,
+        directory: PathBuf,
+        auth: ConsoleAuth,
+    ) -> Self {
+        let primary = states[default_id].primary_store.clone();
+        Self {
+            states: Arc::new(states),
+            primary,
+            auth,
+            directory: Arc::new(directory),
+            lock: Arc::default(),
+        }
+    }
+
+    pub fn spawn(&self) -> tokio::task::JoinHandle<()> {
+        let backups = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                match backups.policy().await {
+                    Ok(policy) if policy.enabled => {
+                        for kind in BackupKind::ALL {
+                            let due = match backups.list(kind).await {
+                                Ok(entries) => entries.first().is_none_or(|latest| {
+                                    DateTime::parse_from_rfc3339(&latest.created_at)
+                                        .map(|last| {
+                                            Utc::now().signed_duration_since(last).num_hours()
+                                                >= i64::from(policy.interval_hours)
+                                        })
+                                        .unwrap_or(true)
+                                }),
+                                Err(error) => {
+                                    tracing::error!(kind = kind.as_str(), %error, "could not inspect scheduled backups");
+                                    false
+                                }
+                            };
+                            if due {
+                                if let Err(error) = backups.create(kind).await {
+                                    tracing::error!(kind = kind.as_str(), %error, "scheduled backup failed");
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error, "could not read backup policy"),
+                }
+            }
+        })
+    }
+
+    pub async fn policy(&self) -> CsResult<BackupPolicy> {
+        let row = sqlx::query(
+            "SELECT enabled, interval_hours, keep_count, last_backup_at FROM backup_settings WHERE id = 1",
+        )
+        .fetch_one(&self.primary.pool)
+        .await
+        .map_err(CsError::internal)?;
+        Ok(BackupPolicy {
+            enabled: row
+                .try_get::<i64, _>("enabled")
+                .map_err(CsError::internal)?
+                != 0,
+            interval_hours: row
+                .try_get::<i64, _>("interval_hours")
+                .map_err(CsError::internal)? as u32,
+            keep_count: row
+                .try_get::<i64, _>("keep_count")
+                .map_err(CsError::internal)? as u32,
+            last_backup_at: row.try_get("last_backup_at").map_err(CsError::internal)?,
+        })
+    }
+
+    pub async fn save_policy(&self, policy: BackupPolicy) -> CsResult<BackupPolicy> {
+        if !(1..=MAX_INTERVAL_HOURS).contains(&policy.interval_hours) {
+            return Err(CsError::validation(format!(
+                "备份间隔须为 1 到 {MAX_INTERVAL_HOURS} 小时"
+            )));
+        }
+        if !(1..=MAX_KEEP_COUNT).contains(&policy.keep_count) {
+            return Err(CsError::validation(format!(
+                "备份保留数须为 1 到 {MAX_KEEP_COUNT}"
+            )));
+        }
+        sqlx::query(
+            "UPDATE backup_settings SET enabled = ?, interval_hours = ?, keep_count = ? WHERE id = 1",
+        )
+        .bind(i64::from(policy.enabled))
+        .bind(i64::from(policy.interval_hours))
+        .bind(i64::from(policy.keep_count))
+        .execute(&self.primary.pool)
+        .await
+        .map_err(CsError::internal)?;
+        for kind in BackupKind::ALL {
+            self.prune(kind, policy.keep_count as usize).await?;
+        }
+        self.policy().await
+    }
+
+    pub async fn list(&self, kind: BackupKind) -> CsResult<Vec<BackupEntry>> {
+        let mut entries = Vec::new();
+        let mut dir = match tokio::fs::read_dir(self.directory.as_path()).await {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+            Err(error) => return Err(CsError::internal(error)),
+        };
+        let prefix = format!("{}-", kind.as_str());
+        while let Some(item) = dir.next_entry().await.map_err(CsError::internal)? {
+            let file_name = item.file_name().to_string_lossy().into_owned();
+            if !file_name.starts_with(&prefix) || !file_name.ends_with(".yaml") {
+                continue;
+            }
+            let Some(id) = file_name
+                .strip_suffix(".yaml")
+                .and_then(|stem| stem.strip_prefix(&prefix))
+                .and_then(|stem| stem.split_once('-').map(|(_, id)| id))
+            else {
+                continue;
+            };
+            if Uuid::parse_str(id).is_err() {
+                continue;
+            }
+            let metadata = item.metadata().await.map_err(CsError::internal)?;
+            let created_at = metadata
+                .modified()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(|_| Utc::now())
+                .to_rfc3339();
+            entries.push(BackupEntry {
+                id: id.to_owned(),
+                kind: kind.as_str().to_owned(),
+                created_at,
+                size_bytes: metadata.len(),
+                file_name,
+            });
+        }
+        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(entries)
+    }
+
+    pub async fn read(&self, kind: BackupKind, id: &str) -> CsResult<BackupFile> {
+        let id = Uuid::parse_str(id).map_err(|_| CsError::validation("无效的备份 ID"))?;
+        let entry = self
+            .list(kind)
+            .await?
+            .into_iter()
+            .find(|entry| entry.id == id.to_string())
+            .ok_or_else(|| CsError::not_found("备份文件不存在"))?;
+        let content = tokio::fs::read_to_string(self.directory.join(&entry.file_name))
+            .await
+            .map_err(CsError::internal)?;
+        Ok(BackupFile {
+            file_name: entry.file_name,
+            content,
+        })
+    }
+
+    pub async fn create(&self, kind: BackupKind) -> CsResult<BackupEntry> {
+        let _guard = self.lock.lock().await;
+        let content = self.document(kind).await?;
+        let id = Uuid::new_v4();
+        let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let file_name = format!("{}-{timestamp}-{id}.yaml", kind.as_str());
+        let target = self.directory.join(&file_name);
+        let temporary = self.directory.join(format!(".{file_name}.tmp"));
+        write_private_file(&temporary, &content).await?;
+        tokio::fs::rename(&temporary, &target)
+            .await
+            .map_err(CsError::internal)?;
+
+        let policy = self.policy().await?;
+        self.prune(kind, policy.keep_count as usize).await?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE backup_settings SET last_backup_at = ? WHERE id = 1")
+            .bind(&now)
+            .execute(&self.primary.pool)
+            .await
+            .map_err(CsError::internal)?;
+        let size_bytes = content.len() as u64;
+        Ok(BackupEntry {
+            id: id.to_string(),
+            kind: kind.as_str().to_owned(),
+            created_at: now,
+            size_bytes,
+            file_name,
+        })
+    }
+
+    async fn document(&self, kind: BackupKind) -> CsResult<String> {
+        let created_at = Utc::now().to_rfc3339();
+        let mut document = json!({
+            "apiVersion": API_VERSION,
+            "kind": kind.as_str(),
+            "createdAt": created_at,
+        });
+        match kind {
+            BackupKind::Tasks => {
+                let mut spaces = Vec::with_capacity(self.states.len());
+                for (id, state) in self.states.iter() {
+                    let mut jobs = state.store.list_jobs(None, None).await?;
+                    for job in &mut jobs {
+                        if let Some(execution) = &mut job.execution {
+                            execution.env.clear();
+                        }
+                    }
+                    spaces.push(json!({ "id": id, "items": jobs }));
+                }
+                document["workspaces"] = Value::Array(spaces);
+                document["notes"] = json!(["任务环境变量不会导出；恢复后请重新配置。"]);
+            }
+            BackupKind::Workflows => {
+                let mut spaces = Vec::with_capacity(self.states.len());
+                for (id, state) in self.states.iter() {
+                    let workflows = state.store.list_workflows().await?;
+                    let mut items = Vec::with_capacity(workflows.len());
+                    for workflow in workflows {
+                        let mut steps = Vec::with_capacity(workflow.step_job_ids.len());
+                        for job_id in &workflow.step_job_ids {
+                            let mut job = state.store.get_job(*job_id).await?;
+                            if let Some(execution) = &mut job.execution {
+                                execution.env.clear();
+                            }
+                            steps.push(job);
+                        }
+                        items.push(json!({ "workflow": workflow, "steps": steps }));
+                    }
+                    spaces.push(json!({ "id": id, "items": items }));
+                }
+                document["workspaces"] = Value::Array(spaces);
+            }
+            BackupKind::Settings => {
+                let default = self.states.values().next().expect("at least one workspace");
+                let execution_runtimes = self.primary.execution_runtimes().await?;
+                let webhooks = crate::webhooks::list(&self.primary)
+                    .await
+                    .map_err(CsError::internal)?;
+                document["data"] = json!({
+                    "runtimeSettings": default.runtime_config.get(),
+                    "executionRuntimes": execution_runtimes,
+                    "webhooks": webhooks,
+                });
+                document["notes"] =
+                    json!(["此文件可能包含 Webhook 地址和请求头等敏感信息，请妥善保管。"]);
+            }
+            BackupKind::Users => {
+                let users = sqlx::query(
+                    "SELECT username, enabled, can_write, workspace_ids FROM console_users ORDER BY username",
+                )
+                .fetch_all(&self.primary.pool)
+                .await
+                .map_err(CsError::internal)?;
+                let mut items = Vec::with_capacity(users.len());
+                for row in users {
+                    let workspace_ids: String =
+                        row.try_get("workspace_ids").map_err(CsError::internal)?;
+                    let workspace_ids: Vec<String> =
+                        serde_json::from_str(&workspace_ids).map_err(CsError::internal)?;
+                    items.push(json!({
+                        "username": row.try_get::<String, _>("username").map_err(CsError::internal)?,
+                        "enabled": row.try_get::<bool, _>("enabled").map_err(CsError::internal)?,
+                        "canWrite": row.try_get::<bool, _>("can_write").map_err(CsError::internal)?,
+                        "workspaceIds": workspace_ids,
+                    }));
+                }
+                document["data"] = json!({ "users": items });
+                document["notes"] =
+                    json!(["不包含密码哈希；新恢复的用户需要由管理员重置密码后启用。"]);
+            }
+        }
+        let mut output = String::new();
+        write_yaml(&document, 0, &mut output)?;
+        Ok(output)
+    }
+
+    pub async fn restore(
+        &self,
+        kind: BackupKind,
+        request: RestoreRequest,
+    ) -> CsResult<RestoreResult> {
+        let document = &request.document;
+        if document.get("apiVersion").and_then(Value::as_str) != Some(API_VERSION)
+            || document.get("kind").and_then(Value::as_str) != Some(kind.as_str())
+        {
+            return Err(CsError::validation(
+                "YAML 的 apiVersion 或 kind 与所选备份类型不符",
+            ));
+        }
+        if matches!(kind, BackupKind::Settings) {
+            return Err(CsError::validation(
+                "参数配置 YAML 请使用配置管理页面的导入功能",
+            ));
+        }
+        if matches!(kind, BackupKind::Users) {
+            return self.restore_users(document, request.mode).await;
+        }
+        let selected = request
+            .workspace_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        if selected.is_empty() {
+            return Err(CsError::validation("至少选择一个目标工作空间"));
+        }
+        if let Some(id) = selected.iter().find(|id| !self.states.contains_key(*id)) {
+            return Err(CsError::validation(format!("未知工作空间：{id}")));
+        }
+        let spaces = document
+            .get("workspaces")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CsError::validation("YAML 缺少 workspaces 数组"))?;
+        for id in &selected {
+            if !spaces
+                .iter()
+                .any(|source| source.get("id").and_then(Value::as_str) == Some(id))
+            {
+                return Err(CsError::validation(format!(
+                    "所选空间在 YAML 中不存在：{id}"
+                )));
+            }
+        }
+        let mut imported = 0;
+        let mut skipped = 0;
+        let mut restored_spaces = Vec::new();
+        for source in spaces {
+            let source_id = source
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CsError::validation("工作空间条目缺少 id"))?;
+            if !selected.contains(source_id) {
+                continue;
+            }
+            let state = self
+                .states
+                .get(source_id)
+                .ok_or_else(|| CsError::validation(format!("未知工作空间：{source_id}")))?;
+            let items = source
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| CsError::validation("工作空间条目缺少 items 数组"))?;
+            match kind {
+                BackupKind::Tasks => {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut imported_jobs = Vec::with_capacity(items.len());
+                    for item in items {
+                        let mut job: Job =
+                            serde_json::from_value(item.clone()).map_err(|error| {
+                                CsError::validation(format!("任务格式无效：{error}"))
+                            })?;
+                        if !seen.insert(job.id) {
+                            return Err(CsError::validation("YAML 中存在重复任务 ID"));
+                        }
+                        if let Some(execution) = &mut job.execution {
+                            execution.env.clear();
+                        }
+                        job.execution =
+                            crate::http::jobs::normalized_execution(state, job.execution.take())
+                                .await?;
+                        if let Some(notification) = &job.notification {
+                            crate::http::webhook_settings::validate_job_notification(
+                                state,
+                                notification,
+                            )
+                            .await
+                            .map_err(|error| CsError::validation(error.message()))?;
+                        }
+                        crate::http::jobs::validate_job(&job)?;
+                        let exists: bool =
+                            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)")
+                                .bind(job.id.to_string())
+                                .fetch_one(&state.store.pool)
+                                .await
+                                .map_err(CsError::internal)?;
+                        if exists && matches!(request.mode, RestoreMode::Overwrite) {
+                            let running: bool = sqlx::query_scalar(
+                                "SELECT EXISTS(SELECT 1 FROM job_runs WHERE job_id = ? AND status IN ('queued', 'running'))",
+                            )
+                            .bind(job.id.to_string())
+                            .fetch_one(&state.store.pool)
+                            .await
+                            .map_err(CsError::internal)?;
+                            if running {
+                                return Err(CsError::conflict(format!(
+                                    "任务 {} 有排队或运行中的实例，不能覆盖",
+                                    job.name
+                                )));
+                            }
+                        }
+                        imported_jobs.push((job, exists));
+                    }
+                    for (mut job, exists) in imported_jobs {
+                        if exists && matches!(request.mode, RestoreMode::Merge) {
+                            skipped += 1;
+                        } else if exists {
+                            job.updated_at = Utc::now();
+                            state.store.save_job(&job).await?;
+                            imported += 1;
+                        } else {
+                            state.store.insert_job(&job).await?;
+                            imported += 1;
+                        }
+                    }
+                }
+                BackupKind::Workflows => {
+                    let mut seen = std::collections::HashSet::new();
+                    for item in items {
+                        let mut workflow: Workflow = serde_json::from_value(
+                            item.get("workflow").cloned().ok_or_else(|| {
+                                CsError::validation("工作流条目缺少 workflow 对象")
+                            })?,
+                        )
+                        .map_err(|error| CsError::validation(format!("工作流格式无效：{error}")))?;
+                        let steps = item
+                            .get("steps")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| CsError::validation("工作流条目缺少 steps 数组"))?;
+                        if steps.len() != workflow.step_job_ids.len() || !seen.insert(workflow.id) {
+                            return Err(CsError::validation("工作流步骤不匹配或存在重复工作流 ID"));
+                        }
+                        let workflow_exists: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM workflows WHERE id = ?)",
+                        )
+                        .bind(workflow.id.to_string())
+                        .fetch_one(&state.store.pool)
+                        .await
+                        .map_err(CsError::internal)?;
+                        if workflow_exists && matches!(request.mode, RestoreMode::Merge) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if workflow_exists {
+                            let active: bool = sqlx::query_scalar(
+                                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id = ? AND status IN ('queued', 'running'))",
+                            )
+                            .bind(workflow.id.to_string())
+                            .fetch_one(&state.store.pool)
+                            .await
+                            .map_err(CsError::internal)?;
+                            if active {
+                                return Err(CsError::conflict(format!(
+                                    "工作流 {} 有排队或运行中的实例，不能覆盖",
+                                    workflow.name
+                                )));
+                            }
+                        }
+                        let mut step_ids = std::collections::HashSet::new();
+                        let mut step_jobs = Vec::with_capacity(steps.len());
+                        for (position, step) in steps.iter().enumerate() {
+                            let mut job: Job =
+                                serde_json::from_value(step.clone()).map_err(|error| {
+                                    CsError::validation(format!("工作流步骤任务格式无效：{error}"))
+                                })?;
+                            if workflow.step_job_ids[position] != job.id || !step_ids.insert(job.id)
+                            {
+                                return Err(CsError::validation("工作流步骤任务 ID 不匹配或重复"));
+                            }
+                            if let Some(execution) = &mut job.execution {
+                                execution.env.clear();
+                            }
+                            job.execution = crate::http::jobs::normalized_execution(
+                                state,
+                                job.execution.take(),
+                            )
+                            .await?;
+                            if let Some(notification) = &job.notification {
+                                crate::http::webhook_settings::validate_job_notification(
+                                    state,
+                                    notification,
+                                )
+                                .await
+                                .map_err(|error| CsError::validation(error.message()))?;
+                            }
+                            crate::http::jobs::validate_job(&job)?;
+                            let owner = sqlx::query_as::<_, (String,)>(
+                                "SELECT workflow_id FROM workflow_steps WHERE job_id = ?",
+                            )
+                            .bind(job.id.to_string())
+                            .fetch_optional(&state.store.pool)
+                            .await
+                            .map_err(CsError::internal)?;
+                            if owner.is_some_and(|(owner_id,)| owner_id != workflow.id.to_string())
+                            {
+                                return Err(CsError::conflict(format!(
+                                    "工作流步骤任务 {} 已属于其他工作流",
+                                    job.name
+                                )));
+                            }
+                            let exists: bool = sqlx::query_scalar(
+                                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)",
+                            )
+                            .bind(job.id.to_string())
+                            .fetch_one(&state.store.pool)
+                            .await
+                            .map_err(CsError::internal)?;
+                            if exists && matches!(request.mode, RestoreMode::Overwrite) {
+                                let active: bool = sqlx::query_scalar(
+                                    "SELECT EXISTS(SELECT 1 FROM job_runs WHERE job_id = ? AND status IN ('queued', 'running'))",
+                                )
+                                .bind(job.id.to_string())
+                                .fetch_one(&state.store.pool)
+                                .await
+                                .map_err(CsError::internal)?;
+                                if active {
+                                    return Err(CsError::conflict(format!(
+                                        "工作流步骤任务 {} 有排队或运行中的实例，不能覆盖",
+                                        job.name
+                                    )));
+                                }
+                            }
+                            step_jobs.push((job, exists));
+                        }
+                        for (mut job, exists) in step_jobs {
+                            if exists && matches!(request.mode, RestoreMode::Merge) {
+                                skipped += 1;
+                            } else if exists {
+                                job.updated_at = Utc::now();
+                                state.store.save_job(&job).await?;
+                            } else {
+                                state.store.insert_job(&job).await?;
+                            }
+                        }
+                        workflow.updated_at = Utc::now();
+                        state.store.save_workflow(&workflow).await?;
+                        imported += 1;
+                    }
+                }
+                BackupKind::Settings | BackupKind::Users => unreachable!(),
+            }
+            restored_spaces.push(source_id.to_owned());
+        }
+        Ok(RestoreResult {
+            imported,
+            skipped,
+            workspaces: restored_spaces,
+            warnings: vec!["任务环境变量不会恢复，请在目标空间重新配置。".to_owned()],
+        })
+    }
+
+    async fn restore_users(&self, document: &Value, mode: RestoreMode) -> CsResult<RestoreResult> {
+        let users = document
+            .get("data")
+            .and_then(|data| data.get("users"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| CsError::validation("YAML 缺少 data.users 数组"))?;
+        if users.len() > 1_000 {
+            return Err(CsError::validation("单个用户备份最多支持 1000 个账号"));
+        }
+        let admin_name = std::env::var("CS_ADMIN_USERNAME")
+            .unwrap_or_else(|_| "admin".to_owned())
+            .to_ascii_lowercase();
+        let workspace_ids = self
+            .states
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        let mut imported = 0;
+        let mut skipped = 0;
+        let mut seen = std::collections::HashSet::new();
+        let password_hash = tokio::task::spawn_blocking(unusable_password_hash)
+            .await
+            .map_err(CsError::internal)??;
+        for user in users {
+            let username = user
+                .get("username")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CsError::validation("用户条目缺少 username"))?
+                .trim()
+                .to_ascii_lowercase();
+            if username.is_empty()
+                || username.len() > 64
+                || !username
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || username == admin_name
+                || !seen.insert(username.clone())
+            {
+                return Err(CsError::validation(format!(
+                    "无效或重复的用户名：{username}"
+                )));
+            }
+            let can_write = user
+                .get("canWrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let raw_grants = user
+                .get("workspaceIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| CsError::validation(format!("用户 {username} 缺少 workspaceIds")))?;
+            let mut grants = Vec::new();
+            for grant in raw_grants {
+                let id = grant
+                    .as_str()
+                    .ok_or_else(|| CsError::validation("workspaceIds 必须是字符串数组"))?;
+                if !workspace_ids.contains(id) || grants.iter().any(|saved| saved == id) {
+                    return Err(CsError::validation(format!(
+                        "用户 {username} 的工作空间授权无效"
+                    )));
+                }
+                grants.push(id.to_owned());
+            }
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM console_users WHERE username = ?)")
+                    .bind(&username)
+                    .fetch_one(&self.primary.pool)
+                    .await
+                    .map_err(CsError::internal)?;
+            if exists && matches!(mode, RestoreMode::Merge) {
+                skipped += 1;
+                continue;
+            }
+            if exists {
+                sqlx::query(
+                    "UPDATE console_users SET enabled = 0, can_write = ?, workspace_ids = ? WHERE username = ?",
+                )
+                .bind(can_write)
+                .bind(serde_json::to_string(&grants).map_err(CsError::internal)?)
+                .bind(&username)
+                .execute(&self.primary.pool)
+                .await
+                .map_err(CsError::internal)?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO console_users (username, password_hash, enabled, can_write, workspace_ids) VALUES (?, ?, 0, ?, ?)",
+                )
+                .bind(&username)
+                .bind(&password_hash)
+                .bind(can_write)
+                .bind(serde_json::to_string(&grants).map_err(CsError::internal)?)
+                .execute(&self.primary.pool)
+                .await
+                .map_err(CsError::internal)?;
+            }
+            self.auth.revoke(&username).await;
+            imported += 1;
+        }
+        Ok(RestoreResult {
+            imported,
+            skipped,
+            workspaces: Vec::new(),
+            warnings: vec![
+                "恢复的账号均为停用状态且不含密码；管理员须重置密码后再启用。".to_owned(),
+            ],
+        })
+    }
+
+    async fn prune(&self, kind: BackupKind, keep: usize) -> CsResult<()> {
+        let entries = self.list(kind).await?;
+        for old in entries.into_iter().skip(keep) {
+            tokio::fs::remove_file(self.directory.join(old.file_name))
+                .await
+                .map_err(CsError::internal)?;
+        }
+        Ok(())
+    }
+}
+
+fn unusable_password_hash() -> CsResult<String> {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::Argon2;
+    let password = format!("{}{}", Uuid::new_v4(), Uuid::new_v4());
+    let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes()).map_err(CsError::internal)?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(CsError::internal)
+}
+
+pub fn spawn(backups: &BackupService) -> tokio::task::JoinHandle<()> {
+    backups.spawn()
+}
+
+async fn write_private_file(path: &Path, content: &str) -> CsResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = path.to_owned();
+        let content = content.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            std::io::Write::write_all(&mut file, content.as_bytes())?;
+            file.sync_all()
+        })
+        .await
+        .map_err(CsError::internal)?
+        .map_err(CsError::internal)
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::fs::write(path, content)
+            .await
+            .map_err(CsError::internal)
+    }
+}
+
+fn write_yaml(value: &Value, indent: usize, output: &mut String) -> CsResult<()> {
+    match value {
+        Value::Object(map) if map.is_empty() => output.push_str("{}"),
+        Value::Object(map) => {
+            for (index, (key, value)) in map.iter().enumerate() {
+                if index > 0 {
+                    output.push('\n');
+                }
+                write_indent(output, indent);
+                output.push_str(&serde_json::to_string(key).map_err(CsError::internal)?);
+                output.push(':');
+                write_yaml_child(value, indent, output)?;
+            }
+        }
+        Value::Array(items) if items.is_empty() => output.push_str("[]"),
+        Value::Array(items) => {
+            for (index, value) in items.iter().enumerate() {
+                if index > 0 {
+                    output.push('\n');
+                }
+                write_indent(output, indent);
+                output.push('-');
+                write_yaml_child(value, indent, output)?;
+            }
+        }
+        scalar => output.push_str(&yaml_scalar(scalar)?),
+    }
+    Ok(())
+}
+
+fn write_yaml_child(value: &Value, indent: usize, output: &mut String) -> CsResult<()> {
+    match value {
+        Value::Object(map) if map.is_empty() => output.push_str(" {}"),
+        Value::Array(items) if items.is_empty() => output.push_str(" []"),
+        Value::Object(_) | Value::Array(_) => {
+            output.push('\n');
+            write_yaml(value, indent + 2, output)?;
+        }
+        scalar => {
+            output.push(' ');
+            output.push_str(&yaml_scalar(scalar)?);
+        }
+    }
+    Ok(())
+}
+
+fn yaml_scalar(value: &Value) -> CsResult<String> {
+    match value {
+        Value::String(value) => serde_json::to_string(value).map_err(CsError::internal),
+        Value::Null => Ok("null".to_owned()),
+        Value::Bool(value) => Ok(value.to_string()),
+        Value::Number(value) => Ok(value.to_string()),
+        Value::Array(_) | Value::Object(_) => unreachable!("container scalar"),
+    }
+}
+
+fn write_indent(output: &mut String, indent: usize) {
+    output.extend(std::iter::repeat_n(' ', indent));
+}

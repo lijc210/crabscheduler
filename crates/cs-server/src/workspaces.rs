@@ -129,10 +129,32 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         !roots.values().any(|root| releases.starts_with(root)),
         "CS_SCRIPT_RELEASE_DIR must be outside all script directories"
     );
+    tokio::fs::create_dir_all(&config.backup_dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&config.backup_dir, std::fs::Permissions::from_mode(0o700))
+            .await?;
+    }
+    let backups = tokio::fs::canonicalize(&config.backup_dir).await?;
+    anyhow::ensure!(
+        !roots
+            .values()
+            .any(|root| backups.starts_with(root) || root.starts_with(&backups)),
+        "CS_BACKUP_DIR must be outside all script directories"
+    );
+    anyhow::ensure!(
+        !backups.starts_with(&releases) && !releases.starts_with(&backups),
+        "CS_BACKUP_DIR must not overlap CS_SCRIPT_RELEASE_DIR"
+    );
     if let Ok(web) = tokio::fs::canonicalize(&config.web_dir).await {
         anyhow::ensure!(
-            !releases.starts_with(web),
+            !releases.starts_with(&web),
             "CS_SCRIPT_RELEASE_DIR must not be served as static content"
+        );
+        anyhow::ensure!(
+            !backups.starts_with(&web) && !web.starts_with(&backups),
+            "CS_BACKUP_DIR must not be served as static content"
         );
     }
     let db_options = SqliteConnectOptions::from_str(&config.database_url)?;
@@ -155,6 +177,24 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     } else {
         None
     };
+    if !memory {
+        let primary_path = std::path::absolute(primary_path)?;
+        let run_logs = crate::run_logs::directory(&primary_path);
+        anyhow::ensure!(
+            !backups.starts_with(&primary_path) && !primary_path.starts_with(&backups),
+            "CS_BACKUP_DIR must not overlap the primary database"
+        );
+        anyhow::ensure!(
+            !backups.starts_with(&run_logs) && !run_logs.starts_with(&backups),
+            "CS_BACKUP_DIR must not overlap run logs"
+        );
+        if let Some(storage) = &storage {
+            anyhow::ensure!(
+                !backups.starts_with(storage) && !storage.starts_with(&backups),
+                "CS_BACKUP_DIR must not overlap workspace databases"
+            );
+        }
+    }
 
     let mut paths = BTreeMap::new();
     for (id, root) in &roots {
