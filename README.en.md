@@ -1,0 +1,218 @@
+# 🦀 Crabscheduler
+
+[简体中文](README.md) | English
+
+A Rust-based distributed task scheduler: **central scheduling + remote execution + web console**.
+
+- Control plane `cs-server`: scheduling engine, task/agent management, agent communication, static web hosting
+- Executor `cs-agent`: self-registration, heartbeat, task polling, command execution, result reporting
+- Console `web`: Vue 3 + Vuetify 3 + Vite + TypeScript, responsive and mobile friendly
+
+> The core loop (schedule → dispatch → execute → report → display) is fully wired. See
+> [`AGENTS.md`](AGENTS.md) for development conventions, runtime behavior and the full API table, and
+> [`docs/architecture.md`](docs/architecture.md) for design notes (both currently in Chinese).
+
+## Features
+
+- **Scheduling**: Cron (5/6 fields) or fixed intervals (`30s` / `5m` / `2h` / `1d`), plus manual triggers
+- **Dispatch**: agents long-poll the server, which leases tasks atomically
+- **Resident tasks**: keep one long-running process alive, restarting it on abnormal exit; stops stay stopped
+- **Node selection**: run on specific agents, matching labels, or all matching agents; auto-assign otherwise
+- **Workflows**: steps run sequentially, and the next step only starts after the previous one succeeds
+- **Fault recovery**: expired leases are marked failed; silent agents are shown as offline
+- **Concurrency control**: per-job concurrency limits are enforced atomically in SQL
+- **Observability**: structured logs, captured output (256 KiB per stream by default, configurable), dashboard metrics
+- **No external database**: SQLite with embedded migrations
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Web["Web console"]
+        UI[Jobs / Runs / Agents]
+    end
+
+    subgraph Server["cs-server control plane"]
+        API[HTTP API /api/v1]
+        SCHED[Scheduler]
+        STORE[(SQLite)]
+    end
+
+    subgraph Agents["Executors"]
+        A1[cs-agent A]
+        A2[cs-agent B]
+    end
+
+    UI -->|REST| API
+    SCHED --> STORE
+    API --> STORE
+    A1 -->|register / heartbeat / poll / report| API
+    A2 -->|register / heartbeat / poll / report| API
+```
+
+The scheduler scans due jobs every second and enqueues them within the concurrency limit. Agents poll
+for work, execute it locally and report results. See
+[`AGENTS.md`](AGENTS.md#架构与执行流程) for the full flow and state machine.
+
+## Quick start
+
+### Docker Compose
+
+Requires Docker and Docker Compose v2. Prepare the configuration first:
+
+```bash
+cp .env.server.example .env.server
+cp .env.agent.example .env.agent
+```
+
+Set `CS_ADMIN_USERNAME` and `CS_ADMIN_PASSWORD` in `.env.server`, and put the **same random**
+`CS_AGENT_TOKEN` in both files (generate each secret with `openssl rand -hex 32`). Then run:
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+Open <http://127.0.0.1:8080>. If port 8080 is taken:
+
+```bash
+CS_HOST_PORT=18080 docker compose up -d
+```
+
+The console only binds to the host loopback address by default. For remote access, terminate HTTPS in
+a reverse proxy, preserve the browser's `Host` header, and set `CS_AUTH_COOKIE_SECURE=true` in
+`.env.server`.
+
+Container deployments always run in production mode: `ENV=dev` requires a loopback listener and
+cannot be combined with published ports. In the split deployment the agent reaches the server over
+plain HTTP by default, while script release sync only allows HTTPS or loopback HTTP; configure a TLS
+reverse proxy in front of the server if you need released scripts.
+
+### Single container
+
+`docker-compose.combined.yml` runs the server and one agent inside a single combined image:
+
+```bash
+cp .env.server.example .env.server
+cp .env.agent.example .env.agent
+# set the admin password in .env.server and the same CS_AGENT_TOKEN in both files
+docker compose -f docker-compose.combined.yml up -d
+```
+
+### Local development
+
+Requires Rust stable and Node.js ≥ 20.
+
+```bash
+# 1. Prepare configuration
+cp .env.server.example .env.server
+cp .env.agent.example .env.agent
+
+# 2. Start the control plane (terminal 1)
+cargo run -p cs-server
+
+# 3. Start an executor (terminal 2)
+cargo run -p cs-agent
+
+# 4. Start the frontend dev server (terminal 3)
+cd web && npm install && npm run dev
+```
+
+Open <http://localhost:5173>, sign in with the configured admin account, and create an interval job
+to try it out. In production the server serves the built frontend:
+
+```bash
+make web-build
+cargo run -p cs-server --release   # http://127.0.0.1:8080
+```
+
+The server serves `CS_WEB_DIR` (default `web/dist`) and falls back to `index.html` for unmatched
+paths, so Vue Router history mode works as-is.
+
+## Configuration
+
+`cs-server` reads `.env.server` and `cs-agent` reads `.env.agent`; process environment variables take
+precedence over the files. See [`AGENTS.md`](AGENTS.md#运行时行为) for the complete reference.
+
+| Variable                                  | Component | Default                    | Description                                             |
+| ----------------------------------------- | --------- | -------------------------- | ------------------------------------------------------- |
+| `CS_BIND`                                 | server    | `127.0.0.1:8080`           | HTTP listen address                                     |
+| `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD` | server    | —                          | Built-in admin; required outside dev mode               |
+| `CS_AUTH_COOKIE_SECURE`                   | server    | `false`                    | Set to `true` when serving over HTTPS                   |
+| `CS_AGENT_TOKEN`                          | both      | —                          | Random token shared by server and agents                |
+| `CS_SCRIPTS_DIR`                          | server    | `{"default":"scripts"}`    | JSON object mapping workspace IDs to script directories |
+| `CS_SERVER_DATA_DIR`                      | server    | `data`                     | Data root: database, published files, backups           |
+| `CS_BACKUP_DIR`                           | server    | `data/backups`             | YAML configuration backup directory                     |
+| `CS_WEB_DIR`                              | server    | `web/dist`                 | Built frontend assets                                   |
+| `CS_SERVER_URL`                           | agent     | `http://127.0.0.1:8080`    | Control plane URL                                       |
+| `CS_AGENT_DATA_DIR`                       | agent     | `data/agent`               | Agent data root; script release cache lives here        |
+| `CS_AGENT_NAME`                           | agent     | hostname                   | Agent name                                              |
+| `CS_AGENT_CAPACITY`                       | agent     | `4`                        | Startup concurrency capacity (1–256)                    |
+| `CS_AGENT_LABELS`                         | agent     | `["env=dev","zone=local"]` | Task matching labels (JSON string array)                |
+| `CS_LOG`                                  | both      | `info`                     | tracing filter                                          |
+| `ENV`                                     | server    | —                          | Set to `dev` to disable login; loopback only            |
+
+Generate independent secrets for the admin password and the agent token with `openssl rand -hex 32`.
+
+## Features in detail
+
+- **Console accounts**: the built-in administrator comes from environment variables. Admins can
+  create users and grant read-only or read-write access plus workspace, agent and label scopes.
+  Workspace and agent scoping filters visibility; it is not an execution sandbox.
+- **Multiple workspaces**: `CS_SCRIPTS_DIR` maps IDs to directories. Jobs, scripts and runs are isolated
+  per workspace; an agent registers one global node identity and discovers every workspace.
+- **Script versions and releases**: works with Git worktrees or plain directories. Commit a version,
+  publish it, and agents sync incrementally in the background. Queued runs keep their pinned version;
+  roll back by re-publishing an older version.
+- **Execution runtimes**: configure global runtimes (Python, Java, …) with default arguments. Jobs can
+  override arguments and environment variables; agents pass arguments directly to the process, without
+  a shell.
+- **Webhook notifications**: job state changes can be delivered as webhooks (`started` / `succeeded` /
+  `failed`) with backoff retries; delivery failures never change job status.
+- **Workflows and backups**: workflows run steps sequentially; configuration management exports and
+  restores jobs, workflows, settings and users as YAML.
+- **Execution logs**: agents truncate and report stdout/stderr, and the server stores them per workspace.
+  Retention policies cover runs, server releases and agent-local releases.
+- **Agent management**: admins can pause/resume task acceptance, adjust capacity, and clean up retired
+  offline agents.
+
+See [`AGENTS.md`](AGENTS.md#运行时行为) for edge cases, storage layout and upgrade migration details.
+
+## API
+
+All endpoints live under `/api/v1`; JSON fields are camelCase and timestamps are UTC RFC3339.
+
+- Interactive docs: `/doc`
+- OpenAPI 3.1 spec: `/api-docs/openapi.json` (importable into Apifox, Postman, etc.)
+
+Workspace-scoped endpoints accept a `/workspaces/{id}` prefix; without it the default workspace is
+used. The full endpoint table is in [`AGENTS.md`](AGENTS.md#api-概览).
+
+## Development commands
+
+```bash
+make help         # List all commands
+make check        # cargo check + frontend type check
+make test         # Rust unit/integration tests
+make clippy       # clippy (-D warnings)
+make fmt          # rustfmt
+make build        # Build Rust and the frontend
+make web-build    # Build the frontend only
+make run          # Start the control plane
+make agent        # Start an executor
+make web-dev      # Frontend dev server (proxies /api to 8080)
+```
+
+## Roadmap
+
+<!--- [ ] Bidirectional gRPC stream between agents and the server (lower-latency push and log streaming)-->
+- [ ] PostgreSQL support and migration adaptation
+- [ ] Full RBAC and audit logging
+- [ ] Job retries, dependency orchestration and job groups
+- [ ] Leader election for multiple schedulers
+- [ ] Live streaming and archival of run logs
+- [ ] Kubernetes deployment manifests (Helm / manifests)
+
+## License
+
+MIT

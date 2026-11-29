@@ -1,16 +1,44 @@
+# 分体部署：Server 与 Agent 分别运行在独立容器中。
+# Split deployment: the server and the agent run in separate containers.
+#
+# 用法 / Usage:
+#   cp .env.server.example .env.server
+#   cp .env.agent.example .env.agent
+#   docker compose up -d
+#
+# 说明 / Note:
+#   脚本版本同步只允许 HTTPS 或回环地址的明文 HTTP。这里默认通过容器名走明文
+#   HTTP，因此不会同步已发布版本；如需使用发布脚本，请在 Server 前配置 TLS
+#   反向代理，并把 Agent 的 CS_SERVER_URL 改为对应的 https 地址。
+#   Script release sync requires HTTPS (or loopback HTTP). The default
+#   container-name URL is plain HTTP, so published versions are not synced.
+#   Configure a TLS reverse proxy and an https URL to use released scripts.
 services:
   crabscheduler-server:
     image: ghcr.io/lijc210/crabscheduler-server:latest
+    container_name: crabscheduler-server
     # build:
     #   context: .
-    #   target: combined
+    #   target: server
     restart: unless-stopped
     env_file: .env.server
+    # environment 优先于 env_file：下面固定容器内部地址和路径，避免 .env.* 里
+    # 面向宿主机的值进入容器。${...} 的默认值已经是容器内值；需要覆盖时请在
+    # shell 或项目根 .env 中设置，Compose 插值不会读取 env_file 指定的文件。
+    # env_file 仍提供账号、Agent 令牌、日志级别等变量。
+    # `environment` overrides `env_file`: these entries pin container-internal
+    # paths/addresses. Override them from the shell or the project-root .env;
+    # Compose interpolation does not read files listed under `env_file`.
     environment:
-      CS_BIND: 0.0.0.0:8080
-      CS_WEB_DIR: /app/web/dist
-      CS_SCRIPTS_DIR: '{"default":"/app/scripts"}'
-      CS_SERVER_DATA_DIR: /app/data
+      # dev 模式要求监听回环地址，无法配合端口映射，容器内固定使用生产模式。
+      # Dev mode requires a loopback listener and cannot be used with published ports.
+      ENV: production
+      CS_BIND: ${CS_BIND:-0.0.0.0:8080}
+      CS_WEB_DIR: ${CS_WEB_DIR:-/app/web/dist}
+      # 需要额外工作空间时，用容器内 JSON 覆盖本项，并挂载对应目录。
+      # To add workspaces, override this with container JSON and mount the directories.
+      CS_SCRIPTS_DIR: ${CS_SCRIPTS_DIR:-{"default":"/app/scripts"}}
+      CS_SERVER_DATA_DIR: ${CS_SERVER_DATA_DIR:-/app/data}
     ports:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
     volumes:
@@ -25,15 +53,20 @@ services:
 
   crabscheduler-agent:
     image: ghcr.io/lijc210/crabscheduler-agent:latest
+    container_name: crabscheduler-agent
     # build:
     #   context: .
-    #   target: combined
+    #   target: agent
     init: true
     restart: unless-stopped
     env_file: .env.agent
     environment:
-      CS_SERVER_URL: http://crabscheduler-server:8080
-      CS_AGENT_DATA_DIR: /app/agent-data
+      # 容器间通过服务名访问 Server；TLS 部署时改为反向代理的 https 地址。
+      # Reach the server by service name; switch to the https proxy URL with TLS.
+      CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
+      # 与 Agent 镜像内的 /app/agent-data 卷保持一致。
+      # Must match the /app/agent-data volume in the agent image.
+      CS_AGENT_DATA_DIR: ${CS_AGENT_DATA_DIR:-/app/agent-data}
     volumes:
       - crabscheduler-agent-data:/app/agent-data
 
