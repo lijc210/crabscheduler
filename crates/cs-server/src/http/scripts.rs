@@ -1,17 +1,25 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use cs_core::api::{ScriptDetail, ScriptListResponse, ScriptPath, UpdateScriptRequest};
+use cs_core::api::{
+    ScriptDetail, ScriptFilters, ScriptListResponse, ScriptPath, UpdateScriptRequest,
+};
 
 use crate::error::ApiError;
+use crate::script_filters::HideRules;
 use crate::state::AppState;
+
+/// Apply the global hide rules before rendering the tree.
+fn apply_filters(listing: &mut ScriptListResponse, filters: &ScriptFilters) -> i64 {
+    HideRules::parse(&filters.hide_patterns).apply(listing)
+}
 
 #[utoipa::path(
     get,
     path = "/api/v1/scripts",
     tag = "Scripts",
     security(("ConsoleSession" = [])),
-    responses((status = 200, description = "Script tree and publication metadata", body = ScriptListResponse))
+    responses((status = 200, description = "Script tree and publication metadata; `hiddenCount` counts files hidden by the global rules", body = ScriptListResponse))
 )]
 pub async fn list(State(state): State<AppState>) -> Result<Json<ScriptListResponse>, ApiError> {
     let mut listing = state.scripts.list().await?;
@@ -27,6 +35,8 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<ScriptListRespon
             .map(|f| f.path)
             .collect();
     }
+    // The rules are shared by every workspace, so each listing looks the same.
+    listing.hidden_count = apply_filters(&mut listing, &state.runtime_config.script_filters());
     Ok(Json(listing))
 }
 

@@ -3,5 +3,5 @@ import type { DashboardSummary } from '@/types'
 import { api } from './client'
 
 export const dashboardApi = {
-  summary: () => api.get<DashboardSummary>('/dashboard/summary'),
+  summary: (rangeHours = 24) => api.get<DashboardSummary>(`/dashboard/summary?rangeHours=${rangeHours}`),
 }

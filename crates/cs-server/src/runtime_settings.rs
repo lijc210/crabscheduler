@@ -1,28 +1,31 @@
 use std::sync::Arc;
 
 use cs_core::api::{
-    AgentHeartbeatPolicy, RetentionPolicy, RuntimeSettings, MAX_AGENT_POLL_INTERVAL_SECS,
-    MAX_LOG_CAPTURE_LINES, MAX_LOG_STREAM_KIB,
+    AgentHeartbeatPolicy, RetentionPolicy, RuntimeSettings, ScriptFilters,
+    MAX_AGENT_POLL_INTERVAL_SECS, MAX_LOG_CAPTURE_LINES, MAX_LOG_STREAM_KIB,
 };
 use cs_core::{CsError, CsResult};
 use tokio::sync::{watch, Mutex};
 
-use crate::store::Store;
+use crate::{script_filters, store::Store};
 
 /// One global policy, persisted in the primary database and shared by all workspaces.
 #[derive(Clone)]
 pub struct RuntimeConfig {
     store: Store,
     current: Arc<watch::Sender<RuntimeSettings>>,
+    filters: Arc<watch::Sender<ScriptFilters>>,
     write_lock: Arc<Mutex<()>>,
 }
 
 impl RuntimeConfig {
     pub async fn load(store: Store) -> CsResult<Self> {
         let settings = store.runtime_settings().await?;
+        let filters = store.script_filters().await?;
         Ok(Self {
             store,
             current: Arc::new(watch::Sender::new(settings)),
+            filters: Arc::new(watch::Sender::new(filters)),
             write_lock: Arc::default(),
         })
     }
@@ -31,8 +34,30 @@ impl RuntimeConfig {
         *self.current.borrow()
     }
 
+    pub fn script_filters(&self) -> ScriptFilters {
+        self.filters.borrow().clone()
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<RuntimeSettings> {
         self.current.subscribe()
+    }
+
+    pub fn subscribe_script_filters(&self) -> watch::Receiver<ScriptFilters> {
+        self.filters.subscribe()
+    }
+
+    /// Replace the script hide rules and return the saved state.
+    pub async fn update_script_filters(&self, patterns: Vec<String>) -> CsResult<ScriptFilters> {
+        let patterns = script_filters::validate(&patterns)?;
+        let config = self.clone();
+        tokio::spawn(async move {
+            let _guard = config.write_lock.lock().await;
+            let saved = config.store.save_script_filters(&patterns).await?;
+            config.filters.send_replace(saved.clone());
+            Ok(saved)
+        })
+        .await
+        .map_err(|err| CsError::internal(format!("failed to update script filters: {err}")))?
     }
 
     pub async fn update(&self, policy: AgentHeartbeatPolicy) -> CsResult<RuntimeSettings> {

@@ -22,7 +22,7 @@ WORKDIR /app
 FROM runtime AS agent
 RUN install -d -o crabscheduler -g crabscheduler /app/agent-data
 COPY --from=rust-build /src/target/release/cs-agent /usr/local/bin/cs-agent
-ENV CS_AGENT_RELEASE_DIR=/app/agent-data/script-releases
+ENV CS_AGENT_DATA_DIR=/app/agent-data
 USER crabscheduler
 ENTRYPOINT ["cs-agent"]
 
@@ -34,9 +34,8 @@ RUN apt-get update \
 COPY --from=rust-build /src/target/release/cs-server /usr/local/bin/cs-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
 ENV CS_BIND=0.0.0.0:8080 \
-    CS_DATABASE_URL=sqlite:///app/data/crabscheduler.db \
     CS_SCRIPTS_DIR='{"default":"/app/scripts"}' \
-    CS_SCRIPT_RELEASE_DIR=/app/data/script-releases \
+    CS_SERVER_DATA_DIR=/app/data \
     CS_WEB_DIR=/app/web/dist
 USER crabscheduler
 EXPOSE 8080
@@ -53,12 +52,11 @@ COPY --from=web-build /src/web/dist/ /app/web/dist/
 COPY docker/combined-entrypoint.sh /usr/local/bin/combined-entrypoint
 RUN chmod 0755 /usr/local/bin/combined-entrypoint
 ENV CS_BIND=0.0.0.0:8080 \
-    CS_DATABASE_URL=sqlite:///app/data/crabscheduler.db \
     CS_SCRIPTS_DIR='{"default":"/app/scripts"}' \
-    CS_SCRIPT_RELEASE_DIR=/app/data/script-releases \
+    CS_SERVER_DATA_DIR=/app/data \
     CS_WEB_DIR=/app/web/dist \
     CS_SERVER_URL=http://127.0.0.1:8080 \
-    CS_AGENT_RELEASE_DIR=/app/agent-data/script-releases
+    CS_AGENT_DATA_DIR=/app/agent-data
 USER crabscheduler
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/combined-entrypoint"]

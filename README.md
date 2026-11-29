@@ -12,7 +12,7 @@
 ## 特性
 
 - **调度**：控制台新建任务可选 Cron（5/6 段）或固定间隔（`30s` / `5m` / `2h` / `1d`）；仍可手动触发任务
-- **分发**：Agent 主动轮询，服务端以租约（lease）方式原子分配任务
+- **分发**：Agent 主动发起长轮询，服务端以租约（lease）方式原子分配任务
 - **常驻任务**：保持一个常驻进程运行，异常退出或 Agent 失联后自动重启；禁用任务会停止进程，正常退出后保持停止
 - **节点选择**：任务可选择多个候选执行节点，每次运行只由其中一个节点领取；不选择则自动分配。已有标签要求仍生效
 - **故障恢复**：租约过期自动标记失败；心跳超时的节点显示为离线
@@ -51,7 +51,7 @@ flowchart LR
 执行流程：
 
 1. 调度循环每秒扫描启用中的 Cron/间隔任务，到期则按 `maxConcurrency` 入队；常驻任务在没有活动实例时自动入队；
-2. Agent 轮询 `POST /api/v1/agent/poll`，服务端以租约原子领取任务（`queued → running`）；
+2. Agent 对 `POST /api/v1/agent/contact` 发起长轮询；空闲时连接保持等待，有任务入队后服务端立即以租约原子分配（`queued → running`）；
 3. Agent 在本地通过 `sh -c` 执行命令，普通任务超时会杀掉子进程；常驻任务对异常退出按 1–60 秒退避重启，不设置执行超时；
 4. Agent 回传 `POST /api/v1/agent/runs/result`，记录状态、退出码、输出与耗时；
 5. 服务端将停止上报或超过任务总截止时间的运行标记为失败，避免任务永久卡死。
@@ -102,10 +102,10 @@ docker compose ps
 
 Compose 分别向 Server 和 Agent 注入各自的配置文件；监听地址、容器内数据路径和 Agent 的服务端地址由 Compose 覆盖。
 Compose 默认启动 Server（含 Web 界面）和一个 Agent。任务在 Agent 容器内执行，
-不能直接使用宿主机的命令或文件；如需额外解释器或工具，可扩展 `agent` 镜像。
-命名卷 `server-data` 保存数据库、执行日志和已发布脚本，`scripts` 保存工作空间脚本，
-`agent-data` 保存 Agent 的脚本缓存。Compose 不会导入宿主机已有的数据库或脚本。
-请备份 `server-data` 和 `scripts`，停机保留数据时使用 `docker compose down`，不要加 `-v`。
+不能直接使用宿主机的命令或文件；如需额外解释器或工具，可扩展 `crabscheduler-agent` 镜像。
+命名卷 `crabscheduler-server-data` 保存数据库、执行日志和已发布脚本，`crabscheduler-scripts` 保存工作空间脚本，
+`crabscheduler-agent-data` 保存 Agent 的脚本缓存。Compose 不会导入宿主机已有的数据库或脚本。
+请备份 `crabscheduler-server-data` 和 `crabscheduler-scripts`，停机保留数据时使用 `docker compose down`，不要加 `-v`。
 
 GitHub Release 发布后，CI 会自动构建并推送 Server 与 Agent 的多架构镜像（`linux/amd64`、`linux/arm64`）到
 GitHub Packages / GHCR：`ghcr.io/lijc210/crabscheduler-server`、`ghcr.io/lijc210/crabscheduler-agent`，
@@ -114,6 +114,23 @@ GitHub Packages / GHCR：`ghcr.io/lijc210/crabscheduler-server`、`ghcr.io/lijc2
 预发布版本只生成对应的预发布版本标签。
 组合镜像使用 `CS_*` 环境变量配置两项服务；Agent 默认通过 `http://127.0.0.1:8080` 连接同容器内的 Server。
 独立的 Server、Agent 镜像及现有 Compose 配置仍可分别部署。
+
+### 单容器部署（组合镜像）
+
+`docker-compose.combined.yml` 使用组合镜像，在同一个容器内同时运行 Server 和 Agent：
+
+```bash
+cp .env.server.example .env.server
+cp .env.agent.example .env.agent
+# 在 .env.server 中填写管理员密码，并在两份文件中填写相同的 CS_AGENT_TOKEN
+docker compose -f docker-compose.combined.yml up -d
+```
+
+默认拉取 `ghcr.io/lijc210/crabscheduler:latest`，如需固定版本可修改文件中的 `image`。
+本地构建时，先取消文件内 `build` 段的注释，再执行
+`docker compose -f docker-compose.combined.yml up -d --build`。
+端口与数据卷和分体部署一致：`crabscheduler-server-data` 保存数据库与执行日志，`crabscheduler-scripts` 保存工作空间脚本，
+`crabscheduler-agent-data` 保存 Agent 脚本缓存；停止时使用 `docker compose -f docker-compose.combined.yml down`，不要加 `-v`。
 
 ### 本地开发
 
@@ -158,7 +175,7 @@ cargo run -p cs-server --release
 | ----------------------- | -------------------------------- | ------------------------------------------- |
 | `CS_BIND`               | `127.0.0.1:8080`                 | HTTP 监听地址                               |
 | `ENV`                   | 不设置                           | 精确设为 `dev` 时启用仅本机的控制台免登录模式 |
-| `CS_DATABASE_URL`       | `sqlite://data/crabscheduler.db` | 数据库连接串                                |
+| `CS_SERVER_DATA_DIR`    | `data`                           | 数据根目录，数据库与发布脚本存放于此        |
 | `CS_AGENT_TOKEN`        | 必填                             | Agent 鉴权 Bearer Token，至少 16 字符，不接受旧版默认令牌 |
 | `CS_ADMIN_USERNAME`     | 非开发模式必填                    | 内置管理员用户名，不区分大小写 |
 | `CS_ADMIN_PASSWORD`     | 非开发模式必填                    | 内置管理员密码，12–256 字节；修改后重启服务 |
@@ -171,12 +188,12 @@ cargo run -p cs-server --release
 ### 控制台账号
 
 内置管理员仅由服务端环境变量配置，不写入数据库。管理员在「用户管理」中可创建、停用、启用或删除普通用户，以及重置密码。
-管理员为普通用户选择「只读」或「读写」，并勾选其可访问的工作空间。普通用户看不到未授权的空间；没有授权的账号仍可登录，但不能查看空间数据。升级前已有的普通账号默认为无空间授权，需要管理员重新分配。
+管理员为普通用户选择「只读」或「读写」，并勾选其可访问的工作空间、全局执行节点和 Agent 标签。执行节点列表按授权过滤；节点授权与标签授权为并集，标签匹配 Agent 上报的任务匹配标签。未选择节点和标签时，用户可见授权空间内的全部节点。没有授权的账号仍可登录，但不能查看空间数据。升级前已有的普通账号默认为无空间授权，需要管理员重新分配。
 - **只读**：查看授权空间的任务、脚本、执行日志和节点等数据。
 - **读写**：还可运行任务、修改任务配置、编辑和发布脚本。
 - **仅管理员**：管理用户、停止或恢复节点接收任务、清理退役节点、修改全局 Agent 上报策略和日志截取设置。
 
-空间授权限制的是控制台访问，不隔离 Agent 上运行的命令。请只向可信人员授予读写权限。
+空间和节点授权用于筛选控制台可访问空间及可见节点，不构成 Agent 执行沙箱；读写用户仍可配置任务命令。请只向可信人员授予读写权限。
 普通用户的权限和 Argon2id 密码哈希保存在主 SQLite 数据库。退出、停用、删除、重置密码或修改权限会注销相应会话；会话最长 8 小时，服务重启后需重新登录。
 
 本机开发时，在 `.env.server` 中设 `ENV=dev` 并重启后端，可直接以管理员身份打开控制台，无需密码或会话 Cookie。后端只允许监听回环地址（例如 `127.0.0.1:8080`），控制台也只接受 `localhost` 或回环地址作为访问主机名。不要把此模式通过代理、隧道或对外监听的前端暴露给其他机器。Agent 的 Bearer Token 不受影响。取消 `ENV=dev` 并重启后恢复正常登录。
@@ -187,11 +204,10 @@ Agent 配置：
 | --------------------------- | --------------------------- | ---------------------------------------- |
 | `CS_SERVER_URL`             | `http://127.0.0.1:8080`     | 控制平面地址                             |
 | `CS_AGENT_TOKEN`            | `dev-agent-token-change-me` | 与服务端一致                             |
+| `CS_AGENT_DATA_DIR`         | `data/agent`                | 数据根目录，发布脚本缓存存放于此         |
 | `CS_AGENT_NAME`             | 主机名                      | 节点名称（与 hostname 一起作为唯一标识） |
 | `CS_AGENT_CAPACITY`         | `4`                         | Agent 的启动并发容量，所有工作空间共享 |
-| `CS_AGENT_LABEL`            | 空                          | 执行节点页面原样显示的标签，不参与任务匹配 |
-| `CS_AGENT_LABELS`           | 空                          | `env=dev,zone=a` 形式的任务匹配标签，不在执行节点页面显示 |
-| `CS_AGENT_WORKSPACES`       | 不设置                      | 逗号分隔的工作空间 ID；不设置时只连接默认空间（最多 32 个） |
+| `CS_AGENT_LABELS`           | `["env=dev","zone=local"]` | JSON 字符串数组形式的任务匹配标签，例如 `["env=dev","zone=a"]` |
 | `CS_LOG`                    | `info`                      | tracing 过滤规则                         |
 
 节点启动时从 `.env.agent` 或环境中读取 `CS_AGENT_CAPACITY`，有效范围为 1–256。升级时将旧启动脚本中的 `--capacity` 迁移到此环境变量。管理员也可以在「执行节点 → 更多操作 → 修改并发容量」调高或调低新版 Agent 的容量。页面配置保存在主数据库，按节点名称和主机名识别，所有工作空间共享；留空保存后恢复启动配置。Agent 通过上报接收变更，无需重启；调低容量时已在执行的任务继续完成。
@@ -200,26 +216,27 @@ Agent 配置：
 
 ```dotenv
 CS_SCRIPTS_DIR='{"default":"scripts","ops":"/srv/ops-scripts"}'
-CS_AGENT_WORKSPACES=default,ops
 ```
 
-目录须预先存在，以规范化路径唯一绑定工作空间 ID；不能重复或嵌套。ID 以小写字母开头，最多 48 个字符，可用小写字母、数字、`-` 和 `_`。升级时把原脚本目录留在 `default`，现有任务、运行、节点和发布仍使用原数据库，无需迁移。服务端首次启动会固定默认空间（优先使用 `default`，没有则选 ID 排序后的第一项）；之后不能移除默认空间或将已登记的 ID 改绑到其他目录。仅删除其他空间的配置不会删除数据，可用原 ID 和目录重新加入。
+Agent 只注册一个全局节点身份；启动时自动发现服务端配置的工作空间（最多 32 个），无需单独配置空间列表。节点 ID、在线状态、标签和接收任务设置在所有空间相同，任务、脚本、运行记录及其发布状态仍按空间隔离。
 
-切换控制台顶部的工作空间后，总览、任务管理、脚本管理、执行记录和执行节点均只显示该空间。其他空间的数据存放在主数据库同级的 `<数据库文件名>.workspaces/<ID>.sqlite`，备份时应与主数据库及脚本发布存储一起保留。工作空间是数据和调度隔离，不是用户级权限边界；Agent 仍使用服务端统一配置的令牌。
+目录须预先存在，以规范化路径唯一绑定工作空间 ID；不能重复或嵌套。ID 以小写字母开头，最多 48 个字符，可用小写字母、数字、`-` 和 `_`。升级时把原脚本目录留在 `default`，现有任务、运行和发布仍使用原数据库；旧版各空间的重复节点 ID 会在 Agent 首次联系空间时自动归并为全局节点 ID，无需手动迁移。服务端首次启动会固定默认空间（优先使用 `default`，没有则选 ID 排序后的第一项）；之后不能移除默认空间或将已登记的 ID 改绑到其他目录。仅删除其他空间的配置不会删除数据，可用原 ID 和目录重新加入。
+
+切换控制台顶部的工作空间后，总览、任务管理、脚本管理和执行记录只显示该空间的数据；执行节点显示全局节点身份及当前空间的发布状态。其他空间的数据存放在主数据库同级的 `<数据库文件名>.workspaces/<ID>.sqlite`，备份时应与主数据库及脚本发布存储一起保留。工作空间是数据和调度隔离，不是用户级权限边界；Agent 会轮询所有已配置空间，仍使用服务端统一配置的令牌。
 
 ### 执行日志存储
 
 在「参数配置 → 执行日志回传」可设置头部和尾部的保留行数（默认 100 和 1000），以及单流原始日志大小上限（默认 256 KiB，可设置为 1–10240 KiB，最高 10 MiB）。Agent 对 stdout 和 stderr 分别应用这三个参数，头尾重叠时不重复，截断时会标注。行数设为 0 可关闭对应部分，两项都为 0 时不回传这两个流。若特殊字符经过 JSON 编码后超过回传大小限制，Agent 会进一步截取并标注；退出码和执行错误诊断不参与截取。配置保存到主数据库，更新后的 Agent 下次领取任务时生效。升级时，原值等于旧默认 1024 KiB 的配置会切换到 256 KiB，其他值保留。历史日志和旧 Agent 回传的合并输出保持原样。
 
-任务结束后，服务端将 Agent 回传的输出和错误写到对应工作空间数据库旁的 `<数据库文件名>.run-logs/`，例如 `data/crabscheduler.db.run-logs/`。每次有日志的执行生成一个 JSON 文件，按任务 ID 分目录。SQLite 仅保存执行状态、退出码、耗时以及文件校验引用；列表接口不加载日志，打开执行详情时才读取文件。删除任务时也会清理该任务的日志。
+任务结束后，服务端将 Agent 回传的输出和错误写到对应工作空间数据库旁的 `<数据库文件名>.run-logs/`，例如 `data/crabscheduler.db.run-logs/`。每次有日志的执行生成一个 JSON 文件，按任务 ID 分目录。SQLite 仅保存执行状态、退出码、耗时以及文件校验引用；列表接口不加载日志，打开执行详情时才读取文件。删除任务默认保留执行记录和日志（任务行打上 `deleted_at` 墓碑后不再调度），只有带 `?purge=true` 的彻底删除才会清理该任务的记录和日志目录。
 
 在「参数配置 → 数据保留与清理」可设置执行记录、服务端发布版本和 Agent 本地版本的保留期限或数量。新部署默认保留最近 30 天的已完成执行记录、最近 10 个服务端发布版本和最近 5 个 Agent 本地版本。升级不会覆盖原有设置；管理员可点击「填入默认值」，再保存使其生效。设为 `0` 可关闭对应的自动清理。保留参数保存在主数据库中，保存后无需重启。服务端在启动时、保留配置变更后及每小时检查过期记录和对应日志文件。排队中和执行中的任务不受影响，日志删除失败后会重试。SQLite 文件不会自动缩小，释放的空间可由后续写入重用。
 
 升级时服务端会在启动阶段自动迁移已有日志，文件写成功后才清空对应的旧数据库字段。迁移期间 API 尚不可用，历史记录较多时请预留启动时间。请在升级前备份数据库，并保证数据库所在目录有足够空间且可写。迁移不会自动压缩 SQLite 文件。部署、重建容器或恢复备份时，请将数据库和对应的 `.run-logs/` 目录一起保留，并勿将日志目录暴露为静态文件。内存数据库使用临时日志目录，进程退出后不保留。
 
-Agent 用一次批量上报为各空间注册或更新心跳，提交版本状态、待确认任务结果并领取任务。服务端在空间之间分配同一份空闲容量；Agent 会轮换领取顺序。任务完成会触发短时间内合并回传，不必等待下一次周期上报。版本清单、缺少的文件仍单独下载；各空间独立校验安装。旧版 Agent 仍可通过原接口连接默认空间；升级时先更新服务端。
+Agent 用单一节点身份进行批量上报，为各空间提交版本状态、待确认任务结果并领取任务。服务端在空间之间分配同一份空闲容量；Agent 会轮换领取顺序。任务完成会触发短时间内合并回传，不必等待下一次周期上报。版本清单、缺少的文件仍单独下载；各空间独立校验安装。旧版 Agent 仍可通过原接口连接默认空间；升级时先更新服务端。
 
-在「执行节点 → 更多操作」中，管理员可停止或恢复节点接收新任务。这个设置按工作空间保存，与在线／离线状态独立；节点重连、重新注册（同一名称和主机名）及服务重启均不会重置。停用后节点仍上报心跳并回传已领取任务的结果。仅绑定该节点的待执行任务继续排队，恢复后可正常领取。
+在「执行节点 → 更多操作」中，管理员可停止或恢复全局节点接收新任务。这个设置在所有工作空间生效，与在线／离线状态独立；节点重连、重新注册（同一名称和主机名）及服务重启均不会重置。停用后节点仍上报心跳并回传已领取任务的结果。仅绑定该节点的待执行任务继续排队，恢复后可正常领取。
 
 永久退役时，请先在部署端停止 Agent，等节点在控制台显示离线，再从「更多操作」选择「清理退役节点」。节点还有未完成的执行或任务绑定时，服务端会拒绝清理；清理成功后仍保留历史执行与日志。此操作不会停止或阻止 Agent 重新注册。
 
@@ -264,25 +281,30 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 | POST             | `/auth/login`                 | 以 `username`、`password` 登录，返回身份并设置会话 Cookie |
 | GET              | `/auth/me`                    | 查询当前登录身份 |
 | POST             | `/auth/logout`                | 注销会话并清除 Cookie |
-| GET/POST         | `/users`                      | 管理员列出普通用户 / 创建用户（`username`、`password`，可选 `canWrite`、`workspaceIds`） |
-| PATCH/DELETE     | `/users/{username}`           | 管理员修改 `enabled`、`password`、`canWrite`、`workspaceIds` 中的任意字段 / 删除用户 |
+| GET/POST         | `/users`                      | 管理员列出普通用户 / 创建用户（`username`、`password`，可选 `canWrite`、`workspaceIds`、`agentIds`、`agentLabels`） |
+| PATCH/DELETE     | `/users/{username}`           | 管理员修改 `enabled`、`password`、`canWrite`、`workspaceIds`、`agentIds`、`agentLabels` 中的任意字段 / 删除用户 |
 | GET              | `/workspaces`                 | 获取授权空间的 `ids`、`defaultId`（无授权时为 `null`）和 `gitRepositories` |
-| GET              | `/dashboard/summary`          | 仪表盘统计                                                   |
+| GET              | `/user-agent-options`         | 管理员读取用户授权可选的节点和 Agent 标签 |
+| GET              | `/dashboard/summary`          | 仪表盘统计（`rangeHours` 时间范围，默认 24 小时，`0` 表示不限时间） |
 | GET/POST         | `/jobs`                       | 任务列表（可按 `agentId` 匹配候选节点和标签）/ 创建任务        |
-| GET/PATCH/DELETE | `/jobs/{id}`                  | 任务详情 / 更新 / 删除；创建或更新支持 `execution`（`runtimeId`、`args`、`env`）和 `notification`（`webhookId`、`events`），传 `null` 清除相应设置 |
+| GET/PATCH/DELETE | `/jobs/{id}`                  | 任务详情 / 更新 / 删除；删除默认只做软删除（停止调度、从列表和统计消失，但保留执行记录与日志），传 `?purge=true` 才连同执行记录和日志文件一并物理删除；创建或更新支持 `execution`（`runtimeId`、`args`、`env`）和 `notification`（`webhookId`、`events`），传 `null` 清除相应设置 |
 | GET              | `/execution-runtimes`         | 列出可选运行时（仅 `id` 和 `name`） |
 | GET/PUT          | `/settings/execution-runtimes` | 管理员读取或整体保存运行时数组（`id`、`name`、`program`、`args`、`env`） |
 | GET              | `/webhooks`                   | 列出可选 Webhook（仅 `id` 和 `name`） |
+| GET              | `/webhooks/defaults`          | 读取新建任务/工作流的默认通知设置（不含 Webhook 密钥信息） |
 | GET/PUT          | `/settings/webhooks`          | 管理员读取或整体保存 Webhook 数组（`id`、`name`、`url`、可选 `headers` 字符串映射），新建项省略 `id` |
+| PUT              | `/settings/webhook-defaults`  | 管理员保存新建任务/工作流的默认通知渠道和通知事件；渠道可设为不发送通知 |
 | POST             | `/jobs/{id}/trigger`          | 立即手动运行                                                 |
 | GET              | `/jobs/{id}/schedule-preview` | 预览未来最多 10 次计划触发时间（暂停或仅手动任务不返回时间） |
 | GET              | `/jobs/{id}/runs`             | 任务的运行历史（分页，不含日志）                             |
-| GET/POST         | `/workflows`                  | 工作流列表 / 创建（`name`、`scheduleKind`、`scheduleExpr`、按顺序排列的 `stepJobIds`） |
-| GET/PUT/DELETE   | `/workflows/{id}`             | 工作流详情 / 更新 / 删除；运行中的工作流不可修改或删除       |
+| GET/POST         | `/workflows`                  | 工作流列表 / 创建（`name`、`scheduleKind`、`scheduleExpr`、统一 `notification`、按顺序排列的 `steps`） |
+| GET/PUT/DELETE   | `/workflows/{id}`             | 工作流详情 / 更新 / 删除；运行中需先暂停定时调度才能修改，仍运行时不可删除 |
+| PATCH            | `/workflows/{id}/enabled`     | 启用或暂停工作流定时调度；不取消已排队或运行中的实例         |
+| GET              | `/workflows/{id}/schedule-preview` | 预览未来最多 10 次工作流计划触发时间                   |
 | POST             | `/workflows/{id}/trigger`     | 手动触发一次工作流，返回 `workflowRunId`                     |
 | GET              | `/workflow-runs`              | 工作流执行记录（分页，步骤状态摘要）                         |
 | GET              | `/workflow-runs/{id}`         | 工作流运行详情和步骤执行记录                                 |
-| GET              | `/runs`                       | 工作空间运行记录（支持 `jobId`、`agentId`、`status` 过滤，不含日志） |
+| GET              | `/runs`                       | 工作空间运行记录（支持 `jobId`、`agentId`、`status`、`queuedAfter` 过滤，不含日志） |
 | GET              | `/runs/{id}`                  | 运行详情（`output` 为 stdout 或历史输出，`stderr` 为标准错误，`error` 为执行错误） |
 | GET              | `/agents`                     | 执行节点列表，含在线状态、接收任务设置、启动容量 `capacity`、容量覆盖 `capacityOverride`、脚本版本和当前空间执行中数量 `runningCount` |
 | PUT              | `/agents/:id/capacity`        | 管理员设置节点共享并发容量，JSON 请求体为 `1`–`256` 的整数，或 `null` 恢复启动配置 |
@@ -291,13 +313,15 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 | PUT              | `/settings/agent-heartbeat`   | 保存 `pollIntervalSecs`、`checkIntervalSecs`、`offlineAfterSecs`，返回生效配置 |
 | PUT              | `/settings/log-capture`       | 保存 `headLines`、`tailLines`、`maxStreamKiB`（每流分别应用），返回生效配置 |
 | PUT              | `/settings/retention`         | 管理员保存 `runRetentionDays`、`scriptReleaseRetentionCount`、`agentReleaseRetentionCount`，返回生效配置 |
+| GET/PUT          | `/settings/script-filters`    | 读取／管理员保存脚本隐藏规则 `hidePatterns`（通配符数组，规则全局对所有工作空间生效） |
 | GET/PUT          | `/backups/policy`             | 管理员读取或保存自动备份开关、间隔小时数（1–8760）和保留份数（1–100）；保存后立即按保留数清理旧文件 |
 | GET/POST          | `/backups/{kind}`             | 管理员列出或立即创建 `tasks`、`workflows`、`settings`、`users` 类型备份 |
+| POST             | `/backups/bundle`             | 管理员生成包含全部分类的单个 YAML 备份文件 |
 | GET              | `/backups/{kind}/{id}`        | 下载备份 YAML 内容                                           |
 | POST             | `/backups/{kind}/restore`     | 管理员导入 YAML；任务/工作流可选择工作空间及冲突策略           |
 | PATCH            | `/agents/{id}`                | 管理员设置 `acceptsTasks`（`true` 恢复，`false` 停止接收新任务） |
 | DELETE           | `/agents/{id}`                | 管理员清理离线节点的记录；仍在线、有未完成执行或有任务绑定时返回 `409` |
-| GET              | `/scripts`                    | 列出脚本和目录，含 `versionSource`、`releasedVersion`、可直接执行的 `releasedScripts` 和全部 `releasedFiles` |
+| GET              | `/scripts`                    | 列出脚本和目录，含 `versionSource`、`releasedVersion`、可直接执行的 `releasedScripts`、全部 `releasedFiles` 和按隐藏规则过滤掉的 `hiddenCount` |
 | POST             | `/scripts`                    | 新建空脚本，不覆盖同名文件                                   |
 | POST             | `/script-directories`         | 新建目录（上级目录需存在）                                   |
 | GET              | `/scripts/{path}`             | 读取脚本，支持子目录                                         |
@@ -306,30 +330,44 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 | GET/POST         | `/script-commits`             | 预览新增、修改和删除／提交已确认的全部改动（`paths`、`revision`、`message`），不推送或发布 |
 | GET              | `/agent/script-releases/{commit}` | 获取已发布版本的完整文件清单（Agent 令牌）                  |
 | GET              | `/agent/script-releases/{commit}/blobs/{sha256}` | 下载该清单内的单个文件（Agent 令牌）          |
-| POST             | `/agent/contact`              | 批量注册、心跳、领任务、版本状态及结果回传（需 Bearer Token）   |
+| POST             | `/agent/contact`              | 批量注册、心跳、领任务、版本状态及结果回传；Agent 可请求长轮询（需 Bearer Token） |
+| GET              | `/agent/workspaces`           | Agent 查询需注册的全部工作空间（需 Bearer Token） |
 | POST             | `/agent/register`             | 默认空间旧版 Agent 注册（需 Bearer Token）                   |
 | POST             | `/agent/heartbeat`            | Agent 心跳（需 Token）                                       |
 | POST             | `/agent/poll`                 | 拉取任务，同时刷新心跳（需 Token）                           |
 | POST             | `/agent/runs/result`          | 回传执行结果（需 Token）                                     |
 
-新建任务可按节点或按任务匹配标签选择候选节点（标签由 `CS_AGENT_LABELS` 上报）。多个标签需全部匹配。随机执行在触发时从在线且接收任务的候选节点中选一个；全部执行为触发时每个匹配的已注册节点生成一条记录，离线或停止接收的节点恢复后可领取。最大并发按批次计算，每次触发算一个批次，批次内还有排队或运行中的记录就占用一个名额。
+新建任务可按节点或按任务匹配标签选择候选节点（标签由 `CS_AGENT_LABELS` 上报）。多个标签需全部匹配。定时触发只会为在线且接收任务的匹配节点排队；没有可用节点时跳过本次触发，不在节点恢复后补跑。随机执行从可用节点中选一个；定时的全部执行只为可用节点各建一条记录。手动触发保留排队语义，指定节点离线时可在恢复后领取。最大并发按批次计算，每次触发算一个批次，批次内还有排队或运行中的记录就占用一个名额。
 
 任务接口使用 `agentIds`（节点 UUID 数组）和 `labels`（键值对象）限制候选节点，传空数组或空对象可解除相应限制；两项同时设置时须同时满足。`executionMode` 可设为 `random_one` 或 `all`；`all` 要求至少一个节点或标签。新建时 API 省略 `executionMode` 保留兼容行为 `first_available`（由符合条件的节点领取一次），更新时省略则保留原值。手动触发响应的 `runIds` 包含本批次全部执行记录，`runId` 仍指向其中第一条。分配到指定节点的排队记录通过 `targetAgentId` 标识目标。
 
-工作流按 `stepJobIds` 的顺序串行执行，只有前一步成功后才会排入下一步；失败会将剩余步骤标记为跳过。工作流步骤任务不会单独进入任务调度或普通任务记录列表，也不能通过单任务接口触发。步骤必须是普通单节点执行任务，不能是常驻任务或 `executionMode: all`。每个任务最多属于一个工作流；删除工作流后任务恢复为普通任务，其原有调度设置会保留。
+工作流按 `steps` 数组顺序串行执行，只有前一步成功后才会排入下一步；失败会将剩余步骤标记为跳过。每个步骤由工作流独立持有，可分别配置名称、发布脚本、运行时、参数、环境变量、超时和标签；步骤标签用于匹配执行节点。`notification` 针对整条工作流的开始、成功和失败事件发送一次，不占用普通任务记录。运行时会快照工作流配置。升级迁移会将旧工作流引用的任务配置复制为步骤定义，并保留原任务记录，使原任务恢复为独立普通任务；删除工作流不影响这些任务或历史运行记录。
 
-「配置管理」支持按任务、工作流、参数配置和用户分别导出/导入 YAML，并可设置自动备份间隔及每类备份保留数。任务和工作流备份按空间分组，导入时可选择空间；合并会保留目标中同 ID 项，覆盖会更新同 ID 项，目标中未匹配的项不删除。参数配置是全局设置；用户备份不含密码，恢复的账号会停用，管理员需重置密码后启用。任务环境变量和脚本文件不包含在 YAML 中。配置文件可能含有命令、参数、Webhook 地址或请求头等敏感数据，请妥善保管。
+「配置管理」提供“备份”和“恢复”两个手动操作：备份将任务、工作流、参数配置和用户全部保存到一个 YAML 文件；恢复时可勾选要恢复的分类，并可选择任务/工作流的工作空间及冲突处理方式。合并会保留目标中同 ID 项，覆盖会更新同 ID 项，目标中未匹配的项不删除。自动备份仍按分类保存，并可设置备份间隔及每类保留数。参数配置是全局设置；用户备份不含密码，恢复的账号会停用，管理员需重置密码后启用。任务环境变量和脚本文件不包含在 YAML 中。配置文件可能含有命令、参数、Webhook 地址或请求头等敏感数据，请妥善保管。
 
 控制台接口使用登录 Cookie。未授权的空间返回 `404`；只读用户尝试写入授权空间时返回 `403`。不带空间前缀的兼容接口仍指向服务端默认空间，并检查该空间的授权。`/health` 不需登录，`/agent/*` 继续使用独立的 Agent Bearer Token。
 
 脚本和目录使用相对当前工作空间脚本根目录的路径，例如 `deploy/release.sh`。新建时发送 `{"name":"deploy/release.sh"}`；读取或保存时使用 `/scripts/deploy/release.sh`。隐藏路径和符号链接不对外开放。
 
+「脚本管理」顶部的「隐藏规则」用于把日志、缓存等无关文件从脚本列表和脚本选择器中过滤掉。规则用一个多行文本框维护，形如 `.gitignore`：一行一条通配符，空行和以 `#` 开头的注释行会被忽略，例如：
+
+```
+*.pyc
+__pycache__
+# 只隐藏某个目录下的日志
+macos/*.log
+```
+
+首次使用（管理员尚未保存过规则）时默认启用一组保守规则：`__pycache__`、`*.pyc`、`*.pyo`、`node_modules`、`*.tmp`、`*.swp`、`*.bak`、`*~`，只过滤缓存和构建产物。弹窗里的「填入默认规则」可随时把这份清单写回编辑框。一旦管理员保存过规则，就以保存的内容为准——清空并保存后默认规则不会再次出现。
+
+规则保存在主数据库的全局配置中，对所有工作空间和所有浏览器一致生效；只有管理员可以修改，其他用户只能查看。匹配不区分大小写：`*`、`?` 只匹配同一层内的字符，`**` 可跨目录；不含 `/` 的规则匹配任意层级的文件或目录名，含 `/` 的规则匹配相对路径，以 `/` 开头则锚定脚本根目录。规则只影响列表展示，被隐藏的文件仍可被已有任务执行，也可按完整路径直接读写。
+
 ### 脚本版本与增量发布
 
 脚本版本与发布始终可用。现有任务仍可按原命令或绝对路径执行，切换到已发布版本须显式修改任务。
 
-1. **管理端**：在 `CS_SCRIPTS_DIR` 中为各工作空间指定独立 Git 工作区根目录或普通目录。服务启动时只检查该目录本身，不向父目录查找仓库。升级时可以删除 `CS_SCRIPT_RELEASE_ENABLED` 和 `CS_SCRIPT_PUBLISH_TOKEN`，并确认服务端和 Agent 配置了相同的随机令牌。将 `CS_SCRIPT_RELEASE_DIR` 放在脚本目录和 Web 静态目录之外并持久化；`CS_BACKUP_DIR` 由服务定期创建 YAML 备份。数据库、发布文件和 YAML 备份仍应纳入服务端主机的离线备份。
-2. **执行端**：为升级后的 Unix Agent 设置 `CS_SERVER_URL=https://管理端域名` 和匹配的 `CS_AGENT_TOKEN`。在管理端前配置 TLS 反向代理；明文 HTTP 只对 `127.0.0.1` / `::1` 的本地 Agent 开放版本同步，方便开发。给每个 Agent 配置私有且可写、可执行的 `CS_AGENT_RELEASE_DIR`，建议持久化。Agent 不需要挂载 Git 工作区，不需要 Git、SSH 或仓库凭据，也不用开放入站端口。
+1. **管理端**：在 `CS_SCRIPTS_DIR` 中为各工作空间指定独立 Git 工作区根目录或普通目录。服务启动时只检查该目录本身，不向父目录查找仓库。升级时可以删除 `CS_SCRIPT_RELEASE_ENABLED` 和 `CS_SCRIPT_PUBLISH_TOKEN`，并确认服务端和 Agent 配置了相同的随机令牌。将 `CS_SERVER_DATA_DIR` 放在脚本目录和 Web 静态目录之外并持久化，数据库与发布文件都存放在其中；`CS_BACKUP_DIR` 由服务定期创建 YAML 备份。数据库、发布文件和 YAML 备份仍应纳入服务端主机的离线备份。
+2. **执行端**：为升级后的 Unix Agent 设置 `CS_SERVER_URL=https://管理端域名` 和匹配的 `CS_AGENT_TOKEN`。在管理端前配置 TLS 反向代理；明文 HTTP 只对 `127.0.0.1` / `::1` 的本地 Agent 开放版本同步，方便开发。给每个 Agent 配置私有且可写、可执行的 `CS_AGENT_DATA_DIR`，建议持久化。Agent 不需要挂载 Git 工作区，不需要 Git、SSH 或仓库凭据，也不用开放入站端口。
 3. **提交与发布**：编辑脚本后先保存，再点击「刷新」旁的「提交版本」，确认新增、修改和删除清单并填写说明。提交不推送、不自动发布。发布时在「版本与发布」选择已保存版本，无需输入令牌。当前发布版本不可重复发布；重新发布旧版本即可回滚，不会还原工作目录中的文件。
    - **Git**：本地提交包含暂存和工作区改动，不含 Git 忽略的未跟踪文件。管理进程需要对工作区及 `.git` 有写权限，并能读取 Git 的 `user.name` 和 `user.email`。合并、变基、冲突、拉取和推送仍由宿主机处理。单脚本历史沿当前 `HEAD` 的第一父链查找，不追踪重命名前的路径。
    - **普通目录**：SQLite 保存版本清单及说明，文件内容按 SHA-256 存储；不包含隐藏条目、空目录，也不支持嵌套 Git 仓库。「脚本版本」按路径显示新增、修改和删除历史；已删除的脚本可在「版本与发布」中输入原路径查询。发布旧快照不读取当前目录。快照历史每页最多 100 条。
@@ -337,10 +375,10 @@ Agent 用一次批量上报为各空间注册或更新心跳，提交版本状�
 
 发布只取所选 Git 提交或目录快照中的普通文件及依赖，不包含未提交改动。不支持符号链接、Git 子模块和 Git LFS 指针；上限为 4096 个文件、单文件 16 MiB、总计 256 MiB。Agent 按 SHA-256 复用已下载文件，按清单校验并安装完整版本；如果同步失败，任务继续排队，不使用其他版本替代。
 
-- 服务端发布版本保留数：在「配置管理 → 数据保留与清理」设置。例如设为 `10`，每个工作空间保留最近发布的 10 个不同版本（重复发布同一版本按一个计算）。仍被执行记录引用的版本继续保留。Git 提交历史和普通目录快照历史不受影响，旧版本仍可从原提交或快照重新发布。服务端会清理没有清单引用的发布文件；如果有暂未配置的历史工作空间，则暂停共享文件清理。`CS_SCRIPT_RELEASE_DIR` 需由这一套服务端及其工作空间数据库独占。
+- 服务端发布版本保留数：在「配置管理 → 数据保留与清理」设置。例如设为 `10`，每个工作空间保留最近发布的 10 个不同版本（重复发布同一版本按一个计算）。仍被执行记录引用的版本继续保留。Git 提交历史和普通目录快照历史不受影响，旧版本仍可从原提交或快照重新发布。服务端会清理没有清单引用的发布文件；如果有暂未配置的历史工作空间，则暂停共享文件清理。`CS_SERVER_DATA_DIR` 需由这一套服务端及其工作空间数据库独占。
 - Agent 本地版本保留数：在同一页面设置。新版 Agent 在下次上报时收到该值，各工作空间独立清理旧的本地版本。当前发布、等待领取的版本和执行中的版本受保护，因此缓存可暂时超过配置值。被淘汰的版本有需要时会重新拉取。
 
-发布或回滚后，Agent 下次轮询或发心跳时会发现当前发布版本并在后台自动增量拉取，无需任务入队；离线节点恢复联系时只发现当时的当前发布版本。排队任务锁定的版本不变，缺少时优先拉取。失败按版本退避重试，并随下一次联系上报。
+发布或回滚后，等待中的 Agent 长轮询会被唤醒并发现当前发布版本，在后台自动增量拉取，无需任务入队；离线节点恢复联系时只发现当时的当前发布版本。排队任务锁定的版本不变，缺少时优先拉取。失败按版本退避重试，并随下一次联系上报。
 
 「执行节点」在「本地脚本版本」处显示节点最近校验的版本、首次发布时间和说明，并标注该节点对当前发布版本的同步状态：`ready`（已就绪）、`not_ready`（待拉取）、`failed`（拉取失败）。新版 Agent 从批量上报响应读取服务端统一的上报间隔，不读取 Agent 侧的 `CS_AGENT_POLL_INTERVAL_MS`。页面刷新间隔可单独选择，默认 30 秒，不影响 Agent 上报。
 
@@ -379,8 +417,7 @@ make agent        # 启动执行节点
 
 - **调度状态在内存中**：调度器为每个任务维护下一次触发时间；任务定义变更（`updatedAt`）后
   自动重新计算。长时间停机不会产生补跑风暴。
-- **领取任务不依赖长连接**：Agent 主动轮询 + 租约，天然适配 NAT/防火墙，后续可平滑替换为
-  gRPC 双向流。
+- **领取任务不依赖服务端反向连接**：Agent 主动发起长轮询 + 租约，天然适配 NAT/防火墙；
 - **任务执行隔离**：Agent 通过子进程执行命令，超时杀进程；输出超限截断，避免撑爆内存与数据库。
 - **脚本即任务**：新建任务时从 `CS_SCRIPTS_DIR` 选择脚本，任务保存脚本绝对路径并由 Agent 直接执行；
   在「脚本管理」中保存脚本时会自动补上执行权限。

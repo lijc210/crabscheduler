@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use cs_core::api::ScriptVersionSource;
 use cs_core::release::sha256;
 use cs_core::CsResult;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -26,6 +26,7 @@ pub struct AppState {
     pub(crate) snapshot_scan: Arc<Mutex<()>>,
     pub(crate) release_files: Arc<RwLock<()>>,
     pub(crate) planned_runs: Arc<RwLock<HashMap<Uuid, PlannedRun>>>,
+    pub(crate) queue_notify: Arc<Notify>,
 }
 
 pub(crate) struct PlannedRun {
@@ -56,6 +57,7 @@ impl AppState {
             snapshot_scan: Arc::default(),
             release_files: Arc::default(),
             planned_runs: Arc::default(),
+            queue_notify: Arc::default(),
         })
     }
 }

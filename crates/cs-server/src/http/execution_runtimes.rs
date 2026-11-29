@@ -1,21 +1,61 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use axum::{extract::State, Json};
+use axum::{extract::State, Extension, Json};
 use cs_core::api::{valid_workspace_id, ExecutionRuntime, ExecutionRuntimeOption};
 use cs_core::model::Labels;
 use cs_core::{CsError, CsResult};
+use serde::Serialize;
+use utoipa::ToSchema;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{error::ApiError, state::AppState, workspaces::Workspaces};
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RuntimeSettingsEntry {
+    id: String,
+    name: String,
+    program: String,
+    args: Vec<String>,
+    env: Labels,
+    in_use: bool,
+}
+
+impl RuntimeSettingsEntry {
+    fn new(runtime: ExecutionRuntime, in_use: bool) -> Self {
+        Self {
+            id: runtime.id,
+            name: runtime.name,
+            program: runtime.program,
+            args: runtime.args,
+            env: runtime.env,
+            in_use,
+        }
+    }
+}
 
 #[utoipa::path(
     get,
     path = "/api/v1/settings/execution-runtimes",
     tag = "Settings",
     security(("ConsoleSession" = [])),
-    responses((status = 200, description = "Configured execution runtimes", body = [ExecutionRuntime]))
+    responses((status = 200, description = "Configured execution runtimes and usage", body = [RuntimeSettingsEntry]))
 )]
-pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<ExecutionRuntime>>, ApiError> {
-    Ok(Json(state.primary_store.execution_runtimes().await?))
+pub(super) async fn list(
+    State(state): State<AppState>,
+    Extension(workspaces): Extension<Arc<Workspaces>>,
+) -> Result<Json<Vec<RuntimeSettingsEntry>>, ApiError> {
+    let in_use = runtime_usage(&workspaces).await?;
+    let runtimes = state.primary_store.execution_runtimes().await?;
+    Ok(Json(
+        runtimes
+            .into_iter()
+            .map(|runtime| {
+                let used = in_use.contains(&runtime.id);
+                RuntimeSettingsEntry::new(runtime, used)
+            })
+            .collect(),
+    ))
 }
 
 #[utoipa::path(
@@ -48,12 +88,13 @@ pub async fn options(
     tag = "Settings",
     security(("ConsoleSession" = [])),
     request_body = [ExecutionRuntime],
-    responses((status = 200, description = "Saved execution runtimes", body = [ExecutionRuntime]))
+    responses((status = 200, description = "Saved execution runtimes and usage", body = [RuntimeSettingsEntry]))
 )]
-pub async fn save(
+pub(super) async fn save(
     State(state): State<AppState>,
+    Extension(workspaces): Extension<Arc<Workspaces>>,
     Json(mut runtimes): Json<Vec<ExecutionRuntime>>,
-) -> Result<Json<Vec<ExecutionRuntime>>, ApiError> {
+) -> Result<Json<Vec<RuntimeSettingsEntry>>, ApiError> {
     let mut ids = HashSet::new();
     for runtime in &mut runtimes {
         runtime.name = runtime.name.trim().into();
@@ -69,11 +110,50 @@ pub async fn save(
         }
         validate_process_options(&runtime.args, &runtime.env)?;
     }
+    let existing = state.primary_store.execution_runtimes().await?;
+    let in_use = runtime_usage(&workspaces).await?;
+    if let Some(removed) = existing
+        .iter()
+        .find(|runtime| !ids.contains(&runtime.id) && in_use.contains(&runtime.id))
+    {
+        return Err(ApiError::bad_request(format!(
+            "运行时“{}”正在被任务或工作流使用，不能移除",
+            removed.name
+        )));
+    }
     state
         .primary_store
         .save_execution_runtimes(&runtimes)
         .await?;
-    Ok(Json(runtimes))
+    Ok(Json(
+        runtimes
+            .into_iter()
+            .map(|runtime| {
+                let used = in_use.contains(&runtime.id);
+                RuntimeSettingsEntry::new(runtime, used)
+            })
+            .collect(),
+    ))
+}
+
+async fn runtime_usage(workspaces: &Workspaces) -> CsResult<HashSet<String>> {
+    let mut used = HashSet::new();
+    for state in workspaces.values() {
+        for job in state.store.list_jobs(None, None).await? {
+            if let Some(runtime_id) = job.execution.and_then(|execution| execution.runtime_id) {
+                used.insert(runtime_id);
+            }
+        }
+        for workflow in state.store.list_workflows().await? {
+            for step in workflow.steps {
+                if let Some(runtime_id) = step.execution.and_then(|execution| execution.runtime_id)
+                {
+                    used.insert(runtime_id);
+                }
+            }
+        }
+    }
+    Ok(used)
 }
 
 pub(super) fn validate_process_options(args: &[String], env: &Labels) -> CsResult<()> {

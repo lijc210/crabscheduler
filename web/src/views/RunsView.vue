@@ -30,12 +30,14 @@
 
   <v-card class="surface-card mb-5">
     <v-card-text class="d-flex flex-wrap ga-3 align-center">
-      <v-select
+      <v-autocomplete
         v-model="filterJob"
         :items="jobOptions"
         item-title="title"
         item-value="value"
         label="任务"
+        placeholder="输入任务名称搜索"
+        no-data-text="没有匹配的任务"
         density="compact"
         variant="outlined"
         hide-details

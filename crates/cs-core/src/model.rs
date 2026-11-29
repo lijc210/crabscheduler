@@ -319,6 +319,26 @@ pub struct JobNotification {
     pub events: Vec<NotificationEvent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookDefaults {
+    pub webhook_id: Option<Uuid>,
+    pub events: Vec<NotificationEvent>,
+}
+
+impl Default for WebhookDefaults {
+    fn default() -> Self {
+        Self {
+            webhook_id: None,
+            events: vec![
+                NotificationEvent::Started,
+                NotificationEvent::Succeeded,
+                NotificationEvent::Failed,
+            ],
+        }
+    }
+}
+
 /// One execution of a [`Job`].
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -356,11 +376,35 @@ pub struct Workflow {
     pub schedule_kind: ScheduleKind,
     pub schedule_expr: String,
     pub enabled: bool,
-    pub step_job_ids: Vec<Uuid>,
     #[serde(default)]
-    pub step_job_names: Vec<String>,
+    pub notification: Option<JobNotification>,
+    #[serde(default)]
+    pub steps: Vec<WorkflowStep>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// An execution step owned by a workflow, independent of standalone jobs.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStep {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub script_path: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    pub execution_mode: JobExecutionMode,
+    pub max_concurrency: i64,
+    pub timeout_secs: i64,
+    #[serde(default)]
+    pub labels: Labels,
+    #[serde(default)]
+    pub execution: Option<JobExecution>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -405,5 +449,6 @@ pub struct Agent {
     pub status: AgentStatus,
     pub accepts_tasks: bool,
     pub last_heartbeat_at: DateTime<Utc>,
+    pub online_since: DateTime<Utc>,
     pub registered_at: DateTime<Utc>,
 }

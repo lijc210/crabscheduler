@@ -4,13 +4,28 @@
       <h1 class="page-title">调度总览</h1>
       <div class="page-subtitle">任务、节点与近期执行情况</div>
     </div>
-    <div class="d-flex align-center flex-wrap ga-2">
+    <div class="dashboard-controls d-flex align-center ga-2">
+      <v-select
+        v-model="recentRange"
+        :items="recentRangeOptions"
+        label="统计范围"
+        density="compact"
+        variant="outlined"
+        hide-details
+        class="recent-range-select"
+        @update:model-value="loadStatistics"
+      />
       <RefreshIntervalSelect v-model="refreshSecs" />
-      <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">
-        刷新
-      </v-btn>
-      <v-btn color="primary" prepend-icon="mdi-calendar-clock" to="/jobs">
-        管理任务
+      <v-btn
+        variant="outlined"
+        :loading="loading"
+        class="dashboard-refresh-btn"
+        aria-label="刷新总览"
+        title="刷新总览"
+        @click="load"
+      >
+        <v-icon icon="mdi-refresh" />
+        <span class="d-none d-sm-inline ml-2">刷新</span>
       </v-btn>
     </div>
   </div>
@@ -65,6 +80,25 @@
     </v-col>
   </v-row>
 
+  <v-card class="surface-card mt-5 mb-5">
+    <v-card-title class="d-flex align-center flex-wrap ga-3 px-5 pt-5">
+      <span class="section-title">执行统计</span>
+      <span class="text-caption text-medium-emphasis">{{ rangeLabel }} · 共 {{ summary?.runsCount ?? 0 }} 次</span>
+    </v-card-title>
+    <v-card-text class="px-5 pb-5 pt-3">
+      <div class="execution-stat-grid">
+        <div v-for="stat in executionStats" :key="stat.label" class="execution-stat">
+          <div class="text-caption text-medium-emphasis mb-2">{{ stat.label }}</div>
+          <div class="execution-stat-value" :class="`text-${stat.color}`">{{ stat.value }}</div>
+          <div v-if="stat.hint" class="text-caption text-medium-emphasis mt-1">{{ stat.hint }}</div>
+        </div>
+      </div>
+      <div v-if="!summary || summary.runsCount === 0" class="text-caption text-medium-emphasis mt-4">
+        当前统计范围内暂无执行记录。
+      </div>
+    </v-card-text>
+  </v-card>
+
   <v-row class="mt-1">
     <v-col cols="12" lg="8">
       <v-card class="surface-card h-100">
@@ -113,7 +147,7 @@
             <tr v-if="!loading && recentRuns.length === 0" role="row">
               <td colspan="5" role="cell">
                 <div class="empty-hint">
-                  还没有执行记录。创建任务后，手动触发或等待调度器分发。
+                  还没有执行记录。创建任务后手动触发或等待调度器分发。
                 </div>
               </td>
             </tr>
@@ -121,60 +155,33 @@
         </ResponsiveTable>
       </v-card>
     </v-col>
-
     <v-col cols="12" lg="4">
       <v-card class="surface-card h-100">
         <v-card-title class="px-5 pt-5">
-          <span class="section-title">调度快照</span>
+          <div>
+            <div class="section-title">最耗时任务排行</div>
+            <div class="text-caption text-medium-emphasis mt-1">{{ rangeLabel }} · 按平均单次耗时排序</div>
+          </div>
         </v-card-title>
-        <v-card-text class="px-5">
-          <div class="d-flex justify-space-between align-center mb-3">
-            <div class="text-medium-emphasis text-body-2">排队中</div>
-            <div class="font-weight-bold">{{ summary?.queuedRuns ?? 0 }}</div>
-          </div>
-          <div class="d-flex justify-space-between align-center mb-4">
-            <div class="text-medium-emphasis text-body-2">运行中</div>
-            <div class="font-weight-bold">{{ summary?.runningRuns ?? 0 }}</div>
-          </div>
-
-          <v-divider class="mb-4" />
-
-          <div class="d-flex justify-space-between align-center mb-2">
-            <div class="text-medium-emphasis text-body-2">今日成功率</div>
-            <div class="font-weight-bold">
-              {{ (summary?.successRate ?? 0).toFixed(1) }}%
+        <v-card-text class="px-5 pt-3">
+          <div v-if="summary?.slowTasks.length" class="slow-task-list">
+            <div v-for="(task, index) in summary.slowTasks" :key="`${task.jobName}-${index}`" class="slow-task-row">
+              <v-avatar size="30" color="primary" variant="tonal" class="font-weight-bold">
+                {{ index + 1 }}
+              </v-avatar>
+              <div class="flex-grow-1 min-width-0">
+                <div class="font-weight-medium text-truncate">{{ task.jobName }}</div>
+                <div class="text-caption text-medium-emphasis">
+                  平均 {{ formatDuration(Math.round(task.averageDurationMs)) }}
+                  <span class="mx-1">·</span>
+                  最长 {{ formatDuration(task.maxDurationMs) }}
+                </div>
+              </div>
+              <div class="text-caption text-medium-emphasis text-no-wrap">{{ task.runs }} 次执行</div>
             </div>
           </div>
-          <v-progress-linear
-            :model-value="summary?.successRate ?? 0"
-            color="success"
-            height="8"
-            rounded
-            class="mb-4"
-          />
-
-          <div class="d-flex justify-space-between text-caption">
-            <span class="text-success">
-              成功 {{ summary?.runsSucceededToday ?? 0 }}
-            </span>
-            <span class="text-error">
-              失败 {{ summary?.runsFailedToday ?? 0 }}
-            </span>
-          </div>
-
-          <v-divider class="my-4" />
-
-          <div class="d-flex justify-space-between align-center">
-            <div class="text-medium-emphasis text-body-2">在线节点</div>
-            <div class="font-weight-bold">
-              {{ summary?.agentsOnline ?? 0 }} / {{ summary?.agentsTotal ?? 0 }}
-            </div>
-          </div>
-          <div class="d-flex justify-space-between align-center mt-3">
-            <div class="text-medium-emphasis text-body-2">已启用任务</div>
-            <div class="font-weight-bold">
-              {{ summary?.jobsEnabled ?? 0 }} / {{ summary?.jobsTotal ?? 0 }}
-            </div>
+          <div v-else class="text-caption text-medium-emphasis py-2">
+            当前统计范围内暂无已完成且有耗时记录的任务。
           </div>
         </v-card-text>
       </v-card>
@@ -198,6 +205,14 @@ import { formatDuration, formatRelative, triggerLabel } from '@/utils/format'
 
 const summary = ref<DashboardSummary | null>(null)
 const recentRuns = ref<JobRun[]>([])
+const recentRange = ref(24)
+const recentRangeOptions = [
+  { title: '最近 24 小时', value: 24 },
+  { title: '最近 7 天', value: 168 },
+  { title: '最近 30 天', value: 720 },
+  { title: '不限时间', value: 0 },
+]
+const rangeLabel = computed(() => recentRangeOptions.find((item) => item.value === recentRange.value)?.title ?? '')
 const loading = ref(false)
 const error = ref<string | null>(null)
 
@@ -209,7 +224,7 @@ async function load() {
   error.value = null
   try {
     const [summaryData, runsPage] = await Promise.all([
-      dashboardApi.summary(),
+      dashboardApi.summary(recentRange.value),
       runsApi.list({ limit: 8 }),
     ])
     summary.value = summaryData
@@ -244,21 +259,118 @@ const stats = computed(() => {
       color: 'success',
     },
     {
-      label: '今日运行',
-      value: data?.runsToday ?? 0,
-      hint: `失败 ${data?.runsFailedToday ?? 0} 次`,
-      icon: 'mdi-history',
-      color: 'info',
+      label: '排队中',
+      value: data?.runsQueued ?? 0,
+      hint: '等待执行节点领取',
+      icon: 'mdi-timer-sand',
+      color: 'warning',
     },
     {
-      label: '成功率',
-      value: `${(data?.successRate ?? 0).toFixed(1)}%`,
-      hint: '基于今日已完成的运行',
-      icon: 'mdi-check-decagram',
-      color: 'warning',
+      label: '运行中',
+      value: data?.runsRunning ?? 0,
+      hint: '当前正在执行',
+      icon: 'mdi-progress-clock',
+      color: 'info',
     },
   ]
 })
 
+const executionStats = computed(() => {
+  const data = summary.value
+  return [
+    { label: '成功', value: data?.runsSucceeded ?? 0, color: 'success', hint: '' },
+    { label: '失败', value: data?.runsFailed ?? 0, color: 'error', hint: '' },
+    { label: '超时', value: data?.runsTimeout ?? 0, color: 'warning', hint: '' },
+    { label: '已取消', value: data?.runsCanceled ?? 0, color: 'secondary', hint: '' },
+    {
+      label: '成功率',
+      value: `${(data?.successRate ?? 0).toFixed(1)}%`,
+      color: 'primary',
+      hint: '按成功、失败和超时计算，不含取消',
+    },
+  ]
+})
+
+async function loadStatistics() {
+  loading.value = true
+  error.value = null
+  try {
+    summary.value = await dashboardApi.summary(recentRange.value)
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    loading.value = false
+  }
+}
+
 const refreshSecs = useAutoRefresh('dashboard', load, () => !loading.value)
 </script>
+
+<style scoped>
+.recent-range-select {
+  flex: 0 1 160px;
+  min-width: 145px;
+}
+
+.dashboard-controls {
+  flex-wrap: nowrap;
+}
+
+.dashboard-controls :deep(.refresh-select) {
+  flex: 1 1 160px;
+  min-width: 125px;
+}
+
+.dashboard-controls :deep(.recent-range-select) {
+  flex: 1 1 160px;
+  min-width: 125px;
+}
+
+.dashboard-refresh-btn {
+  flex: 0 0 auto;
+}
+
+.execution-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.execution-stat {
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.execution-stat-value {
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.slow-task-list {
+  display: grid;
+  gap: 8px;
+}
+
+.slow-task-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+}
+
+@media (max-width: 600px) {
+  .recent-range-select {
+    min-width: 0;
+  }
+
+  .dashboard-controls :deep(.refresh-select),
+  .dashboard-controls :deep(.recent-range-select) {
+    min-width: 0;
+  }
+
+  .execution-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

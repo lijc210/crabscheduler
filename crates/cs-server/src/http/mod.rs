@@ -16,7 +16,7 @@ pub mod workflows;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{middleware, Extension, Json, Router};
 use cs_core::api::{WorkspaceCatalog, MAX_AGENT_BATCH_BYTES};
 use serde::Deserialize;
@@ -107,6 +107,11 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
                 .put(workflows::update)
                 .delete(workflows::remove),
         )
+        .route("/workflows/{id}/enabled", patch(workflows::set_enabled))
+        .route(
+            "/workflows/{id}/schedule-preview",
+            get(workflows::schedule_preview),
+        )
         .route("/workflows/{id}/trigger", post(workflows::trigger))
         .route("/workflow-runs", get(workflows::list_runs))
         .route("/workflow-runs/{id}", get(workflows::get_run))
@@ -147,9 +152,10 @@ pub fn workspace_router(
     console: ConsoleAuth,
 ) -> Router {
     let default = states[&catalog.default_id].clone();
+    let states = Arc::new(states);
     let batch = agent_api::BatchState {
         default_id: catalog.default_id.clone(),
-        states: Arc::new(states),
+        states: states.clone(),
     };
     let account_routes = Router::new()
         .route(
@@ -170,7 +176,7 @@ pub fn workspace_router(
         .route_layer(middleware::from_fn(console::require_admin))
         .with_state(console.clone());
     let backup_service = BackupService::new(
-        (*batch.states).clone(),
+        (*states).clone(),
         &catalog.default_id,
         default.config.backup_dir.clone(),
         console.clone(),
@@ -188,6 +194,12 @@ pub fn workspace_router(
                 .merge(post(create_backup).layer(middleware::from_fn(auth::require_same_origin)))
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
+        .route(
+            "/backups/bundle",
+            post(create_backup_bundle)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+                .layer(middleware::from_fn(auth::require_same_origin)),
+        )
         .route("/backups/{kind}/{id}", get(read_backup))
         .route(
             "/backups/{kind}/restore",
@@ -199,10 +211,21 @@ pub fn workspace_router(
         .with_state(backup_service);
     let console_routes = Router::new()
         .route(
+            "/webhooks/defaults",
+            get(webhook_settings::get_defaults).with_state(default.clone()),
+        )
+        .route(
             "/settings/webhooks",
             get(webhook_settings::list)
                 .put(webhook_settings::save)
                 .layer(DefaultBodyLimit::max(256 * 1024))
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(default.clone()),
+        )
+        .route(
+            "/settings/webhook-defaults",
+            put(webhook_settings::save_defaults)
+                .layer(middleware::from_fn(auth::require_same_origin))
                 .layer(middleware::from_fn(console::require_admin))
                 .with_state(default.clone()),
         )
@@ -228,8 +251,21 @@ pub fn workspace_router(
         )
         .route("/workspaces", get(console::workspaces))
         .route(
+            "/user-agent-options",
+            get(console::agent_access_options).layer(middleware::from_fn(console::require_admin)),
+        )
+        .route(
             "/settings/retention",
             put(settings::update_retention).with_state(default.clone()),
+        )
+        .route(
+            "/settings/script-filters",
+            get(settings::get_script_filters)
+                .merge(
+                    put(settings::update_script_filters)
+                        .layer(middleware::from_fn(auth::require_same_origin)),
+                )
+                .with_state(default.clone()),
         )
         .merge(user_routes)
         .merge(backup_routes)
@@ -237,18 +273,21 @@ pub fn workspace_router(
             console.clone(),
             console::require_console,
         ))
-        .layer(Extension(Arc::new(catalog)));
+        .layer(Extension(Arc::new(catalog)))
+        .layer(Extension(states.clone()));
     let mut api = scoped_api(
         default.clone(),
         true,
         console.clone(),
         batch.default_id.clone(),
     )
+    .layer(Extension(states.clone()))
     .merge(console_routes)
     .merge(account_routes)
     .route("/health", get(health).with_state(default.clone()))
     .merge(
         Router::new()
+            .route("/agent/workspaces", get(agent_api::workspace_ids))
             .route(
                 "/agent/contact",
                 post(agent_api::contact).layer(DefaultBodyLimit::max(MAX_AGENT_BATCH_BYTES)),
@@ -262,7 +301,8 @@ pub fn workspace_router(
     for (id, state) in batch.states.iter() {
         api = api.nest(
             &format!("/workspaces/{id}"),
-            scoped_api(state.clone(), false, console.clone(), id.clone()),
+            scoped_api(state.clone(), false, console.clone(), id.clone())
+                .layer(Extension(batch.states.clone())),
         );
     }
 
@@ -337,6 +377,12 @@ async fn create_backup(
 ) -> Result<Json<crate::backups::BackupEntry>, ApiError> {
     let kind = kind.parse::<BackupKind>()?;
     Ok(Json(backups.create(kind).await?))
+}
+
+async fn create_backup_bundle(
+    State(backups): State<BackupService>,
+) -> Result<Json<crate::backups::BackupFile>, ApiError> {
+    Ok(Json(backups.bundle().await?))
 }
 
 async fn read_backup(

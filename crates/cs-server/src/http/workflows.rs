@@ -2,8 +2,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
-use cs_core::api::{SaveWorkflowRequest, TriggerWorkflowResponse, WorkflowRunPage, WorkflowView};
-use cs_core::model::{TriggerKind, Workflow};
+use cs_core::api::{
+    JobSchedulePreview, SaveWorkflowRequest, SaveWorkflowStepRequest, SetWorkflowEnabledRequest,
+    TriggerWorkflowResponse, WorkflowRunPage, WorkflowView,
+};
+use cs_core::model::{JobExecutionMode, TriggerKind, Workflow, WorkflowStep};
 use cs_core::{schedule, CsError, CsResult};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -45,6 +48,10 @@ pub async fn create(
     Json(request): Json<SaveWorkflowRequest>,
 ) -> Result<(StatusCode, Json<WorkflowView>), ApiError> {
     validate(&request)?;
+    if let Some(notification) = &request.notification {
+        super::webhook_settings::validate_job_notification(&state, notification).await?;
+    }
+    let steps = normalize_steps(&state, request.steps).await?;
     let now = Utc::now();
     let workflow = Workflow {
         id: Uuid::new_v4(),
@@ -53,8 +60,8 @@ pub async fn create(
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(true),
-        step_job_ids: request.step_job_ids,
-        step_job_names: Vec::new(),
+        notification: request.notification,
+        steps,
         created_at: now,
         updated_at: now,
     };
@@ -78,6 +85,36 @@ pub async fn get_one(
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/v1/workflows/{id}/schedule-preview",
+    tag = "Workflows",
+    params(("id" = Uuid, Path, description = "Workflow UUID")),
+    responses((status = 200, description = "Upcoming workflow schedule", body = JobSchedulePreview))
+)]
+pub async fn schedule_preview(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<JobSchedulePreview>, ApiError> {
+    const COUNT: usize = 10;
+    let workflow = state.store.get_workflow(id).await?;
+    let run_times =
+        if !workflow.enabled || workflow.schedule_kind == cs_core::model::ScheduleKind::Manual {
+            Vec::new()
+        } else {
+            cs_core::schedule::upcoming(
+                workflow.schedule_kind,
+                &workflow.schedule_expr,
+                Utc::now(),
+                COUNT,
+            )?
+        };
+    Ok(Json(JobSchedulePreview {
+        enabled: workflow.enabled,
+        run_times,
+    }))
+}
+
+#[utoipa::path(
     put,
     path = "/api/v1/workflows/{id}",
     tag = "Workflows",
@@ -91,6 +128,10 @@ pub async fn update(
     Json(request): Json<SaveWorkflowRequest>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     validate(&request)?;
+    if let Some(notification) = &request.notification {
+        super::webhook_settings::validate_job_notification(&state, notification).await?;
+    }
+    let steps = normalize_steps(&state, request.steps).await?;
     let existing = state.store.get_workflow(id).await?;
     let workflow = Workflow {
         id,
@@ -99,13 +140,33 @@ pub async fn update(
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(existing.enabled),
-        step_job_ids: request.step_job_ids,
-        step_job_names: Vec::new(),
+        notification: request.notification,
+        steps,
         created_at: existing.created_at,
         updated_at: Utc::now(),
     };
     state.store.save_workflow(&workflow).await?;
     Ok(Json(to_view(state.store.get_workflow(id).await?)))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/v1/workflows/{id}/enabled",
+    tag = "Workflows",
+    params(("id" = Uuid, Path, description = "Workflow UUID")),
+    request_body = SetWorkflowEnabledRequest,
+    responses((status = 204, description = "Workflow scheduling enabled or paused"), (status = 404, description = "Workflow not found"))
+)]
+pub async fn set_enabled(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<SetWorkflowEnabledRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .store
+        .set_workflow_enabled(id, request.enabled)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -139,6 +200,7 @@ pub async fn trigger(
         .store
         .create_workflow_run(id, TriggerKind::Manual)
         .await?;
+    state.queue_notify.notify_waiters();
     Ok((
         StatusCode::ACCEPTED,
         Json(TriggerWorkflowResponse { workflow_run_id }),
@@ -190,19 +252,81 @@ fn validate(request: &SaveWorkflowRequest) -> CsResult<()> {
     if request.name.trim().is_empty() || request.name.trim().len() > 120 {
         return Err(CsError::validation("工作流名称必须为 1–120 个字符"));
     }
-    if request.step_job_ids.is_empty() || request.step_job_ids.len() > 32 {
+    if request.steps.is_empty() || request.steps.len() > 32 {
         return Err(CsError::validation("工作流需要 1–32 个步骤"));
     }
     if request
-        .step_job_ids
+        .steps
         .iter()
+        .filter_map(|step| step.id)
         .collect::<std::collections::HashSet<_>>()
         .len()
-        != request.step_job_ids.len()
+        != request
+            .steps
+            .iter()
+            .filter(|step| step.id.is_some())
+            .count()
     {
-        return Err(CsError::validation("工作流中不能重复添加同一个任务"));
+        return Err(CsError::validation("工作流步骤 ID 不能重复"));
+    }
+    for step in &request.steps {
+        if step.name.trim().is_empty() || step.name.trim().len() > 120 {
+            return Err(CsError::validation("步骤名称必须为 1–120 个字符"));
+        }
+        if step.script_path.is_none()
+            && step.command.trim().is_empty()
+            && step
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.runtime_id.as_ref())
+                .is_none()
+        {
+            return Err(CsError::validation("每个步骤都需要脚本或命令"));
+        }
+        if step
+            .script_path
+            .as_deref()
+            .is_some_and(|path| !cs_core::release::valid_path(path))
+        {
+            return Err(CsError::validation("脚本路径无效"));
+        }
+        if step.execution_mode == JobExecutionMode::All {
+            return Err(CsError::validation("工作流步骤不能选择全部节点执行"));
+        }
+        if step.max_concurrency < 1 {
+            return Err(CsError::validation("步骤并发数必须至少为 1"));
+        }
+        if !(1..=cs_core::api::MAX_TASK_TIMEOUT_SECS).contains(&step.timeout_secs) {
+            return Err(CsError::validation("步骤超时必须为 1–86400 秒"));
+        }
     }
     schedule::validate(request.schedule_kind, request.schedule_expr.trim())
+}
+
+async fn normalize_steps(
+    state: &AppState,
+    steps: Vec<SaveWorkflowStepRequest>,
+) -> Result<Vec<WorkflowStep>, ApiError> {
+    let mut normalized = Vec::with_capacity(steps.len());
+    for mut step in steps {
+        step.name = step.name.trim().to_owned();
+        step.description = step.description.trim().to_owned();
+        step.command = step.command.trim().to_owned();
+        step.script_path = step
+            .script_path
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        step.working_dir = step
+            .working_dir
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        if step.script_path.is_some() {
+            step.working_dir = None;
+        }
+        step.execution = super::jobs::normalized_execution(state, step.execution).await?;
+        normalized.push(step.into_step());
+    }
+    Ok(normalized)
 }
 
 fn to_view(workflow: Workflow) -> WorkflowView {

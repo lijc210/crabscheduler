@@ -74,9 +74,10 @@
       <tr>
         <th scope="col">节点</th>
         <th scope="col">状态</th>
-        <th scope="col">本地脚本版本</th>
+        <th scope="col">已安装版本</th>
+        <th scope="col">版本发布时间</th>
         <th scope="col">最近心跳</th>
-        <th scope="col">注册时间</th>
+        <th scope="col">存活时间</th>
         <th scope="col">并发容量</th>
         <th scope="col">执行中</th>
         <th scope="col">Agent 版本</th>
@@ -88,19 +89,22 @@
       <tr v-for="agent in filteredAgents" :key="agent.id" role="row">
         <td role="cell">
           <span class="font-weight-medium">{{ agent.name }}</span>
-          <div class="text-caption text-medium-emphasis mono">{{ agent.hostname }} · {{ agent.os }}/{{ agent.arch }}</div>
         </td>
         <td role="cell" data-label="状态">
           <div class="d-flex align-center flex-wrap ga-1">
-            <v-chip :color="agent.status === 'online' ? 'success' : 'grey'" size="x-small" variant="tonal" label>
+            <v-chip :color="agent.status === 'online' ? 'success' : 'error'"
+              :prepend-icon="agent.status === 'online' ? 'mdi-check-circle-outline' : 'mdi-close-circle-outline'"
+              size="x-small" variant="tonal" label>
               {{ agent.status === 'online' ? '在线' : '离线' }}
             </v-chip>
-            <v-chip :color="agent.acceptsTasks ? 'primary' : 'warning'" size="x-small" variant="tonal" label>
+            <v-chip :color="agent.acceptsTasks ? 'info' : 'warning'"
+              :prepend-icon="agent.acceptsTasks ? 'mdi-play-circle-outline' : 'mdi-pause-circle-outline'"
+              size="x-small" variant="tonal" label>
               {{ agent.acceptsTasks ? '接收任务' : '停止接收' }}
             </v-chip>
           </div>
         </td>
-        <td role="cell" data-label="本地脚本版本">
+        <td role="cell" data-label="已安装版本">
           <div class="d-flex align-center flex-wrap ga-2">
             <code v-if="agent.localScriptRelease" :title="agent.localScriptRelease.versionId">{{ agent.localScriptRelease.versionId.slice(0, 12) }}</code>
             <span v-else class="text-medium-emphasis">—</span>
@@ -112,13 +116,17 @@
           <div v-if="nextReports.has(agent.id)" class="text-caption text-medium-emphasis">
             {{ nextReports.get(agent.id) }}
           </div>
-          <template v-if="agent.localScriptRelease">
-            <div class="text-caption text-medium-emphasis">{{ formatDateTime(agent.localScriptRelease.publishedAt) }}</div>
-            <div class="text-caption release-summary">{{ agent.localScriptRelease.summary || '—' }}</div>
-          </template>
+          <div v-if="agent.localScriptRelease" class="text-caption release-summary">
+            {{ agent.localScriptRelease.summary || '—' }}
+          </div>
+        </td>
+        <td role="cell" data-label="版本发布时间">
+          {{ agent.localScriptRelease ? formatDateTime(agent.localScriptRelease.publishedAt) : '—' }}
         </td>
         <td role="cell" data-label="最近心跳" :title="formatDateTime(agent.lastHeartbeatAt)">{{ formatRelative(agent.lastHeartbeatAt) }}</td>
-        <td role="cell" data-label="注册时间">{{ formatDateTime(agent.registeredAt) }}</td>
+        <td role="cell" data-label="存活时间" :title="agent.status === 'online' ? `上线于 ${formatDateTime(agent.onlineSince)}` : '节点离线'">
+          {{ agentUptime(agent) }}
+        </td>
         <td role="cell" data-label="并发容量">{{ agent.capacityOverride ?? agent.capacity }}</td>
         <td role="cell" data-label="执行中">
           <router-link :to="{ name: 'runs', query: { agentId: agent.id, status: 'running' } }"
@@ -126,7 +134,11 @@
         </td>
         <td role="cell" data-label="Agent 版本" class="mono">{{ agent.version }}</td>
         <td role="cell" data-label="标签">
-          <span v-if="agent.label" class="agent-display-label">{{ agent.label }}</span>
+          <div v-if="displayAgentLabels(agent).length" class="d-flex flex-wrap justify-end ga-1">
+            <v-chip v-for="label in displayAgentLabels(agent)" :key="label" size="x-small" variant="tonal">
+              {{ label }}
+            </v-chip>
+          </div>
           <span v-else class="text-medium-emphasis">无</span>
         </td>
         <td v-if="isAdmin" role="cell" data-label="操作">
@@ -148,19 +160,19 @@
               <div class="d-flex align-center ga-2 flex-wrap">
                 <span class="font-weight-medium">{{ agent.name }}</span>
                 <v-chip
-                  :color="agent.status === 'online' ? 'success' : 'grey'"
+                  :color="agent.status === 'online' ? 'success' : 'error'"
+                  :prepend-icon="agent.status === 'online' ? 'mdi-check-circle-outline' : 'mdi-close-circle-outline'"
                   size="x-small"
                   variant="tonal"
                   label
                 >
                   {{ agent.status === 'online' ? '在线' : '离线' }}
                 </v-chip>
-                <v-chip :color="agent.acceptsTasks ? 'primary' : 'warning'" size="x-small" variant="tonal" label>
+                <v-chip :color="agent.acceptsTasks ? 'info' : 'warning'"
+                  :prepend-icon="agent.acceptsTasks ? 'mdi-play-circle-outline' : 'mdi-pause-circle-outline'"
+                  size="x-small" variant="tonal" label>
                   {{ agent.acceptsTasks ? '接收任务' : '停止接收' }}
                 </v-chip>
-              </div>
-              <div class="text-caption text-medium-emphasis mono">
-                {{ agent.hostname }} · {{ agent.os }}/{{ agent.arch }}
               </div>
             </div>
             <AgentActionsMenu v-if="isAdmin" :agent="agent" @capacity="openCapacity(agent)" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
@@ -169,7 +181,7 @@
           <v-divider class="my-4" />
 
           <div class="agent-row">
-            <span class="agent-label" title="节点最近一次报告已安装并校验的脚本版本">本地脚本版本</span>
+            <span class="agent-label" title="节点最近一次报告已安装并校验的脚本版本">已安装版本</span>
             <div>
               <div class="d-flex flex-wrap ga-2 align-center justify-end">
                 <code v-if="agent.localScriptRelease" :title="agent.localScriptRelease.versionId">{{ agent.localScriptRelease.versionId.slice(0, 12) }}</code>
@@ -186,7 +198,7 @@
           </div>
           <template v-if="agent.localScriptRelease">
             <div class="agent-row">
-              <span class="agent-label">本地版本发布时间</span>
+              <span class="agent-label">版本发布时间</span>
               <span>{{ formatDateTime(agent.localScriptRelease.publishedAt) }}</span>
             </div>
             <div class="agent-row align-start">
@@ -214,12 +226,18 @@
             </span>
           </div>
           <div class="agent-row">
-            <span class="agent-label">注册时间</span>
-            <span>{{ formatDateTime(agent.registeredAt) }}</span>
+            <span class="agent-label">存活时间</span>
+            <span :title="agent.status === 'online' ? `上线于 ${formatDateTime(agent.onlineSince)}` : '节点离线'">
+              {{ agentUptime(agent) }}
+            </span>
           </div>
           <div class="agent-row align-start">
             <span class="agent-label">标签</span>
-            <span v-if="agent.label" class="agent-display-label text-end">{{ agent.label }}</span>
+            <div v-if="displayAgentLabels(agent).length" class="d-flex flex-wrap justify-end ga-1">
+              <v-chip v-for="label in displayAgentLabels(agent)" :key="label" size="x-small" variant="tonal">
+                {{ label }}
+              </v-chip>
+            </div>
             <span v-else class="text-medium-emphasis">无</span>
           </div>
         </v-card-text>
@@ -241,7 +259,7 @@
       <pre class="code-block text-left mono">cargo run -p cs-agent -- \
   --server-url http://127.0.0.1:8080 \
   --token dev-agent-token-change-me \
-  --labels env=dev</pre>
+  --labels '["env=dev"]'</pre>
       <p class="mt-4 text-caption">
         Agent 会自动注册并持续轮询队列；节点标签用于匹配任务的标签要求。
       </p>
@@ -358,6 +376,28 @@ function agentLabels(agent: Agent) {
   return labels
 }
 
+function displayAgentLabels(agent: Agent) {
+  const labels = Object.entries(agent.labels).map(([key, value]) => `${key}=${value}`)
+  if (agent.label.trim()) labels.unshift(agent.label)
+  return labels
+}
+
+function agentUptime(agent: Agent): string {
+  if (agent.status !== 'online') return '离线'
+  const startedAt = new Date(agent.onlineSince).getTime()
+  if (Number.isNaN(startedAt)) return '—'
+
+  const totalSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+  const days = Math.floor(totalSeconds / 86_400)
+  const hours = Math.floor((totalSeconds % 86_400) / 3_600)
+  const minutes = Math.floor((totalSeconds % 3_600) / 60)
+  const seconds = totalSeconds % 60
+  if (days) return `${days}天 ${hours}小时`
+  if (hours) return `${hours}小时 ${minutes}分钟`
+  if (minutes) return `${minutes}分钟 ${seconds}秒`
+  return `${seconds}秒`
+}
+
 const labelOptions = computed(() => {
   const options = new Map<string, { title: string; value: string }>()
   for (const agent of agents.value) {
@@ -383,7 +423,7 @@ const filteredAgents = computed(() => agents.value.filter(agent => {
   }
   const query = normalizedKeyword.value
   if (!query) return true
-  const labels = Object.entries(agent.labels).map(([key, value]) => `${key}=${value}`)
+  const labels = displayAgentLabels(agent)
   return [agent.name, agent.hostname, agent.label, ...labels].some(value => value.toLowerCase().includes(query))
 }))
 

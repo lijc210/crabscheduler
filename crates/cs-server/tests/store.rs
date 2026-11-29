@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use chrono::Utc;
-use cs_core::api::{AgentRegisterRequest, TaskResultRequest};
+use cs_core::api::{AgentRegisterRequest, ExecutionRuntime, TaskResultRequest};
 use cs_core::model::{
-    Job, JobExecutionMode, JobNotification, JobRun, NotificationEvent, RunStatus, ScheduleKind,
-    TriggerKind, Workflow, WorkflowRunStatus,
+    Agent, Job, JobExecutionMode, JobNotification, JobRun, NotificationEvent, RunStatus,
+    ScheduleKind, TriggerKind, Workflow, WorkflowRunStatus, WorkflowStep,
 };
 use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 use cs_server::store::{RunFilter, Store};
@@ -41,13 +41,50 @@ fn sample_job() -> Job {
     }
 }
 
+fn workflow_step(job: &Job) -> WorkflowStep {
+    WorkflowStep {
+        id: Uuid::new_v4(),
+        name: job.name.clone(),
+        description: job.description.clone(),
+        command: job.command.clone(),
+        script_path: job.script_path.clone(),
+        working_dir: job.working_dir.clone(),
+        execution_mode: job.execution_mode,
+        max_concurrency: job.max_concurrency,
+        timeout_secs: job.timeout_secs,
+        labels: job.labels.clone(),
+        execution: job.execution.clone(),
+    }
+}
+
 async fn create_run(store: &Store, job_id: Uuid) -> cs_core::CsResult<Option<JobRun>> {
-    let runs = store.create_runs(job_id, TriggerKind::Manual).await?;
+    let agents = agent_snapshot(store).await?;
+    let runs = store
+        .create_runs(job_id, TriggerKind::Manual, &agents)
+        .await?;
     assert!(runs.len() <= 1);
     match runs.first() {
         Some(&id) => store.get_run(id).await.map(Some),
         None => Ok(None),
     }
+}
+
+async fn agent_snapshot(store: &Store) -> cs_core::CsResult<Vec<Agent>> {
+    Ok(store
+        .list_agents()
+        .await?
+        .into_iter()
+        .map(|overview| overview.agent)
+        .collect())
+}
+
+async fn queue_runs(
+    store: &Store,
+    job_id: Uuid,
+    trigger: TriggerKind,
+) -> cs_core::CsResult<Vec<Uuid>> {
+    let agents = agent_snapshot(store).await?;
+    store.create_runs(job_id, trigger, &agents).await
 }
 
 async fn register(store: &Store, name: &str) -> Uuid {
@@ -67,6 +104,101 @@ async fn register(store: &Store, name: &str) -> Uuid {
 }
 
 #[tokio::test]
+async fn agent_online_since_resets_when_it_registers_or_recovers() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let agent_id = register(&store, "uptime-agent").await;
+    let first_online_since = store.get_agent(agent_id).await.unwrap().online_since;
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert_eq!(register(&store, "uptime-agent").await, agent_id);
+    let registered_again = store.get_agent(agent_id).await.unwrap();
+    assert!(registered_again.online_since > first_online_since);
+
+    let stale_at = Utc::now() + chrono::Duration::minutes(5);
+    assert_eq!(store.mark_stale_agents(stale_at, 90).await.unwrap(), 1);
+    let offline_since = store.get_agent(agent_id).await.unwrap().online_since;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    store.record_agent_contact(agent_id).await.unwrap();
+
+    let recovered = store.get_agent(agent_id).await.unwrap();
+    assert_eq!(recovered.status, cs_core::model::AgentStatus::Online);
+    assert!(recovered.online_since > offline_since);
+}
+
+#[tokio::test]
+async fn scheduled_jobs_skip_when_matching_agents_are_offline_but_manual_runs_queue() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let agent_id = register(&store, "offline-agent").await;
+    let stale_at = Utc::now() + chrono::Duration::minutes(5);
+    assert_eq!(store.mark_stale_agents(stale_at, 90).await.unwrap(), 1);
+
+    let mut first_available = sample_job();
+    first_available.execution_mode = JobExecutionMode::FirstAvailable;
+    store.insert_job(&first_available).await.unwrap();
+    assert!(store
+        .create_runs(
+            first_available.id,
+            TriggerKind::Schedule,
+            &agent_snapshot(&store).await.unwrap()
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .create_runs(
+                first_available.id,
+                TriggerKind::Manual,
+                &agent_snapshot(&store).await.unwrap()
+            )
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut all = sample_job();
+    all.execution_mode = JobExecutionMode::All;
+    all.agent_ids = vec![agent_id];
+    store.insert_job(&all).await.unwrap();
+    assert!(store
+        .create_runs(
+            all.id,
+            TriggerKind::Schedule,
+            &agent_snapshot(&store).await.unwrap()
+        )
+        .await
+        .unwrap()
+        .is_empty());
+
+    let first_step = workflow_step(&first_available);
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "offline workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Interval,
+        schedule_expr: "1m".into(),
+        enabled: true,
+        notification: None,
+        steps: vec![first_step],
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(!store
+        .workflow_has_online_first_step_agent(&workflow, &agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap());
+    store.record_agent_contact(agent_id).await.unwrap();
+    assert!(store
+        .workflow_has_online_first_step_agent(&workflow, &agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
     let (url, _dir) = temp_database();
     let store = Store::connect(&url).await.unwrap();
@@ -75,8 +207,7 @@ async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
     store.insert_job(&job).await.unwrap();
     let agent_id = register(&store, "resident-agent").await;
 
-    let run_id = store
-        .create_runs(job.id, TriggerKind::Schedule)
+    let run_id = queue_runs(&store, job.id, TriggerKind::Schedule)
         .await
         .unwrap()[0];
     let assigned = store
@@ -111,8 +242,7 @@ async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
     job.resident_stopped = false;
     job.updated_at = Utc::now();
     store.save_job(&job).await.unwrap();
-    let next_run = store
-        .create_runs(job.id, TriggerKind::Schedule)
+    let next_run = queue_runs(&store, job.id, TriggerKind::Schedule)
         .await
         .unwrap()[0];
     store
@@ -152,23 +282,31 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         schedule_kind: ScheduleKind::Manual,
         schedule_expr: String::new(),
         enabled: true,
-        step_job_ids: vec![first.id, second.id],
-        step_job_names: Vec::new(),
+        notification: None,
+        steps: vec![workflow_step(&first), workflow_step(&second)],
         created_at: now,
         updated_at: now,
     };
     store.save_workflow(&workflow).await.unwrap();
-    assert_eq!(store.list_jobs(None, None).await.unwrap().len(), 0);
+    let visible_jobs = store.list_jobs(None, None).await.unwrap();
+    assert_eq!(
+        visible_jobs.len(),
+        2,
+        "workflow definitions do not own legacy jobs"
+    );
+    assert!(!store.is_workflow_job(first.id).await.unwrap());
 
     let workflow_run_id = store
         .create_workflow_run(workflow.id, TriggerKind::Manual)
         .await
         .unwrap();
-    store.advance_workflow_runs().await.unwrap();
+    store.advance_workflow_runs(&[]).await.unwrap();
     let run = store.get_workflow_run(workflow_run_id).await.unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Queued);
     assert_eq!(run.steps[0].status, "queued");
     assert_eq!(run.steps[1].status, "waiting");
+    assert!(store.is_workflow_job(run.steps[0].job_id).await.unwrap());
+    assert_eq!(store.list_jobs(None, None).await.unwrap().len(), 2);
 
     let agent_id = register(&store, "workflow-agent").await;
     let assigned = store
@@ -189,7 +327,7 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         })
         .await
         .unwrap();
-    store.advance_workflow_runs().await.unwrap();
+    store.advance_workflow_runs(&[]).await.unwrap();
 
     let run = store.get_workflow_run(workflow_run_id).await.unwrap();
     assert_eq!(run.steps[0].status, "succeeded");
@@ -199,7 +337,7 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         .await
         .unwrap();
     assert_eq!(assigned.len(), 1);
-    assert_eq!(assigned[0].job_id, second.id);
+    assert_eq!(assigned[0].job_id, run.steps[1].job_id);
     store
         .finish_run(&TaskResultRequest {
             run_id: assigned[0].run_id,
@@ -213,7 +351,7 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         })
         .await
         .unwrap();
-    store.advance_workflow_runs().await.unwrap();
+    store.advance_workflow_runs(&[]).await.unwrap();
     assert_eq!(
         store
             .get_workflow_run(workflow_run_id)
@@ -222,6 +360,144 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
             .status,
         WorkflowRunStatus::Succeeded
     );
+}
+
+#[tokio::test]
+async fn workflow_ignores_legacy_targets_and_sends_one_workflow_notification() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "workflow-selected-agent").await;
+    let hook = Uuid::new_v4();
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "notified workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        notification: Some(JobNotification {
+            webhook_id: hook,
+            events: vec![
+                NotificationEvent::Started,
+                NotificationEvent::Succeeded,
+                NotificationEvent::Failed,
+            ],
+        }),
+        steps: vec![workflow_step(&job)],
+        created_at: now,
+        updated_at: now,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE workflows SET agent_ids = ? WHERE id = ?")
+        .bind(serde_json::to_string(&vec![agent_id]).unwrap())
+        .bind(workflow.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store.advance_workflow_runs(&[]).await.unwrap();
+    let run = store.get_workflow_run(run_id).await.unwrap();
+    let internal_job = store.get_job(run.steps[0].job_id).await.unwrap();
+    assert!(internal_job.agent_ids.is_empty());
+    assert!(internal_job.notification.is_none());
+
+    let tasks = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    let start_event: String = sqlx::query_scalar("SELECT payload FROM webhook_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&start_event).unwrap()["event"],
+        "started"
+    );
+
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: tasks[0].run_id,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: None,
+            stderr: None,
+            error: None,
+            duration_ms: Some(5),
+        })
+        .await
+        .unwrap();
+    let events: Vec<String> = sqlx::query_scalar("SELECT payload FROM webhook_outbox ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "notifications are workflow-level, not per-step"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&events[1]).unwrap()["event"],
+        "succeeded"
+    );
+}
+
+#[tokio::test]
+async fn workflow_can_be_paused_while_a_run_is_active() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "pausable workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Interval,
+        schedule_expr: "5m".into(),
+        enabled: true,
+        notification: None,
+        steps: vec![workflow_step(&job)],
+        created_at: now,
+        updated_at: now,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    let run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Schedule)
+        .await
+        .unwrap();
+
+    store
+        .set_workflow_enabled(workflow.id, false)
+        .await
+        .unwrap();
+    assert!(store.list_schedulable_workflows().await.unwrap().is_empty());
+    assert_eq!(
+        store.get_workflow_run(run_id).await.unwrap().status,
+        WorkflowRunStatus::Queued
+    );
+
+    let mut edited = workflow.clone();
+    edited.name = "edited workflow".into();
+    edited.enabled = false;
+    edited.updated_at = Utc::now();
+    store.save_workflow(&edited).await.unwrap();
+    assert_eq!(
+        store.get_workflow(workflow.id).await.unwrap().name,
+        "edited workflow"
+    );
+
+    store.set_workflow_enabled(workflow.id, true).await.unwrap();
+    assert_eq!(store.list_schedulable_workflows().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -240,8 +516,8 @@ async fn failed_workflow_step_skips_downstream_steps() {
         schedule_kind: ScheduleKind::Manual,
         schedule_expr: String::new(),
         enabled: true,
-        step_job_ids: vec![first.id, second.id],
-        step_job_names: Vec::new(),
+        notification: None,
+        steps: vec![workflow_step(&first), workflow_step(&second)],
         created_at: now,
         updated_at: now,
     };
@@ -250,7 +526,7 @@ async fn failed_workflow_step_skips_downstream_steps() {
         .create_workflow_run(workflow.id, TriggerKind::Manual)
         .await
         .unwrap();
-    store.advance_workflow_runs().await.unwrap();
+    store.advance_workflow_runs(&[]).await.unwrap();
 
     let agent_id = register(&store, "workflow-failure-agent").await;
     let assigned = store
@@ -270,7 +546,7 @@ async fn failed_workflow_step_skips_downstream_steps() {
         })
         .await
         .unwrap();
-    store.advance_workflow_runs().await.unwrap();
+    store.advance_workflow_runs(&[]).await.unwrap();
 
     let run = store.get_workflow_run(workflow_run_id).await.unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Failed);
@@ -281,6 +557,7 @@ async fn failed_workflow_step_skips_downstream_steps() {
             job_id: None,
             agent_id: None,
             status: None,
+            queued_after: None,
             limit: 50,
             offset: 0,
         })
@@ -288,6 +565,173 @@ async fn failed_workflow_step_skips_downstream_steps() {
         .unwrap()
         .items
         .is_empty());
+}
+
+#[tokio::test]
+async fn standard_runtimes_are_seeded_without_overwriting_existing_ones() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let seeded: Vec<String> = store
+        .execution_runtimes()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|runtime| runtime.id)
+        .collect();
+    // A fresh install ships the standard runtimes in a stable order.
+    assert_eq!(seeded, ["python", "node", "java"]);
+
+    // Saving replaces the list; the seed must not resurrect a removed runtime
+    // on the next start either.
+    store
+        .save_execution_runtimes(&[ExecutionRuntime {
+            id: "python".into(),
+            name: "我的 Python".into(),
+            program: "/opt/py/bin/python3.12".into(),
+            args: vec!["-u".into()],
+            env: BTreeMap::from([("APP_ENV".into(), "prod".into())]),
+        }])
+        .await
+        .unwrap();
+    drop(store);
+
+    let store = Store::connect(&url).await.unwrap();
+    let runtimes = store.execution_runtimes().await.unwrap();
+    let ids: Vec<&str> = runtimes.iter().map(|runtime| runtime.id.as_str()).collect();
+    assert_eq!(ids, ["python"], "a saved list is the user's list");
+    let python = &runtimes[0];
+    assert_eq!(python.program, "/opt/py/bin/python3.12");
+    assert_eq!(python.args, ["-u"]);
+    assert_eq!(python.env.get("APP_ENV").map(String::as_str), Some("prod"));
+}
+
+#[tokio::test]
+async fn deleting_a_job_keeps_its_history_but_stops_scheduling() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    // A scheduled job, so "stops being scheduled" is a real assertion.
+    job.schedule_kind = ScheduleKind::Interval;
+    job.schedule_expr = "10s".to_owned();
+    store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "history").await;
+    let run = create_run(&store, job.id).await.unwrap().unwrap();
+    assert_eq!(store.list_schedulable_jobs().await.unwrap().len(), 1);
+
+    store.delete_job(job.id).await.expect("job deleted");
+
+    // The scheduler must stop picking the job up immediately, even before the
+    // next scheduling tick recomputes anything.
+    assert!(
+        store.list_schedulable_jobs().await.unwrap().is_empty(),
+        "a deleted job is no longer scheduled"
+    );
+    assert!(store.list_jobs(None, None).await.unwrap().is_empty());
+    assert!(store.get_job(job.id).await.is_err());
+    assert_eq!(
+        store
+            .get_run(run.id)
+            .await
+            .expect("history survives deletion")
+            .job_name
+            .as_deref(),
+        Some(job.name.as_str())
+    );
+    // Leasing must not hand out work for a deleted job either.
+    assert!(store
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[], false)
+        .await
+        .expect("poll succeeds")
+        .is_empty());
+    // No new run can be queued for it.
+    assert!(store
+        .create_runs(
+            job.id,
+            TriggerKind::Manual,
+            &agent_snapshot(&store).await.unwrap()
+        )
+        .await
+        .is_err());
+
+    // Deleting twice must stay a no-op instead of drifting the timestamp.
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let first: String = sqlx::query_scalar("SELECT deleted_at FROM jobs WHERE id = ?")
+        .bind(job.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    store
+        .delete_job(job.id)
+        .await
+        .expect("delete is idempotent");
+    let second: String = sqlx::query_scalar("SELECT deleted_at FROM jobs WHERE id = ?")
+        .bind(job.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+
+    // A soft-deleted job that no longer exists must still 404.
+    assert!(store.delete_job(Uuid::new_v4()).await.is_err());
+}
+
+#[tokio::test]
+async fn deleting_the_last_run_of_a_job_removes_it_from_dashboard_counts() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+    assert_eq!(store.dashboard_summary(None).await.unwrap().jobs_total, 1);
+
+    store.delete_job(job.id).await.unwrap();
+    let summary = store.dashboard_summary(None).await.unwrap();
+    assert_eq!(summary.jobs_total, 0);
+    assert_eq!(summary.jobs_enabled, 0);
+}
+
+#[tokio::test]
+async fn lease_expired_runs_explain_themselves_in_lists() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "expiring").await;
+    let run = create_run(&store, job.id).await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .lease_runs(agent_id, &BTreeMap::new(), 1, false, &[], false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .expire_leases(Utc::now() + chrono::Duration::minutes(5), 60)
+            .await
+            .unwrap(),
+        1
+    );
+    let detail = store.get_run(run.id).await.unwrap();
+    assert_eq!(detail.status, RunStatus::Failed);
+    let listed = store
+        .list_runs(&RunFilter {
+            job_id: Some(job.id),
+            agent_id: None,
+            status: Some(RunStatus::Failed),
+            queued_after: None,
+            limit: 50,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+    let item = listed
+        .items
+        .iter()
+        .find(|item| item.id == run.id)
+        .expect("expired run is listed");
+    assert_eq!(item.error, detail.error);
+    assert!(item.error.is_some(), "an expired run must never look empty");
 }
 
 #[tokio::test]
@@ -687,6 +1131,7 @@ async fn job_run_lifecycle() {
             agent_id: None,
             job_id: Some(job.id),
             status: None,
+            queued_after: None,
             limit: 10,
             offset: 0,
         })
@@ -696,13 +1141,84 @@ async fn job_run_lifecycle() {
     assert!(page.items[0].output.is_none() && page.items[0].error.is_none());
 
     store.delete_job(job.id).await.expect("job deleted");
-    assert!(!log_dir.exists(), "job removal cleans up its files");
     assert!(
-        store.get_run(run.id).await.is_err(),
-        "runs are removed together with the job"
+        log_dir.exists(),
+        "deleting a job keeps its log files so history stays readable"
     );
+    assert!(
+        store.get_run(run.id).await.is_ok(),
+        "runs outlive the job they belong to"
+    );
+    assert!(store.get_job(job.id).await.is_err(), "the job is gone");
+    assert!(store.list_jobs(None, None).await.unwrap().is_empty());
+
+    // Only an explicit purge removes the history.
+    store.purge_job(job.id).await.expect("job purged");
+    assert!(!log_dir.exists(), "purge cleans up the log files");
+    assert!(store.get_run(run.id).await.is_err(), "runs are purged");
 
     drop(store);
+}
+
+#[tokio::test]
+async fn dashboard_summary_applies_range_to_run_metrics_only() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+    let completed_run = create_run(&store, job.id)
+        .await
+        .unwrap()
+        .expect("first run is queued");
+    let agent_id = register(&store, "dashboard-agent").await;
+    let tasks = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, false, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks[0].run_id, completed_run.id);
+    store
+        .finish_run_once(&TaskResultRequest {
+            run_id: completed_run.id,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: None,
+            stderr: None,
+            error: None,
+            duration_ms: Some(250),
+        })
+        .await
+        .unwrap();
+    create_run(&store, job.id)
+        .await
+        .unwrap()
+        .expect("second run stays queued");
+
+    let in_range = store
+        .dashboard_summary(Some(Utc::now() - chrono::Duration::hours(1)))
+        .await
+        .unwrap();
+    assert_eq!(in_range.jobs_total, 1);
+    assert_eq!(in_range.runs_count, 2);
+    assert_eq!(in_range.runs_succeeded, 1);
+    assert_eq!(in_range.runs_queued, 1);
+    assert_eq!(in_range.slow_tasks.len(), 1);
+    assert_eq!(in_range.slow_tasks[0].job_name, "test-job");
+    assert_eq!(in_range.slow_tasks[0].average_duration_ms, 250.0);
+    assert_eq!(in_range.slow_tasks[0].max_duration_ms, 250);
+    assert_eq!(in_range.slow_tasks[0].runs, 1);
+
+    let outside_range = store
+        .dashboard_summary(Some(Utc::now() + chrono::Duration::hours(1)))
+        .await
+        .unwrap();
+    assert_eq!(outside_range.jobs_total, 1);
+    assert_eq!(outside_range.runs_count, 0);
+    assert_eq!(outside_range.runs_queued, 1);
+    assert!(outside_range.slow_tasks.is_empty());
+
+    let all_time = store.dashboard_summary(None).await.unwrap();
+    assert_eq!(all_time.runs_count, 2);
 }
 
 #[tokio::test]
@@ -751,9 +1267,9 @@ async fn legacy_run_logs_migrate_only_after_durable_write() {
     for _ in 0..2 {
         let store = Store::connect(&url).await.unwrap();
         let retention = store.runtime_settings().await.unwrap().retention;
-        assert_eq!(retention.run_retention_days, 0);
-        assert_eq!(retention.script_release_retention_count, 0);
-        assert_eq!(retention.agent_release_retention_count, 0);
+        assert_eq!(retention.run_retention_days, 30);
+        assert_eq!(retention.script_release_retention_count, 10);
+        assert_eq!(retention.agent_release_retention_count, 5);
         let saved = store.get_run(run).await.unwrap();
         assert_eq!(saved.output.as_deref(), Some("legacy stdout"));
         assert_eq!(saved.error.as_deref(), Some("legacy error"));

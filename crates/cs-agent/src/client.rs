@@ -21,9 +21,17 @@ pub fn build(token: &str) -> anyhow::Result<Client> {
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("cs-agent/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(45))
         .build()
         .map_err(Into::into)
+}
+
+pub async fn workspace_ids(client: &Client, server_url: &str) -> anyhow::Result<Vec<String>> {
+    let response = client
+        .get(endpoint(server_url, "/api/v1/agent/workspaces"))
+        .send()
+        .await?;
+    Ok(ensure_success(response).await?.json().await?)
 }
 
 pub async fn contact(

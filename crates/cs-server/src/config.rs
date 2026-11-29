@@ -9,14 +9,6 @@ pub struct Config {
     #[arg(long, env = "CS_BIND", default_value = "127.0.0.1:8080")]
     pub bind: String,
 
-    /// SQLite connection string. Postgres support is planned.
-    #[arg(
-        long,
-        env = "CS_DATABASE_URL",
-        default_value = "sqlite://data/crabscheduler.db"
-    )]
-    pub database_url: String,
-
     /// Shared secret agents must present as `Authorization: Bearer <token>`.
     #[arg(long, env = "CS_AGENT_TOKEN", hide_env_values = true)]
     pub agent_token: String,
@@ -34,13 +26,9 @@ pub struct Config {
     )]
     pub scripts_dir: PathBuf,
 
-    /// Persistent content-addressed storage for published scripts.
-    #[arg(
-        long,
-        env = "CS_SCRIPT_RELEASE_DIR",
-        default_value = "data/script-releases"
-    )]
-    pub script_release_dir: PathBuf,
+    /// Root directory for persistent server data, including published scripts.
+    #[arg(long, env = "CS_SERVER_DATA_DIR", default_value = "data")]
+    pub data_dir: PathBuf,
 
     /// Private directory for automatic and manual YAML configuration backups.
     #[arg(long, env = "CS_BACKUP_DIR", default_value = "data/backups")]
@@ -49,4 +37,19 @@ pub struct Config {
     /// Tracing filter, e.g. `info`, `debug`, `cs_server=debug,tower_http=debug`.
     #[arg(long, env = "CS_LOG", default_value = "info")]
     pub log: String,
+}
+
+impl Config {
+    /// SQLite connection string for the primary database under the data directory.
+    pub fn database_url(&self) -> String {
+        format!(
+            "sqlite://{}",
+            self.data_dir.join("crabscheduler.db").display()
+        )
+    }
+
+    /// Content-addressed storage for published scripts.
+    pub fn script_release_dir(&self) -> PathBuf {
+        self.data_dir.join("script-releases")
+    }
 }

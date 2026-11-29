@@ -1,0 +1,45 @@
+# 单容器部署：Server 与 Agent 运行在同一个 crabscheduler 组合镜像中。
+# Standalone deployment: Server and Agent share one combined crabscheduler container.
+#
+# 用法 / Usage:
+#   cp .env.server.example .env.server
+#   cp .env.agent.example .env.agent
+#   docker compose -f docker-compose.combined.yml up -d
+services:
+  crabscheduler:
+    image: ghcr.io/lijc210/crabscheduler:latest
+    # build:
+    #   context: .
+    #   target: combined
+    init: true
+    restart: unless-stopped
+    # 两份配置都会注入同一容器；后加载的 .env.agent 会覆盖同名变量。
+    # Both files are loaded into the container; .env.agent overrides duplicates.
+    env_file:
+      - .env.server
+      - .env.agent
+    environment:
+      CS_BIND: 0.0.0.0:8080
+      CS_WEB_DIR: /app/web/dist
+      CS_SCRIPTS_DIR: '{"default":"/app/scripts"}'
+      CS_SERVER_DATA_DIR: /app/data
+      # Agent 通过回环地址连接同容器内的 Server。
+      CS_SERVER_URL: http://127.0.0.1:8080
+      CS_AGENT_DATA_DIR: /app/agent-data
+    ports:
+      - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
+    volumes:
+      - crabscheduler-server-data:/app/data
+      - crabscheduler-scripts:/app/scripts
+      - crabscheduler-agent-data:/app/agent-data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  crabscheduler-server-data:
+  crabscheduler-scripts:
+  crabscheduler-agent-data:

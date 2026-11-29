@@ -34,6 +34,7 @@ export const backupsApi = {
   policy: () => globalApi.get<BackupPolicy>('/backups/policy'),
   savePolicy: (policy: Pick<BackupPolicy, 'enabled' | 'intervalHours' | 'keepCount'>) =>
     globalApi.put<BackupPolicy>('/backups/policy', policy),
+  bundle: () => globalApi.post<BackupFile>('/backups/bundle'),
   list: (kind: BackupKind) => globalApi.get<BackupEntry[]>(`/backups/${kind}`),
   create: (kind: BackupKind) => globalApi.post<BackupEntry>(`/backups/${kind}`),
   read: (kind: BackupKind, id: string) => globalApi.get<BackupFile>(`/backups/${kind}/${id}`),

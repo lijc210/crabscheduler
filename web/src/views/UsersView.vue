@@ -2,7 +2,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">用户管理</h1>
-      <div class="page-subtitle">为普通用户设置只读或读写权限，并选择允许访问的工作空间。</div>
+      <div class="page-subtitle">为普通用户设置读写权限，以及可访问的工作空间和执行节点。</div>
     </div>
     <v-btn color="primary" prepend-icon="mdi-account-plus-outline" :disabled="loading || !!error" @click="open('create')">新建用户</v-btn>
   </div>
@@ -18,6 +18,11 @@
         :subtitle="`${user.enabled ? '已启用' : '已停用'} · ${user.canWrite ? '读写' : '只读'}`">
         <div class="text-caption text-medium-emphasis break-anywhere">
           {{ user.workspaceIds.length ? `工作空间：${user.workspaceIds.join('、')}` : '未授权工作空间' }}
+        </div>
+        <div class="text-caption text-medium-emphasis break-anywhere">
+          {{ user.agentIds.length || user.agentLabels.length
+            ? `节点：${user.agentIds.length} 个 · 标签：${user.agentLabels.map(label => `${label.key}=${label.value}`).join('、') || '无'}`
+            : '节点：所选工作空间内全部节点' }}
         </div>
         <template #append>
           <v-menu>
@@ -36,7 +41,7 @@
     </v-list>
   </v-card>
 
-  <v-dialog :model-value="!!operation" max-width="480" :persistent="busy"
+  <v-dialog :model-value="!!operation" max-width="640" :persistent="busy"
     @update:model-value="value => { if (!value) close() }">
     <v-card>
       <v-form @submit.prevent="save">
@@ -53,6 +58,12 @@
             <v-select v-model="canWrite" label="权限" :items="roles" variant="outlined" class="mt-4" />
             <v-select v-model="workspaceIds" :items="availableIds" label="授权工作空间" multiple chips
               closable-chips variant="outlined" hint="未选择空间时，该账号不能访问任何空间。" persistent-hint />
+            <v-select v-model="agentIds" :items="agentOptions" label="授权执行节点" multiple chips
+              closable-chips variant="outlined" class="mt-4"
+              hint="不选节点和标签时，用户可见所选工作空间内全部节点。" persistent-hint />
+            <v-select v-model="agentLabelValues" :items="labelOptions" label="授权 Agent 标签" multiple chips
+              closable-chips variant="outlined" class="mt-4"
+              hint="匹配所选任一标签的节点也会显示；节点授权与标签授权为并集。" persistent-hint />
             <p v-if="canWrite" class="text-caption mt-3">读写用户可修改任务和脚本，并在执行节点运行命令。请仅授予可信人员。</p>
             <p v-if="operation === 'grants'" class="text-caption mt-2">保存后，该用户需要重新登录。</p>
           </template>
@@ -74,7 +85,7 @@ import { computed, onMounted, ref } from 'vue'
 
 import { usersApi } from '@/api/auth'
 import { globalApi } from '@/api/client'
-import type { ConsoleUser, WorkspaceCatalog } from '@/types'
+import type { AgentAccessOptions, AgentLabelGrant, ConsoleUser, WorkspaceCatalog } from '@/types'
 
 type Operation = 'create' | 'grants' | 'password' | 'toggle' | 'remove'
 const users = ref<ConsoleUser[]>([])
@@ -87,9 +98,21 @@ const password = ref('')
 const canWrite = ref(false)
 const workspaceIds = ref<string[]>([])
 const availableIds = ref<string[]>([])
+const agentIds = ref<string[]>([])
+const agentAccessOptions = ref<AgentAccessOptions>({ agents: [], labels: [] })
+const agentLabelValues = ref<string[]>([])
 const roles = [{ title: '只读', value: false }, { title: '读写', value: true }]
 const dialogError = ref('')
 const busy = ref(false)
+
+const agentOptions = computed(() => agentAccessOptions.value.agents.map(agent => ({
+  title: `${agent.name} · ${agent.hostname}`,
+  value: agent.id,
+})))
+const labelOptions = computed(() => agentAccessOptions.value.labels.map(label => ({
+  title: `${label.key}=${label.value}`,
+  value: JSON.stringify(label),
+})))
 
 const title = computed(() => {
   if (operation.value === 'create') return '新建用户'
@@ -103,9 +126,12 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [list, catalog] = await Promise.all([usersApi.list(), globalApi.get<WorkspaceCatalog>('/workspaces')])
+    const [list, catalog, options] = await Promise.all([
+      usersApi.list(), globalApi.get<WorkspaceCatalog>('/workspaces'), usersApi.agentOptions(),
+    ])
     users.value = list
     availableIds.value = catalog.ids
+    agentAccessOptions.value = options
   } catch (err) {
     error.value = err instanceof Error ? err.message : '读取用户失败'
   } finally {
@@ -119,6 +145,8 @@ function open(action: Operation, user?: ConsoleUser) {
   password.value = ''
   canWrite.value = user?.canWrite ?? false
   workspaceIds.value = user?.workspaceIds.filter(id => availableIds.value.includes(id)) ?? []
+  agentIds.value = user?.agentIds ?? []
+  agentLabelValues.value = (user?.agentLabels ?? []).map(label => JSON.stringify(label))
   dialogError.value = ''
   operation.value = action
 }
@@ -135,7 +163,20 @@ async function save() {
   busy.value = true
   dialogError.value = ''
   try {
-    const grants = { canWrite: canWrite.value, workspaceIds: workspaceIds.value }
+    const agentLabels: AgentLabelGrant[] = agentLabelValues.value.flatMap(value => {
+      try {
+        const parsed = JSON.parse(value) as AgentLabelGrant
+        return typeof parsed.key === 'string' && typeof parsed.value === 'string' ? [parsed] : []
+      } catch {
+        return []
+      }
+    })
+    const grants = {
+      canWrite: canWrite.value,
+      workspaceIds: workspaceIds.value,
+      agentIds: agentIds.value,
+      agentLabels,
+    }
     if (operation.value === 'create') await usersApi.create(username.value, password.value, grants)
     else if (user && operation.value === 'grants') await usersApi.update(user.username, grants)
     else if (user && operation.value === 'password') await usersApi.update(user.username, { password: password.value })

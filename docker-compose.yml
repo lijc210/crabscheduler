@@ -1,21 +1,21 @@
 services:
-  server:
-    build:
-      context: .
-      target: server
+  crabscheduler-server:
+    image: ghcr.io/lijc210/crabscheduler-server:latest
+    # build:
+    #   context: .
+    #   target: combined
     restart: unless-stopped
     env_file: .env.server
     environment:
       CS_BIND: 0.0.0.0:8080
-      CS_DATABASE_URL: sqlite:///app/data/crabscheduler.db
       CS_WEB_DIR: /app/web/dist
       CS_SCRIPTS_DIR: '{"default":"/app/scripts"}'
-      CS_SCRIPT_RELEASE_DIR: /app/data/script-releases
+      CS_SERVER_DATA_DIR: /app/data
     ports:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
     volumes:
-      - server-data:/app/data
-      - scripts:/app/scripts
+      - crabscheduler-server-data:/app/data
+      - crabscheduler-scripts:/app/scripts
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/api/v1/health"]
       interval: 5s
@@ -23,23 +23,21 @@ services:
       retries: 12
       start_period: 10s
 
-  agent:
-    build:
-      context: .
-      target: agent
+  crabscheduler-agent:
+    image: ghcr.io/lijc210/crabscheduler-agent:latest
+    # build:
+    #   context: .
+    #   target: combined
     init: true
     restart: unless-stopped
-    depends_on:
-      server:
-        condition: service_healthy
     env_file: .env.agent
     environment:
-      CS_SERVER_URL: http://server:8080
-      CS_AGENT_RELEASE_DIR: /app/agent-data/script-releases
+      CS_SERVER_URL: http://crabscheduler-server:8080
+      CS_AGENT_DATA_DIR: /app/agent-data
     volumes:
-      - agent-data:/app/agent-data
+      - crabscheduler-agent-data:/app/agent-data
 
 volumes:
-  server-data:
-  scripts:
-  agent-data:
+  crabscheduler-server-data:
+  crabscheduler-scripts:
+  crabscheduler-agent-data:

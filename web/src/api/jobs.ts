@@ -15,7 +15,7 @@ export const jobsApi = {
   get: (id: string) => api.get<JobView>(`/jobs/${id}`),
   create: (input: CreateJobInput) => api.post<JobView>('/jobs', input),
   update: (id: string, input: UpdateJobInput) => api.patch<JobView>(`/jobs/${id}`, input),
-  remove: (id: string) => api.delete(`/jobs/${id}`),
+  remove: (id: string, purge = false) => api.delete(`/jobs/${id}${purge ? '?purge=true' : ''}`),
   trigger: (id: string) => api.post<TriggerJobResponse>(`/jobs/${id}/trigger`),
   schedulePreview: (id: string) => api.get<JobSchedulePreview>(`/jobs/${id}/schedule-preview`),
   runs: (id: string, limit = 50, offset = 0) =>

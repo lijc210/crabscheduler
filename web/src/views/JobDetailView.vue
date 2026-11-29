@@ -240,16 +240,27 @@
   <JobFormDialog v-model="formOpen" :job="job" @saved="handleSaved" />
   <RunDetailDialog v-model="runDialogOpen" :run="selectedRun" />
 
-  <v-dialog v-model="deleteOpen" max-width="440">
+  <v-dialog v-model="deleteOpen" max-width="480">
     <v-card>
       <v-card-title class="pt-5 px-6">删除任务</v-card-title>
       <v-card-text class="px-6">
-        确认删除 <strong>{{ job?.name }}</strong>？执行记录会一并删除。
+        确认删除 <strong>{{ job?.name }}</strong>？删除后不再调度，任务会从列表和统计中消失，但执行记录会保留，仍可查看。
+        <v-checkbox
+          v-model="purgeOnDelete"
+          class="mt-4"
+          density="compact"
+          hide-details
+          :disabled="deleting"
+          color="error"
+          label="同时删除全部执行记录与日志（不可恢复）"
+        />
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
         <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
-        <v-btn color="error" :loading="deleting" @click="confirmDelete">删除</v-btn>
+        <v-btn color="error" :loading="deleting" @click="confirmDelete">
+          {{ purgeOnDelete ? '彻底删除' : '删除' }}
+        </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -305,6 +316,8 @@ const runPages = computed(() => Math.max(1, Math.ceil(totalRuns.value / runLimit
 const formOpen = ref(false)
 const deleteOpen = ref(false)
 const deleting = ref(false)
+/// Opt-in: deleting a job keeps its history unless this is checked.
+const purgeOnDelete = ref(false)
 
 const selectedRun = ref<JobRun | null>(null)
 const runDialogOpen = ref(false)
@@ -390,7 +403,7 @@ async function handleSaved() {
 async function confirmDelete() {
   deleting.value = true
   try {
-    await jobsApi.remove(jobId.value)
+    await jobsApi.remove(jobId.value, purgeOnDelete.value)
     await router.push('/jobs')
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')

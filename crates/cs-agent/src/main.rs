@@ -33,7 +33,6 @@ struct ReleaseFailure {
 #[derive(Default)]
 struct Workspace {
     id: Option<String>,
-    agent_id: Option<Uuid>,
     ready: VecDeque<(String, PathBuf)>,
     failed: VecDeque<ReleaseFailure>,
     installing: Option<Install>,
@@ -124,9 +123,10 @@ impl Workspace {
     }
 
     fn release_root(&self, config: &config::Config) -> PathBuf {
+        let release_dir = config.release_dir();
         match &self.id {
-            Some(id) => config.release_dir.join("workspaces").join(id),
-            None => config.release_dir.clone(),
+            Some(id) => release_dir.join("workspaces").join(id),
+            None => release_dir,
         }
     }
 
@@ -170,27 +170,24 @@ async fn main() -> anyhow::Result<()> {
     let base_capacity = config::capacity()?;
     let mut capacity = base_capacity;
     config::init_tracing(&config.log);
+    let http = client::build(&config.token)?;
+    let workspace_ids = client::workspace_ids(&http, &config.server_url).await?;
     let mut seen = HashSet::new();
     anyhow::ensure!(
-        config.workspaces.len() <= MAX_AGENT_WORKSPACES
-            && config
-                .workspaces
+        !workspace_ids.is_empty()
+            && workspace_ids.len() <= MAX_AGENT_WORKSPACES
+            && workspace_ids
                 .iter()
                 .all(|id| valid_workspace_id(id) && seen.insert(id)),
-        "invalid or duplicate ID in CS_AGENT_WORKSPACES"
+        "server returned invalid or duplicate workspace IDs"
     );
-    let mut workspaces: Vec<_> = config
-        .workspaces
+    let mut workspaces: Vec<_> = workspace_ids
         .iter()
         .map(|id| Workspace {
             id: Some(id.clone()),
             ..Workspace::default()
         })
         .collect();
-    if workspaces.is_empty() {
-        workspaces.push(Workspace::default());
-    }
-    let http = client::build(&config.token)?;
     let registration = AgentRegisterRequest {
         name: config.name.clone(),
         hostname: config::hostname(),
@@ -198,9 +195,10 @@ async fn main() -> anyhow::Result<()> {
         arch: std::env::consts::ARCH.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         labels: config::parse_labels(&config.labels)?,
-        label: config.label.clone(),
+        label: String::new(),
         capacity: base_capacity as i64,
     };
+    let agent_id = client::register(&http, &config.server_url, &registration).await?;
     let supports_releases = releases::supported(&config.server_url);
     let (completed_tx, mut completed_rx) =
         mpsc::channel::<(usize, TaskResultRequest)>(MAX_AGENT_ACTIVE_RUNS);
@@ -269,7 +267,6 @@ async fn main() -> anyhow::Result<()> {
             }
             entries.push(WorkspaceContact {
                 workspace_id: ws.id.clone(),
-                agent_id: ws.agent_id,
                 active_run_ids: Some(
                     ws.running
                         .keys()
@@ -292,7 +289,9 @@ async fn main() -> anyhow::Result<()> {
         }
         let request = AgentContactRequest {
             supports_execution_options: true,
+            long_poll: true,
             registration: registration.clone(),
+            agent_id: Some(agent_id),
             occupied_slots: Some(running + pending),
             capacity: if periodic && shutdown.is_none() {
                 capacity.saturating_sub(running + pending)
@@ -338,13 +337,6 @@ async fn main() -> anyhow::Result<()> {
                             let _ = run.stop.send(true);
                         }
                     }
-                    let Some(agent_id) = reply.agent_id else {
-                        continue;
-                    };
-                    if ws.agent_id != Some(agent_id) {
-                        info!(workspace = %reply.workspace_id, %agent_id, "agent registered");
-                    }
-                    ws.agent_id = Some(agent_id);
                     if reply.error.is_none() && leased < request.capacity {
                         ws.pending_release.clone_from(&reply.poll.pending_release);
                     }
@@ -415,6 +407,16 @@ async fn main() -> anyhow::Result<()> {
                             FLUSH_WINDOW
                         }
                 });
+                if shutdown.is_none()
+                    && capacity > running + remaining
+                    && workspaces
+                        .iter()
+                        .all(|workspace| workspace.installing.is_none())
+                {
+                    // Keep one long-poll request outstanding whenever the node
+                    // has a free slot; the server returns as soon as work arrives.
+                    next_poll = Instant::now();
+                }
             }
             Err(err) => {
                 warn!(error = %err, retry_in = ?retry, "agent contact failed");

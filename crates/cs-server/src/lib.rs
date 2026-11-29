@@ -7,6 +7,7 @@ pub mod http;
 mod run_logs;
 pub mod runtime_settings;
 pub mod scheduler;
+pub mod script_filters;
 mod script_releases;
 mod script_snapshots;
 pub mod scripts;

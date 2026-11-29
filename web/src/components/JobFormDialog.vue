@@ -190,6 +190,7 @@ import { useDisplay } from 'vuetify'
 
 import { agentsApi, jobsApi, scriptsApi } from '@/api'
 import { executionRuntimesApi } from '@/api/executionRuntimes'
+import { settingsApi } from '@/api/settings'
 import { webhooksApi } from '@/api/webhooks'
 import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
 import type { Agent, ExecutionRuntimeOption, GitVersion, JobExecution, JobExecutionMode, JobView, NotificationEvent, ScheduleKind, ScriptSummary, WebhookOption } from '@/types'
@@ -297,12 +298,20 @@ const webhookOptions = computed(() => [
     ? [{ title: webhooksLoading.value || webhooksError.value ? '已配置的 Webhook' : '已移除的 Webhook', value: webhookId.value }] : []),
 ])
 
-async function loadWebhooks() {
+async function loadWebhooks(job: JobView | null) {
   webhooksLoading.value = true
   webhooksError.value = ''
   webhooks.value = []
   try {
-    webhooks.value = await webhooksApi.options()
+    const [options, defaults] = await Promise.all([
+      webhooksApi.options(),
+      job ? Promise.resolve(null) : settingsApi.getWebhookDefaults(),
+    ])
+    webhooks.value = options
+    if (!job && defaults) {
+      webhookId.value = defaults.webhookId ?? ''
+      notificationEvents.value = [...defaults.events]
+    }
   } catch {
     webhooksError.value = '无法加载 Webhook，保存不会修改原有通知配置。'
   } finally {
@@ -509,7 +518,7 @@ watch(
     void loadScripts(job)
     void loadAgents()
     void loadRuntimes()
-    void loadWebhooks()
+    void loadWebhooks(job)
   },
   { immediate: true },
 )

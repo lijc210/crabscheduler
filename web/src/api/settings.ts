@@ -1,4 +1,4 @@
-import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings } from '@/types'
+import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings, ScriptFilters, WebhookDefaults } from '@/types'
 
 import { globalApi } from './client'
 
@@ -9,4 +9,10 @@ export const settingsApi = {
   save: (policy: AgentHeartbeatPolicy) => globalApi.put<RuntimeSettings>(path, policy),
   saveLogCapture: (policy: LogCapturePolicy) => globalApi.put<RuntimeSettings>('/settings/log-capture', policy),
   saveRetention: (policy: RetentionPolicy) => globalApi.put<RuntimeSettings>('/settings/retention', policy),
+  getScriptFilters: () => globalApi.get<ScriptFilters>('/settings/script-filters'),
+  saveScriptFilters: (hidePatterns: string[]) =>
+    globalApi.put<ScriptFilters>('/settings/script-filters', { hidePatterns }),
+  getWebhookDefaults: () => globalApi.get<WebhookDefaults>('/webhooks/defaults'),
+  saveWebhookDefaults: (defaults: WebhookDefaults) =>
+    globalApi.put<WebhookDefaults>('/settings/webhook-defaults', defaults),
 }

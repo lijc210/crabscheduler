@@ -102,7 +102,7 @@ impl Scheduler {
                 let policy = settings.borrow_and_update().agent_heartbeat;
                 let now = Utc::now();
                 match state
-                    .store
+                    .primary_store
                     .mark_stale_agents(now, policy.offline_after_secs)
                     .await
                 {
@@ -140,7 +140,7 @@ async fn clean_release_blobs(states: &Workspaces, defaults: &AppState) -> CsResu
     for state in states.values() {
         referenced.extend(state.store.release_blob_hashes().await?);
     }
-    let mut entries = tokio::fs::read_dir(&defaults.config.script_release_dir)
+    let mut entries = tokio::fs::read_dir(defaults.config.script_release_dir())
         .await
         .map_err(cs_core::CsError::internal)?;
     while let Some(entry) = entries
@@ -172,6 +172,13 @@ async fn tick(
     workflow_states: &mut HashMap<Uuid, ScheduleState>,
 ) -> CsResult<()> {
     let now = Utc::now();
+    let agents = state
+        .primary_store
+        .list_agents()
+        .await?
+        .into_iter()
+        .map(|overview| overview.agent)
+        .collect::<Vec<_>>();
     let jobs = state.store.list_schedulable_jobs().await?;
     let mut alive = HashSet::with_capacity(jobs.len());
     let mut planned_runs = HashMap::with_capacity(jobs.len());
@@ -182,9 +189,14 @@ async fn tick(
         if job.resident {
             states.remove(&job.id);
             if !job.resident_stopped {
-                match state.store.create_runs(job.id, TriggerKind::Schedule).await {
+                match state
+                    .store
+                    .create_runs(job.id, TriggerKind::Schedule, &agents)
+                    .await
+                {
                     Ok(runs) if !runs.is_empty() => {
                         info!(job = %job.name, runs = runs.len(), "resident task started");
+                        state.queue_notify.notify_waiters();
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -220,11 +232,18 @@ async fn tick(
         }
 
         if entry.next_due.is_some_and(|due| due <= now) {
-            match state.store.create_runs(job.id, TriggerKind::Schedule).await {
+            match state
+                .store
+                .create_runs(job.id, TriggerKind::Schedule, &agents)
+                .await
+            {
                 Ok(runs) if runs.is_empty() => {
-                    debug!(job = %job.name, "skipping schedule tick, concurrency limit reached");
+                    debug!(job = %job.name, "skipping schedule tick, no run was queued");
                 }
-                Ok(runs) => info!(job = %job.name, runs = runs.len(), "scheduled runs queued"),
+                Ok(runs) => {
+                    info!(job = %job.name, runs = runs.len(), "scheduled runs queued");
+                    state.queue_notify.notify_waiters();
+                }
                 Err(err) => {
                     warn!(job = %job.name, error = %err, "failed to queue scheduled run");
                 }
@@ -288,12 +307,24 @@ async fn tick(
         if entry.next_due.is_some_and(|due| due <= now) {
             match state
                 .store
-                .create_workflow_run(workflow.id, TriggerKind::Schedule)
+                .workflow_has_online_first_step_agent(&workflow, &agents)
                 .await
             {
-                Ok(run_id) => info!(workflow = %workflow.name, %run_id, "workflow run queued"),
+                Ok(true) => match state
+                    .store
+                    .create_workflow_run(workflow.id, TriggerKind::Schedule)
+                    .await
+                {
+                    Ok(run_id) => info!(workflow = %workflow.name, %run_id, "workflow run queued"),
+                    Err(err) => {
+                        warn!(workflow = %workflow.name, error = %err, "failed to queue workflow")
+                    }
+                },
+                Ok(false) => {
+                    debug!(workflow = %workflow.name, "skipping scheduled workflow, no online agent for first step");
+                }
                 Err(err) => {
-                    warn!(workflow = %workflow.name, error = %err, "failed to queue workflow")
+                    warn!(workflow = %workflow.name, error = %err, "could not check workflow agents");
                 }
             }
             entry.next_due =
@@ -303,7 +334,9 @@ async fn tick(
         }
     }
     workflow_states.retain(|id, _| active_workflows.contains(id));
-    state.store.advance_workflow_runs().await?;
+    if state.store.advance_workflow_runs(&agents).await? {
+        state.queue_notify.notify_waiters();
+    }
 
     Ok(())
 }

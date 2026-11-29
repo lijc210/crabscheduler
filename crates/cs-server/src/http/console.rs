@@ -10,12 +10,16 @@ use axum::http::{header, uri::Authority, HeaderMap, HeaderValue, Method, StatusC
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use cs_core::api::{ConsoleIdentity, ConsoleUser, WorkspaceCatalog};
+use cs_core::api::{
+    AgentAccessOption, AgentAccessOptions, AgentLabelGrant, ConsoleIdentity, ConsoleUser,
+    WorkspaceCatalog,
+};
 use cs_core::{release::sha256, CsError};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::workspaces::Workspaces;
 use crate::{error::ApiError, Store};
 
 const COOKIE: &str = "cs_session";
@@ -46,11 +50,25 @@ struct Session {
 pub(super) struct Access {
     identity: ConsoleIdentity,
     workspace_ids: Vec<String>,
+    agent_ids: Vec<String>,
+    agent_labels: Vec<AgentLabelGrant>,
 }
 
 impl Access {
     fn allows(&self, id: &str) -> bool {
         self.identity.is_admin || self.workspace_ids.iter().any(|allowed| allowed == id)
+    }
+
+    pub(super) fn allows_agent(&self, agent: &cs_core::model::Agent) -> bool {
+        self.identity.is_admin
+            || (self.agent_ids.is_empty() && self.agent_labels.is_empty())
+            || self.agent_ids.iter().any(|id| id == &agent.id.to_string())
+            || self.agent_labels.iter().any(|grant| {
+                agent
+                    .labels
+                    .get(&grant.key)
+                    .is_some_and(|value| value == &grant.value)
+            })
     }
 }
 
@@ -67,6 +85,8 @@ pub(super) struct UserUpdate {
     enabled: Option<bool>,
     can_write: Option<bool>,
     workspace_ids: Option<Vec<String>>,
+    agent_ids: Option<Vec<String>>,
+    agent_labels: Option<Vec<AgentLabelGrant>>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -78,6 +98,10 @@ pub(super) struct UserCreate {
     can_write: bool,
     #[serde(default)]
     workspace_ids: Vec<String>,
+    #[serde(default)]
+    agent_ids: Vec<String>,
+    #[serde(default)]
+    agent_labels: Vec<AgentLabelGrant>,
 }
 
 impl ConsoleAuth {
@@ -182,6 +206,8 @@ impl ConsoleAuth {
             return Ok(Access {
                 identity,
                 workspace_ids: Vec::new(),
+                agent_ids: Vec::new(),
+                agent_labels: Vec::new(),
             });
         }
         let token = session_key(headers).ok_or_else(login_required)?;
@@ -199,8 +225,8 @@ impl ConsoleAuth {
             Vec::new()
         } else {
             // Look up current grants on each request; sessions cannot retain stale access.
-            let (can_write, ids) = sqlx::query_as::<_, (bool, String)>(
-                "SELECT can_write, workspace_ids FROM console_users WHERE username = ? AND enabled = 1",
+            let (can_write, ids, agent_ids, agent_labels) = sqlx::query_as::<_, (bool, String, String, String)>(
+                "SELECT can_write, workspace_ids, agent_ids, agent_labels FROM console_users WHERE username = ? AND enabled = 1",
             )
             .bind(&identity.username)
             .fetch_optional(&self.0.store.pool)
@@ -208,11 +234,21 @@ impl ConsoleAuth {
             .map_err(internal)?
             .ok_or_else(login_required)?;
             identity.can_write = can_write;
-            serde_json::from_str(&ids).map_err(internal)?
+            let workspaces = serde_json::from_str(&ids).map_err(internal)?;
+            let agents = serde_json::from_str(&agent_ids).map_err(internal)?;
+            let labels = serde_json::from_str(&agent_labels).map_err(internal)?;
+            return Ok(Access {
+                identity,
+                workspace_ids: workspaces,
+                agent_ids: agents,
+                agent_labels: labels,
+            });
         };
         Ok(Access {
             identity,
             workspace_ids,
+            agent_ids: Vec::new(),
+            agent_labels: Vec::new(),
         })
     }
 
@@ -389,6 +425,42 @@ pub(super) async fn workspaces(
     Json(serde_json::json!({ "defaultId": default, "ids": ids, "gitRepositories": git }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/user-agent-options",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Nodes and task labels available for user grants", body = AgentAccessOptions))
+)]
+pub(super) async fn agent_access_options(
+    Extension(states): Extension<Arc<Workspaces>>,
+) -> Result<Json<AgentAccessOptions>, ApiError> {
+    let mut agents = Vec::new();
+    let mut labels = std::collections::BTreeSet::new();
+    let state = states
+        .values()
+        .next()
+        .ok_or_else(|| internal("no workspaces configured"))?;
+    for overview in state.primary_store.list_agents().await? {
+        for (key, value) in &overview.agent.labels {
+            labels.insert(AgentLabelGrant {
+                key: key.clone(),
+                value: value.clone(),
+            });
+        }
+        agents.push(AgentAccessOption {
+            id: overview.agent.id.to_string(),
+            name: overview.agent.name,
+            hostname: overview.agent.hostname,
+        });
+    }
+    agents.sort_by(|left, right| (&left.name, &left.hostname).cmp(&(&right.name, &right.hostname)));
+    Ok(Json(AgentAccessOptions {
+        agents,
+        labels: labels.into_iter().collect(),
+    }))
+}
+
 fn valid_grants(catalog: &WorkspaceCatalog, mut ids: Vec<String>) -> Result<String, ApiError> {
     ids.sort_unstable();
     ids.dedup();
@@ -398,17 +470,60 @@ fn valid_grants(catalog: &WorkspaceCatalog, mut ids: Vec<String>) -> Result<Stri
     serde_json::to_string(&ids).map_err(internal)
 }
 
+async fn valid_agent_ids(states: &Workspaces, mut ids: Vec<String>) -> Result<String, ApiError> {
+    ids.sort_unstable();
+    ids.dedup();
+    let requested = ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let mut found = std::collections::HashSet::new();
+    let state = states
+        .values()
+        .next()
+        .ok_or_else(|| internal("no workspaces configured"))?;
+    for agent in state.primary_store.list_agents().await? {
+        let id = agent.agent.id.to_string();
+        if requested.contains(&id) {
+            found.insert(id);
+        }
+    }
+    if found.len() != ids.len() {
+        return Err(ApiError::bad_request("包含不存在的执行节点"));
+    }
+    serde_json::to_string(&ids).map_err(internal)
+}
+
+fn valid_agent_labels(mut labels: Vec<AgentLabelGrant>) -> Result<String, ApiError> {
+    for label in &labels {
+        if label.key.trim().is_empty()
+            || label.key.len() > 128
+            || label.value.len() > 256
+            || label.key.trim() != label.key
+        {
+            return Err(ApiError::bad_request("Agent 标签无效"));
+        }
+    }
+    labels.sort_by(|left, right| (&left.key, &left.value).cmp(&(&right.key, &right.value)));
+    labels.dedup();
+    serde_json::to_string(&labels).map_err(internal)
+}
+
 fn user_summary(
     username: String,
     enabled: bool,
     can_write: bool,
     ids: String,
+    agent_ids: String,
+    agent_labels: String,
 ) -> Result<ConsoleUser, ApiError> {
     Ok(ConsoleUser {
         username,
         enabled,
         can_write,
         workspace_ids: serde_json::from_str(&ids).map_err(internal)?,
+        agent_ids: serde_json::from_str(&agent_ids).map_err(internal)?,
+        agent_labels: serde_json::from_str(&agent_labels).map_err(internal)?,
     })
 }
 
@@ -548,17 +663,19 @@ pub(super) async fn logout(State(auth): State<ConsoleAuth>, headers: HeaderMap) 
 pub(super) async fn users(
     State(auth): State<ConsoleAuth>,
 ) -> Result<Json<Vec<ConsoleUser>>, ApiError> {
-    let rows = sqlx::query_as::<_, (String, bool, bool, String)>(
-        "SELECT username, enabled, can_write, workspace_ids FROM console_users ORDER BY username",
+    let rows = sqlx::query_as::<_, (String, bool, bool, String, String, String)>(
+        "SELECT username, enabled, can_write, workspace_ids, agent_ids, agent_labels FROM console_users ORDER BY username",
     )
     .fetch_all(&auth.0.store.pool)
     .await
     .map_err(internal)?;
     Ok(Json(
         rows.into_iter()
-            .map(|(username, enabled, can_write, ids)| {
-                user_summary(username, enabled, can_write, ids)
-            })
+            .map(
+                |(username, enabled, can_write, ids, agent_ids, agent_labels)| {
+                    user_summary(username, enabled, can_write, ids, agent_ids, agent_labels)
+                },
+            )
             .collect::<Result<_, _>>()?,
     ))
 }
@@ -574,14 +691,17 @@ pub(super) async fn users(
 pub(super) async fn create(
     State(auth): State<ConsoleAuth>,
     Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
+    Extension(states): Extension<Arc<Workspaces>>,
     Json(input): Json<UserCreate>,
 ) -> Result<(StatusCode, Json<ConsoleUser>), ApiError> {
     let name = auth.managed_name(&input.credentials.username)?;
     let ids = valid_grants(&catalog, input.workspace_ids)?;
+    let agent_ids = valid_agent_ids(&states, input.agent_ids).await?;
+    let agent_labels = valid_agent_labels(input.agent_labels)?;
     let _guard = auth.0.credentials.lock().await;
     let hash = new_hash(input.credentials.password).await?;
-    let affected = sqlx::query("INSERT INTO console_users (username, password_hash, can_write, workspace_ids) VALUES (?, ?, ?, ?) ON CONFLICT(username) DO NOTHING")
-        .bind(&name).bind(hash).bind(input.can_write).bind(&ids).execute(&auth.0.store.pool).await.map_err(internal)?.rows_affected();
+    let affected = sqlx::query("INSERT INTO console_users (username, password_hash, can_write, workspace_ids, agent_ids, agent_labels) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(username) DO NOTHING")
+        .bind(&name).bind(hash).bind(input.can_write).bind(&ids).bind(&agent_ids).bind(&agent_labels).execute(&auth.0.store.pool).await.map_err(internal)?.rows_affected();
     if affected == 0 {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -591,7 +711,14 @@ pub(super) async fn create(
     }
     Ok((
         StatusCode::CREATED,
-        Json(user_summary(name, true, input.can_write, ids)?),
+        Json(user_summary(
+            name,
+            true,
+            input.can_write,
+            ids,
+            agent_ids,
+            agent_labels,
+        )?),
     ))
 }
 
@@ -607,6 +734,7 @@ pub(super) async fn create(
 pub(super) async fn update(
     State(auth): State<ConsoleAuth>,
     Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
+    Extension(states): Extension<Arc<Workspaces>>,
     Path(name): Path<String>,
     Json(input): Json<UserUpdate>,
 ) -> Result<Json<ConsoleUser>, ApiError> {
@@ -615,22 +743,41 @@ pub(super) async fn update(
         .workspace_ids
         .map(|ids| valid_grants(&catalog, ids))
         .transpose()?;
+    let agent_grants = match input.agent_ids {
+        Some(ids) => Some(valid_agent_ids(&states, ids).await?),
+        None => None,
+    };
+    let label_grants = input.agent_labels.map(valid_agent_labels).transpose()?;
     let _guard = auth.0.credentials.lock().await;
     let hash = match input.password {
         Some(password) => Some(new_hash(password).await?),
         None => None,
     };
-    let (enabled, can_write, ids) = sqlx::query_as::<_, (bool, bool, String)>(
+    let (enabled, can_write, ids, agent_ids, agent_labels) = sqlx::query_as::<_, (bool, bool, String, String, String)>(
         "UPDATE console_users SET password_hash = COALESCE(?, password_hash), enabled = COALESCE(?, enabled), \
-         can_write = COALESCE(?, can_write), workspace_ids = COALESCE(?, workspace_ids) WHERE username = ? \
-         RETURNING enabled, can_write, workspace_ids")
-        .bind(&hash).bind(input.enabled).bind(input.can_write).bind(&grants).bind(&name)
+         can_write = COALESCE(?, can_write), workspace_ids = COALESCE(?, workspace_ids), \
+         agent_ids = COALESCE(?, agent_ids), agent_labels = COALESCE(?, agent_labels) WHERE username = ? \
+         RETURNING enabled, can_write, workspace_ids, agent_ids, agent_labels")
+        .bind(&hash).bind(input.enabled).bind(input.can_write).bind(&grants).bind(&agent_grants).bind(&label_grants).bind(&name)
         .fetch_optional(&auth.0.store.pool).await.map_err(internal)?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    if hash.is_some() || !enabled || input.can_write.is_some() || grants.is_some() {
+    if hash.is_some()
+        || !enabled
+        || input.can_write.is_some()
+        || grants.is_some()
+        || agent_grants.is_some()
+        || label_grants.is_some()
+    {
         auth.revoke(&name).await;
     }
-    Ok(Json(user_summary(name, enabled, can_write, ids)?))
+    Ok(Json(user_summary(
+        name,
+        enabled,
+        can_write,
+        ids,
+        agent_ids,
+        agent_labels,
+    )?))
 }
 
 #[utoipa::path(

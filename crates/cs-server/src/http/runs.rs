@@ -2,6 +2,7 @@ use std::str::FromStr;
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
+use chrono::{DateTime, Utc};
 use cs_core::api::Page;
 use cs_core::model::{JobRun, RunStatus};
 use serde::Deserialize;
@@ -21,6 +22,7 @@ pub struct RunsQuery {
     pub job_id: Option<String>,
     pub agent_id: Option<Uuid>,
     pub status: Option<String>,
+    pub queued_after: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -53,6 +55,15 @@ pub async fn list(
         ),
         None => None,
     };
+    let queued_after = query
+        .queued_after
+        .as_deref()
+        .map(|raw| {
+            DateTime::parse_from_rfc3339(raw)
+                .map(|value| value.with_timezone(&Utc))
+                .map_err(|_| ApiError::bad_request(format!("invalid queuedAfter `{raw}`")))
+        })
+        .transpose()?;
 
     let (limit, offset) = resolve_pagination(&PaginationQuery {
         limit: query.limit,
@@ -64,6 +75,7 @@ pub async fn list(
             job_id,
             agent_id: query.agent_id,
             status,
+            queued_after,
             limit,
             offset,
         })

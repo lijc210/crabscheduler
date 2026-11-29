@@ -6,11 +6,106 @@ use axum::{
     Router,
 };
 use clap::Parser;
-use cs_server::{http, workspaces, Config};
+use cs_server::{http, workspaces, Config, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod common;
+
+#[tokio::test]
+async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
+    use cs_core::api::AgentRegisterRequest;
+    use cs_core::model::{Job, JobExecutionMode, ScheduleKind, TriggerKind};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let default = base.join("default-scripts");
+    let ops = base.join("ops-scripts");
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+    let workspace_db = base.join("data/crabscheduler.db.workspaces/ops.sqlite");
+    std::fs::create_dir_all(workspace_db.parent().unwrap()).unwrap();
+    let legacy_store = Store::connect_workspace(&workspace_db).await.unwrap();
+    let now = chrono::Utc::now();
+    let old_id = legacy_store
+        .register_agent(&AgentRegisterRequest {
+            name: "legacy-node".into(),
+            hostname: "legacy-host".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            version: "old".into(),
+            labels: BTreeMap::new(),
+            label: String::new(),
+            capacity: 1,
+        })
+        .await
+        .unwrap();
+    let legacy_agent = legacy_store.get_agent(old_id).await.unwrap();
+    let job = Job {
+        id: Uuid::new_v4(),
+        name: "legacy-target".into(),
+        description: String::new(),
+        command: "echo legacy".into(),
+        script_path: None,
+        working_dir: None,
+        agent_ids: vec![old_id],
+        execution_mode: JobExecutionMode::All,
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        resident: false,
+        resident_stopped: false,
+        max_concurrency: 1,
+        timeout_secs: 30,
+        labels: BTreeMap::new(),
+        execution: None,
+        notification: None,
+        created_at: now,
+        updated_at: now,
+    };
+    legacy_store.insert_job(&job).await.unwrap();
+    let run_id = legacy_store
+        .create_runs(job.id, TriggerKind::Manual, &[legacy_agent])
+        .await
+        .unwrap()[0];
+    drop(legacy_store);
+
+    let roots = json!({"default":default,"ops":ops});
+    let (_catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let global_agent = states["default"]
+        .store
+        .find_agent_by_identity("legacy-node", "legacy-host")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(global_agent.id, old_id);
+    assert_eq!(
+        states["ops"].store.get_job(job.id).await.unwrap().agent_ids,
+        vec![global_agent.id]
+    );
+    assert_eq!(
+        states["ops"]
+            .store
+            .get_run(run_id)
+            .await
+            .unwrap()
+            .target_agent_id,
+        Some(global_agent.id)
+    );
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", workspace_db.display()))
+        .await
+        .unwrap();
+    let has_agent_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!has_agent_table);
+    pool.close().await;
+}
 
 async fn console_app(
     catalog: cs_core::api::WorkspaceCatalog,
@@ -25,14 +120,12 @@ const TOKEN: &str = "workspace-integration-test-token";
 fn config(base: &Path, roots: &Value) -> Config {
     Config::parse_from([
         "cs-server".into(),
-        "--database-url".into(),
-        format!("sqlite://{}/main.sqlite", base.display()),
         "--scripts-dir".into(),
         roots.to_string(),
         "--agent-token".into(),
         TOKEN.into(),
-        "--script-release-dir".into(),
-        base.join("blobs").display().to_string(),
+        "--data-dir".into(),
+        base.join("data").display().to_string(),
         "--backup-dir".into(),
         base.join("backups").display().to_string(),
     ])
@@ -81,6 +174,52 @@ fn batch(capacity: usize, workspaces: Value) -> Value {
 }
 
 #[tokio::test]
+async fn agent_long_poll_returns_as_soon_as_a_run_is_queued() {
+    use std::time::Duration;
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("scripts");
+    std::fs::create_dir(&root).unwrap();
+    let config = config(temp.path(), &json!({"default":root}));
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states).await;
+    let job = post(
+        &app,
+        "/jobs",
+        json!({"name":"long-poll","command":"echo ok","scheduleKind":"manual"}),
+        S::CREATED,
+    )
+    .await;
+
+    let mut payload = batch(1, json!([{"workspaceId":"default"}]));
+    payload["longPoll"] = json!(true);
+    payload["supportsExecutionOptions"] = json!(true);
+    let waiting_app = app.clone();
+    let waiting =
+        tokio::spawn(
+            async move { call(&waiting_app, "POST", "/agent/contact", payload, S::OK).await },
+        );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    post(
+        &app,
+        &format!("/jobs/{}/trigger", job["id"].as_str().unwrap()),
+        Value::Null,
+        S::OK,
+    )
+    .await;
+
+    let response = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("long poll should wake when a run is queued")
+        .unwrap();
+    assert_eq!(
+        response["workspaces"][0]["tasks"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_it() {
     use StatusCode as S;
 
@@ -92,10 +231,11 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
     let (catalog, states) = workspaces::load(config.clone()).await.unwrap();
     let app = console_app(catalog, states).await;
     let runtimes = json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"}}]);
+    let saved_runtimes = json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"},"inUse":false}]);
     let settings = "/settings/execution-runtimes";
     assert_eq!(
         call(&app, "PUT", settings, runtimes.clone(), S::OK).await,
-        runtimes
+        saved_runtimes
     );
     assert_eq!(
         get(&app, "/workspaces/ops/execution-runtimes").await,
@@ -116,7 +256,10 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
 
     let (catalog, states) = workspaces::load(config).await.unwrap();
     let app = console_app(catalog, states).await;
-    assert_eq!(get(&app, settings).await, runtimes);
+    assert_eq!(
+        get(&app, settings).await,
+        json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"},"inUse":true}])
+    );
     assert_eq!(get(&app, &job_path).await["execution"], execution);
     post(&app, &format!("{job_path}/trigger"), Value::Null, S::OK).await;
     let legacy_payload = batch(1, json!([{"workspaceId":"ops"}]));
@@ -145,7 +288,7 @@ async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
     for (workspace, index) in [("default", 1), ("default", 2), ("default", 3), ("ops", 2)] {
         let content = [index];
         let hash = sha256(&content);
-        let path = config.script_release_dir.join(&hash);
+        let path = config.script_release_dir().join(&hash);
         std::fs::write(&path, content).unwrap();
         files.push(path);
         states[workspace]
@@ -227,6 +370,15 @@ async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
     assert_eq!(policy["intervalHours"], 24);
     assert_eq!(policy["keepCount"], 10);
 
+    let bundle = post(&app, "/backups/bundle", Value::Null, S::OK).await;
+    assert!(bundle["fileName"].as_str().unwrap().ends_with(".yaml"));
+    let bundle_content = bundle["content"].as_str().unwrap();
+    assert!(bundle_content.contains("crabscheduler.io/backup-bundle/v1"));
+    for kind in ["tasks", "workflows", "settings", "users"] {
+        assert!(bundle_content.contains(&format!("\"{kind}\":")));
+    }
+    assert!(bundle_content.contains("\"webhookDefaults\":"));
+
     let job = post(
         &app,
         "/workspaces/default/jobs",
@@ -286,7 +438,7 @@ async fn node_filters_and_run_heartbeats_follow_assignments() {
     let store = states["default"].store.clone();
     let app = console_app(catalog, states).await;
     let registration = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
-    let agent = registration["workspaces"][0]["agentId"].as_str().unwrap();
+    let agent = registration["agentId"].as_str().unwrap();
 
     let mut runs = Vec::new();
     for (name, routing) in [
@@ -327,9 +479,12 @@ async fn node_filters_and_run_heartbeats_follow_assignments() {
     assert_eq!(get(&app, "/agents").await[0]["runningCount"], 2);
 
     // Simulate a process restart that keeps the node identity but loses one run.
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}/main.sqlite", base.display()))
-        .await
-        .unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}/data/crabscheduler.db",
+        base.display()
+    ))
+    .await
+    .unwrap();
     let old = (chrono::Utc::now() - chrono::Duration::seconds(130))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     sqlx::query(
@@ -390,10 +545,10 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
     };
     let first = post(&app, "/agent/contact", contact("first", "a", 0), S::OK).await;
     let second = post(&app, "/agent/contact", contact("second", "a", 0), S::OK).await;
-    let first = first["workspaces"][0]["agentId"].as_str().unwrap();
-    let second = second["workspaces"][0]["agentId"].as_str().unwrap();
+    let first = first["agentId"].as_str().unwrap();
+    let second = second["agentId"].as_str().unwrap();
     let other = post(&app, "/agent/contact", contact("other", "b", 0), S::OK).await;
-    let other = other["workspaces"][0]["agentId"].as_str().unwrap();
+    let other = other["agentId"].as_str().unwrap();
     let second_path = format!("/agents/{second}");
     call(
         &app,
@@ -483,7 +638,7 @@ async fn agent_capacity_can_raise_and_lower_the_shared_workspace_budget() {
     };
     let initial = post(&app, "/agent/contact", report(0, 0), S::OK).await;
     assert_eq!(initial["effectiveCapacity"], 2);
-    let ops_id = initial["workspaces"][1]["agentId"].as_str().unwrap();
+    let ops_id = initial["agentId"].as_str().unwrap();
     let capacity_path = format!("/workspaces/ops/agents/{ops_id}/capacity");
     call(&app, "PUT", &capacity_path, json!(257), S::BAD_REQUEST).await;
     call(&app, "PUT", &capacity_path, json!(3), S::NO_CONTENT).await;
@@ -555,7 +710,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
         S::OK,
     )
     .await;
-    let id = initial["workspaces"][0]["agentId"].as_str().unwrap();
+    let id = initial["agentId"].as_str().unwrap();
     let job = post(&app, "/jobs", json!({"name":"pinned","command":"echo ok","scheduleKind":"manual","maxConcurrency":2,"agentIds":[id]}), S::CREATED).await;
     let trigger = format!("/jobs/{}/trigger", job["id"].as_str().unwrap());
     let first = post(&app, &trigger, Value::Null, S::OK).await;
@@ -576,7 +731,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     .await;
     assert_eq!(
         get(&app, "/workspaces/ops/agents").await[0]["acceptsTasks"],
-        true
+        false
     );
     assert_eq!(get(&app, "/agents").await[0]["status"], "online");
     let removal = call(&app, "DELETE", &node, Value::Null, S::CONFLICT).await;
@@ -586,13 +741,16 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
         .contains("等待节点显示离线"));
     // Exercise the database guard even without the HTTP polling fast path.
     assert!(store
-        .lease_runs(
+        .lease_runs_with_access(
             id.parse().unwrap(),
             &Default::default(),
-            1,
-            false,
-            &[],
-            false
+            cs_server::store::LeaseOptions {
+                accepts_tasks: false,
+                capacity: 1,
+                reports_runs: false,
+                ready_releases: &[],
+                supports_execution_options: false,
+            },
         )
         .await
         .unwrap()
@@ -631,7 +789,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     let store = states["default"].store.clone();
     let app = console_app(catalog, states).await;
     let reply = post(&app, "/agent/contact", batch(1, json!([{}])), S::OK).await;
-    assert_eq!(reply["workspaces"][0]["agentId"], id);
+    assert_eq!(reply["agentId"], id);
     assert_eq!(reply["workspaces"][0]["tasks"], json!([]));
     assert_eq!(get(&app, "/agents").await[0]["acceptsTasks"], false);
 
@@ -674,10 +832,7 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     call(&app, "DELETE", &node, Value::Null, S::NO_CONTENT).await;
     call(&app, "DELETE", &node, Value::Null, S::NOT_FOUND).await;
     assert_eq!(get(&app, "/agents").await, json!([]));
-    assert_eq!(
-        get(&app, "/workspaces/ops/agents").await[0]["id"],
-        initial["workspaces"][1]["agentId"]
-    );
+    assert_eq!(get(&app, "/workspaces/ops/agents").await, json!([]));
     let completed = get(&app, &queued_path).await;
     assert_eq!(completed["status"], "succeeded");
     assert_eq!(completed["output"], "done");
@@ -701,7 +856,7 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     let initial = get(&app, SETTINGS).await;
     assert_eq!(
         initial,
-        json!({"agentHeartbeat":{"pollIntervalSecs":5,"checkIntervalSecs":1,"offlineAfterSecs":15},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":30,"scriptReleaseRetentionCount":10,"agentReleaseRetentionCount":5},"updatedAt":null})
+        json!({"agentHeartbeat":{"pollIntervalSecs":30,"checkIntervalSecs":1,"offlineAfterSecs":90},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":30,"scriptReleaseRetentionCount":10,"agentReleaseRetentionCount":5},"updatedAt":null})
     );
     call(
         &app,
@@ -792,8 +947,8 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     assert_eq!(report["pollIntervalSecs"], 10);
     assert_eq!(report["logCapture"], log_policy);
     // Age the node's contact without using real time or modifying the scheduler clock.
-    let ops_db = base.join("main.sqlite.workspaces/ops.sqlite");
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", ops_db.display()))
+    let primary_db = base.join("data/crabscheduler.db");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", primary_db.display()))
         .await
         .unwrap();
     let aged = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
@@ -916,6 +1071,10 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
     let app = console_app(catalog, states).await;
     assert_eq!(
+        get(&app, "/agent/workspaces").await,
+        json!(["default", "ops"])
+    );
+    assert_eq!(
         get(&app, "/workspaces").await,
         json!({"defaultId":"default","ids":["default","ops"],"gitRepositories":{"default":false,"ops":false}})
     );
@@ -942,7 +1101,10 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     }
     assert_eq!(get(&app, "/agents").await[0]["id"], node["agentId"]);
     assert_eq!(get(&app, "/agents").await[0]["label"], "");
-    assert_eq!(get(&app, "/workspaces/ops/agents").await, json!([]));
+    assert_eq!(
+        get(&app, "/workspaces/ops/agents").await[0]["id"],
+        node["agentId"]
+    );
     assert!(call(
         &app,
         "GET",
@@ -987,9 +1149,9 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     request["registration"]["labels"] = json!({"env":"dev"});
     let first = post(&app, "/agent/contact", request, StatusCode::OK).await;
     assert!(first["workspaces"][0]["error"].is_string());
-    let ops_node = &first["workspaces"][1]["agentId"];
-    let default_node = &first["workspaces"][2]["agentId"];
-    assert_ne!(ops_node, default_node);
+    let ops_node = &first["agentId"];
+    let default_node = &first["agentId"];
+    assert_eq!(ops_node, default_node);
     assert_eq!(
         first["workspaces"][1]["tasks"][0]["runId"],
         ops_run["runId"]
@@ -1003,6 +1165,28 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     let ops_agent = &get(&app, "/workspaces/ops/agents").await[0];
     assert_eq!(ops_agent["label"], display_label);
     assert_eq!(ops_agent["labels"], json!({"env":"dev"}));
+    let ops_database = base.join("data/crabscheduler.db.workspaces/ops.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", ops_database.display()))
+        .await
+        .unwrap();
+    let has_agent_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !has_agent_table,
+        "workspace DBs must not persist Agent identities"
+    );
+    let local_release_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM workspace_agent_releases WHERE agent_id = ?")
+            .bind(ops_node.as_str().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(local_release_rows, 1);
+    pool.close().await;
 
     post(
         &app,
@@ -1036,7 +1220,9 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
             );
         }
     }
-    assert!(base.join("main.sqlite.workspaces/ops.sqlite").is_file());
+    assert!(base
+        .join("data/crabscheduler.db.workspaces/ops.sqlite")
+        .is_file());
     let run_id = ops_run["runId"].as_str().unwrap();
     let path = format!("/workspaces/ops/runs/{run_id}");
     let detail = get(&app, &path).await;
@@ -1059,15 +1245,98 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     )
     .await;
     let ops_logs = base
-        .join("main.sqlite.workspaces/ops.sqlite.run-logs")
+        .join("data/crabscheduler.db.workspaces/ops.sqlite.run-logs")
         .join(ops_id);
     assert_eq!(std::fs::read_dir(ops_logs).unwrap().count(), 1);
     assert_eq!(
-        std::fs::read_dir(base.join("main.sqlite.run-logs"))
+        std::fs::read_dir(base.join("data/crabscheduler.db.run-logs"))
             .unwrap()
             .count(),
         0
     );
     let swapped = json!({"ops":default,"default":ops});
     assert!(workspaces::load(config(base, &swapped)).await.is_err());
+}
+
+#[tokio::test]
+async fn script_hide_rules_are_global_and_persisted() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (default, ops) = (base.join("default-scripts"), base.join("ops-scripts"));
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+    for root in [&default, &ops] {
+        std::fs::write(root.join("run.sh"), "echo ok\n").unwrap();
+        std::fs::create_dir(root.join("__pycache__")).unwrap();
+        std::fs::write(root.join("__pycache__/run.cpython-310.pyc"), "bin").unwrap();
+    }
+    let roots = json!({"default":default,"ops":ops});
+    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let app = console_app(catalog, states).await;
+
+    const FILTERS: &str = "/settings/script-filters";
+    // A fresh install starts with the shipped defaults instead of an empty list.
+    assert_eq!(
+        get(&app, FILTERS).await,
+        json!({"hidePatterns":cs_server::script_filters::default_hide_patterns(),"updatedAt":null})
+    );
+    for path in ["/scripts", "/workspaces/ops/scripts"] {
+        let listing = get(&app, path).await;
+        // The shipped defaults already hide the Python cache directory.
+        assert_eq!(listing["hiddenCount"], 1);
+        assert_eq!(listing["items"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["items"][0]["name"], "run.sh");
+        assert_eq!(listing["directories"], json!([]));
+    }
+
+    let saved = call(
+        &app,
+        "PUT",
+        FILTERS,
+        json!({"hidePatterns":[" *.pyc ","__pycache__","*.pyc"]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved["hidePatterns"], json!(["*.pyc", "__pycache__"]));
+    chrono::DateTime::parse_from_rfc3339(saved["updatedAt"].as_str().unwrap()).unwrap();
+    for path in ["/scripts", "/workspaces/ops/scripts"] {
+        let listing = get(&app, path).await;
+        assert_eq!(listing["hiddenCount"], 1);
+        assert_eq!(
+            listing["items"].as_array().unwrap().len(),
+            1,
+            "only run.sh stays visible"
+        );
+        assert_eq!(listing["items"][0]["name"], "run.sh");
+        assert_eq!(listing["directories"], json!([]));
+    }
+
+    // Patterns are validated before anything is stored.
+    for body in [json!({"hidePatterns":[""]}), json!({"hidePatterns":["/"]})] {
+        call(&app, "PUT", FILTERS, body, StatusCode::BAD_REQUEST).await;
+    }
+    assert_eq!(get(&app, FILTERS).await, saved);
+    // Hidden files stay reachable for existing jobs.
+    assert_eq!(get(&app, "/scripts/run.sh").await["content"], "echo ok\n");
+
+    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let app = console_app(catalog, states).await;
+    assert_eq!(get(&app, FILTERS).await, saved);
+    assert_eq!(get(&app, "/workspaces/ops/scripts").await["hiddenCount"], 1);
+
+    // Saving an empty list turns the rules off for good: the defaults must not
+    // come back after a restart.
+    let cleared = call(
+        &app,
+        "PUT",
+        FILTERS,
+        json!({"hidePatterns":[]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cleared["hidePatterns"], json!([]));
+    assert_eq!(get(&app, "/scripts").await["hiddenCount"], 0);
+    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let app = console_app(catalog, states).await;
+    assert_eq!(get(&app, FILTERS).await["hidePatterns"], json!([]));
 }

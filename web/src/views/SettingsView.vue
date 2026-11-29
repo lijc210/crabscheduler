@@ -1,95 +1,145 @@
 <template>
   <div class="settings-page">
-    <h1 class="text-h5 font-weight-bold mb-1">配置管理</h1>
-    <p class="text-body-2 text-medium-emphasis mb-5">管理全局与工作空间参数，以及 YAML 备份和恢复。</p>
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">配置管理</h1>
+        <div class="page-subtitle">管理全局与工作空间参数，以及 YAML 备份和恢复</div>
+      </div>
+    </div>
 
     <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
-    <v-alert v-if="saved" type="success" variant="tonal" class="mb-4" role="status">
-      {{ saved }}
-    </v-alert>
     <v-progress-linear v-if="loading" color="primary" indeterminate />
     <v-btn v-else-if="!current" @click="load">重试</v-btn>
 
-    <details v-else class="settings-section border rounded-lg bg-surface">
-      <summary class="px-4 py-3 font-weight-medium">Agent 上报与离线检测</summary>
-      <v-card-subtitle class="text-wrap">来源：{{ current.updatedAt ? '数据库 · 自定义' : '数据库 · 系统默认' }} ·
-        最后修改：{{ current.updatedAt ? new Date(current.updatedAt).toLocaleString() : '尚未修改' }}
-      </v-card-subtitle>
-      <v-form @submit.prevent="save">
-        <v-card-text class="pt-5">
-          <v-text-field
-            v-for="field in fields" :key="field.key" v-model="draft[field.key]"
-            :label="field.label" type="number" min="1" :max="maxSeconds" step="1"
-            :hint="`当前生效：${current.agentHeartbeat[field.key]} 秒。${field.hint}`"
-            suffix="秒" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" class="mb-3"
-          />
-          <p class="text-body-2 text-medium-emphasis">
-            离线超时必须大于上报间隔，且不小于离线检查间隔。建议为网络抖动和节点接收新配置留出余量。
-          </p>
-          <p v-if="dirty && validation" class="text-error text-body-2 mt-2" role="status">{{ validation }}</p>
-        </v-card-text>
-        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
-          <v-btn variant="text" :disabled="!dirty || saving" @click="reset">撤销未保存修改</v-btn>
-          <v-spacer />
-          <v-btn type="submit" color="primary" variant="flat" :disabled="!dirty || !!validation" :loading="saving">保存配置</v-btn>
-        </v-card-actions>
-      </v-form>
-    </details>
+    <v-row v-if="current" class="settings-grid">
+      <v-col cols="12" md="6">
+        <v-card class="surface-card settings-card h-100">
+          <v-card-title class="settings-card-title">
+            <v-avatar color="primary" variant="tonal" size="40"><v-icon icon="mdi-heart-pulse" /></v-avatar>
+            <div class="min-width-0">
+              <div class="section-title">Agent 上报与离线检测</div>
+              <div class="text-caption text-medium-emphasis font-weight-regular">
+                {{ current.updatedAt ? '自定义配置' : '系统默认' }} ·
+                {{ current.updatedAt ? new Date(current.updatedAt).toLocaleString() : '尚未修改' }}
+              </div>
+            </div>
+          </v-card-title>
+          <v-form @submit.prevent="save">
+            <v-card-text>
+              <div class="settings-field-stack">
+                <v-text-field
+                  v-for="field in fields" :key="field.key" v-model="draft[field.key]"
+                  :label="field.label" type="number" min="1" :max="maxSeconds" step="1"
+                  :hint="`当前生效：${current.agentHeartbeat[field.key]} 秒。${field.hint}`"
+                  suffix="秒" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving"
+                />
+              </div>
+              <p class="text-body-2 text-medium-emphasis">
+                离线超时必须大于 Agent 心跳间隔，且不小于离线检查间隔。建议为网络抖动和节点接收新配置留出余量。
+              </p>
+              <p v-if="dirty && validation" class="text-error text-body-2 mt-2" role="status">{{ validation }}</p>
+            </v-card-text>
+            <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
+              <v-btn variant="text" :disabled="heartbeatUsesDefaults || saving" @click="fillHeartbeatDefaults">填入默认值</v-btn>
+              <v-btn variant="text" :disabled="!dirty || saving" @click="reset">撤销修改</v-btn>
+              <v-spacer />
+              <v-btn type="submit" color="primary" variant="flat" :disabled="!dirty || !!validation" :loading="saving">保存配置</v-btn>
+            </v-card-actions>
+          </v-form>
+        </v-card>
+      </v-col>
 
-    <details v-if="current?.logCapture && !loading" class="settings-section mt-3 border rounded-lg bg-surface">
-      <summary class="px-4 py-3 font-weight-medium">执行日志回传</summary>
-      <v-card-subtitle class="text-wrap">标准输出和标准错误分别截取，不合并。</v-card-subtitle>
-      <v-form @submit.prevent="saveLogCapture">
-        <v-card-text class="pt-5">
-          <v-text-field v-for="field in logFields" :key="field.key" v-model="logDraft[field.key]"
-            :label="field.label" type="number" :min="field.min" :max="field.max" step="1"
-            :hint="`当前生效：${current.logCapture[field.key] ?? '—'} ${field.unit}。`"
-            :suffix="field.unit" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" class="mb-3" />
-          <p class="text-body-2 text-medium-emphasis">
-            行数设为 0 表示不保留对应部分。大小上限对 stdout 和 stderr 分别生效，默认每流 256 KiB，最高 10240 KiB（10 MiB）。
-            新配置在 Agent 下次领取任务时生效。
-          </p>
-          <p v-if="logDirty && logValidation" class="text-error text-body-2 mt-2" role="status">{{ logValidation }}</p>
-        </v-card-text>
-        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
-          <v-btn variant="text" :disabled="!logDirty || saving" @click="resetLogCapture">撤销未保存修改</v-btn>
-          <v-spacer />
-          <v-btn type="submit" color="primary" variant="flat" :disabled="!logDirty || !!logValidation || saving">保存日志配置</v-btn>
-        </v-card-actions>
-      </v-form>
-    </details>
-    <details v-if="current?.retention && !loading" class="settings-section mt-3 border rounded-lg bg-surface">
-      <summary class="px-4 py-3 font-weight-medium">数据保留与清理</summary>
-      <v-card-subtitle class="text-wrap">各工作空间分别清理。设为 0 表示关闭对应的自动清理。</v-card-subtitle>
-      <v-form @submit.prevent="saveRetention">
-        <v-card-text class="pt-5">
-          <v-text-field v-for="field in retentionFields" :key="field.key" v-model="retentionDraft[field.key]"
-            :label="field.label" type="number" min="0" :max="maxRetention" step="1"
-            :hint="`默认：${field.defaultValue} ${field.unit}；当前生效：${current.retention[field.key] || '关闭'}。${field.hint}`"
-            :suffix="field.unit" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" class="mb-3" />
-          <p v-if="retentionDirty && retentionValidation" class="text-error text-body-2 mt-2" role="status">{{ retentionValidation }}</p>
-        </v-card-text>
-        <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4 flex-wrap">
-          <v-btn variant="text" :disabled="saving || retentionUsesDefaults" @click="fillRetentionDefaults">填入默认值</v-btn>
-          <v-btn variant="text" :disabled="!retentionDirty || saving" @click="resetRetention">撤销未保存修改</v-btn>
-          <v-spacer />
-          <v-btn type="submit" color="primary" variant="flat" :disabled="!retentionDirty || !!retentionValidation || saving"
-            :loading="saving">保存保留配置</v-btn>
-        </v-card-actions>
-      </v-form>
-    </details>
-    <details v-if="isAdmin" class="settings-section mt-3 border rounded-lg bg-surface">
-      <summary class="px-4 py-3 font-weight-medium">任务运行时</summary>
-      <ExecutionRuntimesCard />
-    </details>
-    <details v-if="isAdmin" class="settings-section mt-3 border rounded-lg bg-surface">
-      <summary class="px-4 py-3 font-weight-medium">回调通知</summary>
-      <WebhooksCard />
-    </details>
-    <details v-if="isAdmin" class="settings-section mt-3 border rounded-lg bg-surface">
-      <summary class="px-4 py-3 font-weight-medium">备份与恢复</summary>
-      <BackupManagementCard />
-    </details>
+      <v-col v-if="current.logCapture" cols="12" md="6">
+        <v-card class="surface-card settings-card h-100">
+          <v-card-title class="settings-card-title">
+            <v-avatar color="info" variant="tonal" size="40"><v-icon icon="mdi-text-box-outline" /></v-avatar>
+            <div><div class="section-title">执行日志回传</div><div class="text-caption text-medium-emphasis font-weight-regular">标准输出和标准错误分别截取，不合并</div></div>
+          </v-card-title>
+          <v-form @submit.prevent="saveLogCapture">
+            <v-card-text>
+              <div class="settings-field-stack">
+                <v-text-field v-for="field in logFields" :key="field.key" v-model="logDraft[field.key]"
+                  :label="field.label" type="number" :min="field.min" :max="field.max" step="1"
+                  :hint="`当前生效：${current.logCapture[field.key] ?? '—'} ${field.unit}。`"
+                  :suffix="field.unit" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" />
+              </div>
+              <p class="text-body-2 text-medium-emphasis">
+                行数设为 0 表示不保留对应部分。大小上限对 stdout 和 stderr 分别生效，默认每流 256 KiB，最高 10240 KiB（10 MiB）。新配置在 Agent 下次领取任务时生效。
+              </p>
+              <p v-if="logDirty && logValidation" class="text-error text-body-2 mt-2" role="status">{{ logValidation }}</p>
+            </v-card-text>
+            <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
+              <v-btn variant="text" :disabled="logUsesDefaults || saving" @click="fillLogDefaults">填入默认值</v-btn>
+              <v-btn variant="text" :disabled="!logDirty || saving" @click="resetLogCapture">撤销修改</v-btn>
+              <v-spacer />
+              <v-btn type="submit" color="primary" variant="flat" :disabled="!logDirty || !!logValidation || saving">保存日志配置</v-btn>
+            </v-card-actions>
+          </v-form>
+        </v-card>
+      </v-col>
+
+      <v-col v-if="current.retention" cols="12" md="6">
+        <v-card class="surface-card settings-card h-100">
+          <v-card-title class="settings-card-title">
+            <v-avatar color="warning" variant="tonal" size="40"><v-icon icon="mdi-database-clock-outline" /></v-avatar>
+            <div><div class="section-title">数据保留与清理</div><div class="text-caption text-medium-emphasis font-weight-regular">各工作空间分别清理，设为 0 可关闭</div></div>
+          </v-card-title>
+          <v-form @submit.prevent="saveRetention">
+            <v-card-text>
+              <div class="settings-field-stack">
+                <v-text-field v-for="field in retentionFields" :key="field.key" v-model="retentionDraft[field.key]"
+                  :label="field.label" type="number" min="0" :max="maxRetention" step="1"
+                  :hint="`默认：${field.defaultValue} ${field.unit}；当前生效：${current.retention[field.key] || '关闭'}。${field.hint}`"
+                  :suffix="field.unit" persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" />
+              </div>
+              <p v-if="retentionDirty && retentionValidation" class="text-error text-body-2 mt-2" role="status">{{ retentionValidation }}</p>
+            </v-card-text>
+            <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4 flex-wrap">
+              <v-btn variant="text" :disabled="saving || retentionUsesDefaults" @click="fillRetentionDefaults">填入默认值</v-btn>
+              <v-btn variant="text" :disabled="!retentionDirty || saving" @click="resetRetention">撤销修改</v-btn>
+              <v-spacer />
+              <v-btn type="submit" color="primary" variant="flat" :disabled="!retentionDirty || !!retentionValidation || saving"
+                :loading="saving">保存保留配置</v-btn>
+            </v-card-actions>
+          </v-form>
+        </v-card>
+      </v-col>
+
+      <v-col v-if="isAdmin" cols="12" md="6">
+        <v-card class="surface-card settings-card h-100">
+          <v-card-title class="settings-card-title">
+            <v-avatar color="info" variant="tonal" size="40"><v-icon icon="mdi-backup-restore" /></v-avatar>
+            <div><div class="section-title">备份与恢复</div><div class="text-caption text-medium-emphasis font-weight-regular">导出或恢复 YAML 配置数据</div></div>
+          </v-card-title>
+          <BackupManagementCard @notify="showNotification" />
+        </v-card>
+      </v-col>
+
+      <v-col v-if="isAdmin" cols="12" md="6">
+        <v-card class="surface-card settings-card h-100">
+          <v-card-title class="settings-card-title">
+            <v-avatar color="success" variant="tonal" size="40"><v-icon icon="mdi-console-line" /></v-avatar>
+            <div><div class="section-title">任务运行时</div><div class="text-caption text-medium-emphasis font-weight-regular">配置任务可使用的执行环境</div></div>
+          </v-card-title>
+          <ExecutionRuntimesCard @notify="showNotification" />
+        </v-card>
+      </v-col>
+
+      <v-col v-if="isAdmin" cols="12" md="6">
+        <v-card class="surface-card settings-card h-100">
+          <v-card-title class="settings-card-title">
+            <v-avatar color="secondary" variant="tonal" size="40"><v-icon icon="mdi-webhook" /></v-avatar>
+            <div><div class="section-title">回调通知</div><div class="text-caption text-medium-emphasis font-weight-regular">管理任务执行事件的 Webhook</div></div>
+          </v-card-title>
+          <WebhooksCard @notify="showNotification" />
+        </v-card>
+      </v-col>
+
+    </v-row>
+
+    <v-snackbar v-model="notificationOpen" color="success" timeout="3000" location="bottom right">
+      {{ notificationMessage }}
+    </v-snackbar>
   </div>
 </template>
 
@@ -105,15 +155,15 @@ import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSe
 
 const maxSeconds = 2147483647
 const fields = [
-  { key: 'pollIntervalSecs', label: 'Agent 上报间隔', hint: '节点周期性上报心跳并领取任务的间隔。' },
-  { key: 'checkIntervalSecs', label: '离线检查间隔', hint: '服务端检查各节点最近一次上报的频率。' },
-  { key: 'offlineAfterSecs', label: '离线超时', hint: '节点超过此时长未上报将标记为离线；未持续上报的运行也会标记为失败。' },
+  { key: 'pollIntervalSecs', label: 'Agent 心跳间隔', defaultValue: 30, hint: '有空闲容量时用于设置长轮询最长等待时间（最多 25 秒）；容量已满时，Agent 按此间隔上报心跳并续租。' },
+  { key: 'checkIntervalSecs', label: '离线检查间隔', defaultValue: 1, hint: '服务端检查各节点最近一次上报的频率。' },
+  { key: 'offlineAfterSecs', label: '离线超时', defaultValue: 90, hint: '节点超过此时长未上报将标记为离线；未持续上报的运行也会标记为失败。' },
 ] as const
 const maxLines = 10_000
 const logFields = [
-  { key: 'headLines', label: '头部保留行数', min: 0, max: maxLines, unit: '行' },
-  { key: 'tailLines', label: '尾部保留行数', min: 0, max: maxLines, unit: '行' },
-  { key: 'maxStreamKiB', label: '单流日志大小上限', min: 1, max: 10240, unit: 'KiB' },
+  { key: 'headLines', label: '头部保留行数', min: 0, max: maxLines, unit: '行', defaultValue: 100 },
+  { key: 'tailLines', label: '尾部保留行数', min: 0, max: maxLines, unit: '行', defaultValue: 1000 },
+  { key: 'maxStreamKiB', label: '单流日志大小上限', min: 1, max: 10240, unit: 'KiB', defaultValue: 256 },
 ] as const
 const maxRetention = 4_294_967_295
 const retentionFields = [
@@ -128,21 +178,28 @@ const retentionDraft = reactive({ runRetentionDays: '', scriptReleaseRetentionCo
 const current = ref<RuntimeSettings | null>(null)
 const loading = ref(true)
 const saving = ref(false)
-const saved = ref('')
 const error = ref('')
+const notificationOpen = ref(false)
+const notificationMessage = ref('')
+
+function showNotification(message: string) {
+  notificationMessage.value = message
+  notificationOpen.value = true
+}
 
 const policy = computed<AgentHeartbeatPolicy>(() => ({
   pollIntervalSecs: Number(draft.pollIntervalSecs),
   checkIntervalSecs: Number(draft.checkIntervalSecs),
   offlineAfterSecs: Number(draft.offlineAfterSecs),
 }))
+const heartbeatUsesDefaults = computed(() => fields.every(({ key, defaultValue }) => policy.value[key] === defaultValue))
 const dirty = computed(() => fields.some(({ key }) => policy.value[key] !== current.value?.agentHeartbeat[key]))
 const validation = computed(() => {
   if (Object.values(policy.value).some(value => !Number.isInteger(value) || value < 1 || value > maxSeconds)) {
     return '请输入有效的整数秒数。'
   }
   const { pollIntervalSecs, checkIntervalSecs, offlineAfterSecs } = policy.value
-  if (offlineAfterSecs <= pollIntervalSecs) return '离线超时必须大于上报间隔。'
+  if (offlineAfterSecs <= pollIntervalSecs) return '离线超时必须大于 Agent 心跳间隔。'
   if (offlineAfterSecs < checkIntervalSecs) return '离线超时不能小于离线检查间隔。'
   return ''
 })
@@ -151,6 +208,7 @@ const logPolicy = computed<LogCapturePolicy>(() => ({
   tailLines: logDraft.tailLines === '' ? NaN : Number(logDraft.tailLines),
   maxStreamKiB: Number(logDraft.maxStreamKiB),
 }))
+const logUsesDefaults = computed(() => logFields.every(({ key, defaultValue }) => logPolicy.value[key] === defaultValue))
 const logDirty = computed(() => logFields.some(({ key }) => logPolicy.value[key] !== current.value?.logCapture?.[key]))
 const logValidation = computed(() => {
   for (const { key, min, max, label, unit } of logFields) {
@@ -178,9 +236,17 @@ function reset() {
   if (settings) for (const { key } of fields) draft[key] = String(settings.agentHeartbeat[key])
 }
 
+function fillHeartbeatDefaults() {
+  for (const { key, defaultValue } of fields) draft[key] = String(defaultValue)
+}
+
 function resetLogCapture() {
   const settings = current.value
   if (settings?.logCapture) for (const { key } of logFields) logDraft[key] = String(settings.logCapture[key] ?? '')
+}
+
+function fillLogDefaults() {
+  for (const { key, defaultValue } of logFields) logDraft[key] = String(defaultValue)
 }
 
 function resetRetention() {
@@ -200,6 +266,7 @@ async function load() {
     reset()
     resetLogCapture()
     resetRetention()
+    fillRetentionDefaults()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载参数配置失败'
   } finally {
@@ -210,12 +277,11 @@ async function load() {
 async function save() {
   if (saving.value || !dirty.value || validation.value) return
   saving.value = true
-  saved.value = ''
   error.value = ''
   try {
     current.value = await settingsApi.save(policy.value)
     reset()
-    saved.value = '配置已保存。服务端立即采用新策略，Agent 在下一次上报时收到新的上报间隔。'
+    showNotification('配置已保存。服务端立即采用新策略，Agent 在下一次上报时收到新的上报间隔。')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '保存失败'
   } finally {
@@ -226,12 +292,11 @@ async function save() {
 async function saveLogCapture() {
   if (saving.value || !logDirty.value || logValidation.value) return
   saving.value = true
-  saved.value = ''
   error.value = ''
   try {
     current.value = await settingsApi.saveLogCapture(logPolicy.value)
     resetLogCapture()
-    saved.value = '日志配置已保存，Agent 在下次领取任务时采用新配置。'
+    showNotification('日志配置已保存，Agent 在下次领取任务时采用新配置。')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '保存日志配置失败'
   } finally {
@@ -247,12 +312,11 @@ async function saveRetention() {
     agentReleaseRetentionCount: Number(retentionDraft.agentReleaseRetentionCount),
   }
   saving.value = true
-  saved.value = ''
   error.value = ''
   try {
     current.value = await settingsApi.saveRetention(policy)
     resetRetention()
-    saved.value = '保留配置已保存。服务端自动开始检查，Agent 在下次上报时收到新配置。'
+    showNotification('保留配置已保存。服务端自动开始检查，Agent 在下次上报时收到新配置。')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '保存保留配置失败'
   } finally {
@@ -265,20 +329,81 @@ onMounted(load)
 
 <style scoped>
 .settings-page {
-  max-width: 720px;
+  max-width: 1280px;
 }
 
-.settings-section > summary {
-  cursor: pointer;
+.settings-grid {
+  margin-top: 4px;
+}
+
+.settings-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.settings-card > :deep(.v-form),
+.settings-card > :deep(.settings-card-content),
+.settings-card > :deep(.settings-card-content > .v-form) {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.settings-card > :deep(.v-form > .v-card-text),
+.settings-card > :deep(.settings-card-content > .v-card-text) {
+  flex: 1 0 auto;
+}
+
+.settings-card :deep(.settings-field-stack) {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-card :deep(.settings-field-grid) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.settings-card :deep(.settings-field-full) {
+  grid-column: 1 / -1;
+}
+
+.settings-card :deep(.settings-actions) {
+  flex: 0 0 auto;
+  min-height: 72px;
+  margin-top: auto;
+  padding: 8px 16px 16px !important;
+}
+
+.settings-card :deep(.settings-actions.flush-inline) {
+  padding-inline: 0 !important;
+}
+
+.settings-card-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  white-space: normal;
+  padding: 20px 20px 12px;
 }
 
 @media (max-width: 359.98px) {
-  .settings-actions > .v-btn {
+  .settings-card :deep(.settings-actions > .v-btn) {
     flex: 1 1 100%;
   }
 
-  .settings-actions > .v-spacer {
+  .settings-card :deep(.settings-actions > .v-spacer) {
     display: none;
+  }
+}
+
+@media (max-width: 599.98px) {
+  .settings-card :deep(.settings-field-grid) {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>

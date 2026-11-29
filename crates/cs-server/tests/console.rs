@@ -33,8 +33,15 @@ async fn send(
         .oneshot(req.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
-    assert_eq!(result.status(), expected, "{method} {path}");
-    result
+    let (parts, body) = result.into_parts();
+    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+    assert_eq!(
+        parts.status,
+        expected,
+        "{method} {path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 async fn json_body(response: Response) -> Value {
@@ -69,14 +76,12 @@ async fn development_console_accepts_local_requests_without_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::parse_from([
         "cs-server".into(),
-        "--database-url".into(),
-        format!("sqlite://{}/console.db", dir.path().display()),
         "--scripts-dir".into(),
         json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
         "test-console-agent-token".into(),
-        "--script-release-dir".into(),
-        dir.path().join("blobs").display().to_string(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
     ]);
     let (catalog, states) = workspaces::load(config).await.unwrap();
     let auth =
@@ -99,6 +104,8 @@ async fn development_console_accepts_local_requests_without_a_session() {
     assert!(spec["paths"]["/api/v1/jobs"].is_object());
     assert!(spec["paths"]["/api/v1/workspaces/{workspaceId}/jobs"].is_object());
     assert!(spec["paths"]["/api/v1/agent/contact"].is_object());
+    assert!(spec["paths"]["/api/v1/agent/workspaces"].is_object());
+    assert!(spec["paths"]["/api/v1/user-agent-options"].is_object());
     assert_eq!(
         spec["components"]["securitySchemes"]["AgentToken"]["scheme"],
         "bearer"
@@ -178,17 +185,14 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
     use StatusCode as S;
 
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("console.db");
     let config = Config::parse_from([
         "cs-server".into(),
-        "--database-url".into(),
-        format!("sqlite://{}", db.display()),
         "--scripts-dir".into(),
         json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
         "test-console-agent-token".into(),
-        "--script-release-dir".into(),
-        dir.path().join("blobs").display().to_string(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
     ]);
     let (catalog, states) = workspaces::load(config).await.unwrap();
     let auth = http::ConsoleAuth::new(
@@ -233,6 +237,17 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
     )
     .await;
     send(&app, "POST", "/agent/register", agent, &agent_header, S::OK).await;
+    for (name, value) in [("dev-node", "dev"), ("prod-node", "prod")] {
+        send(
+            &app,
+            "POST",
+            "/agent/register",
+            json!({"name":name,"hostname":name,"os":"linux","arch":"arm64","version":"test","capacity":1,"labels":{"env":value}}),
+            &agent_header,
+            S::OK,
+        )
+        .await;
+    }
     send(
         &app,
         "POST",
@@ -250,6 +265,29 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
         json!({"username":"admin","isAdmin":true,"canWrite":true})
     );
     let admin = [("cookie", admin_cookie.as_str())];
+    let agent_options = json_body(
+        send(
+            &app,
+            "GET",
+            "/user-agent-options",
+            Value::Null,
+            &admin,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(agent_options["agents"].as_array().unwrap().len(), 3);
+    assert_eq!(agent_options["labels"].as_array().unwrap().len(), 2);
+    send(
+        &app,
+        "POST",
+        "/users",
+        json!({"username":"bad_agent","password":OLD,"workspaceIds":["default"],"agentIds":["not-a-uuid"]}),
+        &admin,
+        S::BAD_REQUEST,
+    )
+    .await;
     send(
         &app,
         "POST",
@@ -263,14 +301,14 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
         &app,
         "POST",
         "/users",
-        json!({"username":USER,"password":OLD,"workspaceIds":["default"]}),
+        json!({"username":USER,"password":OLD,"workspaceIds":["default"],"agentLabels":[{"key":"env","value":"dev"}]}),
         &admin,
         S::CREATED,
     )
     .await;
     assert_eq!(
         json_body(send(&app, "GET", "/users", Value::Null, &admin, S::OK).await).await,
-        json!([{"username":USER,"enabled":true,"canWrite":false,"workspaceIds":["default"]}])
+        json!([{"username":USER,"enabled":true,"canWrite":false,"workspaceIds":["default"],"agentIds":[],"agentLabels":[{"key":"env","value":"dev"}]}])
     );
 
     let member_session = session(&login(&app, USER, OLD, S::OK).await);
@@ -284,6 +322,79 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
         S::OK,
     )
     .await;
+    let visible_agents = json_body(
+        send(
+            &app,
+            "GET",
+            "/workspaces/default/agents",
+            Value::Null,
+            &member,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(visible_agents.as_array().unwrap().len(), 1);
+    assert_eq!(visible_agents[0]["labels"]["env"], "dev");
+    let selected_agent_id = agent_options["agents"][0]["id"].as_str().unwrap();
+    send(
+        &app,
+        "POST",
+        "/users",
+        json!({"username":"node_reader","password":OLD,"workspaceIds":["default"],"agentIds":[selected_agent_id]}),
+        &admin,
+        S::CREATED,
+    )
+    .await;
+    let node_reader = session(&login(&app, "node_reader", OLD, S::OK).await);
+    let node_reader = [("cookie", node_reader.as_str())];
+    let selected_agents = json_body(
+        send(
+            &app,
+            "GET",
+            "/workspaces/default/agents",
+            Value::Null,
+            &node_reader,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(selected_agents.as_array().unwrap().len(), 1);
+    assert_eq!(selected_agents[0]["id"], selected_agent_id);
+    send(
+        &app,
+        "PATCH",
+        "/users/node_reader",
+        json!({"agentIds":[],"agentLabels":[]}),
+        &admin,
+        S::OK,
+    )
+    .await;
+    send(
+        &app,
+        "GET",
+        "/auth/me",
+        Value::Null,
+        &node_reader,
+        S::UNAUTHORIZED,
+    )
+    .await;
+    let refreshed_node_reader = session(&login(&app, "node_reader", OLD, S::OK).await);
+    let refreshed_node_reader = [("cookie", refreshed_node_reader.as_str())];
+    let all_agents = json_body(
+        send(
+            &app,
+            "GET",
+            "/workspaces/default/agents",
+            Value::Null,
+            &refreshed_node_reader,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(all_agents.as_array().unwrap().len(), 3);
     send(&app, "POST", "/jobs", json!({}), &member, S::FORBIDDEN).await;
     send(&app, "GET", "/users", Value::Null, &member, S::FORBIDDEN).await;
     send(
@@ -400,14 +511,12 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     std::fs::create_dir(&ops).unwrap();
     let config = Config::parse_from([
         "cs-server".into(),
-        "--database-url".into(),
-        format!("sqlite://{}/console.db", dir.path().display()),
         "--scripts-dir".into(),
         json!({"default":default,"ops":ops}).to_string(),
         "--agent-token".into(),
         "console-agent-token".into(),
-        "--script-release-dir".into(),
-        dir.path().join("blobs").display().to_string(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
     ]);
     let app = start_app(config.clone()).await;
     let admin_cookie = session(&login(&app, "admin", "test-admin-password", S::OK).await);
@@ -423,6 +532,32 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     .await;
     let cookie = session(&login(&app, "member", PASSWORD, S::OK).await);
     let member = [("cookie", cookie.as_str())];
+    let defaults = json_body(
+        send(
+            &app,
+            "GET",
+            "/webhooks/defaults",
+            Value::Null,
+            &member,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(defaults["webhookId"], Value::Null);
+    assert_eq!(
+        defaults["events"],
+        json!(["started", "succeeded", "failed"])
+    );
+    send(
+        &app,
+        "PUT",
+        "/settings/webhook-defaults",
+        json!({"webhookId":null,"events":[]}),
+        &member,
+        S::FORBIDDEN,
+    )
+    .await;
     let catalog =
         json_body(send(&app, "GET", "/workspaces", Value::Null, &member, S::OK).await).await;
     assert_eq!(
@@ -521,7 +656,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     let contact = json_body(response).await;
     let node = format!(
         "/workspaces/ops/agents/{}",
-        contact["workspaces"][0]["agentId"].as_str().unwrap()
+        contact["agentId"].as_str().unwrap()
     );
     send(
         &app,
@@ -591,6 +726,39 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         json_body(options).await,
         json!([{"id":"python","name":"Python"}])
     );
+    let runtime_job = json!({"name":"runtime use","command":"echo ok","scheduleKind":"manual",
+        "execution":{"runtimeId":"python","args":[],"env":{}}});
+    send(
+        &app,
+        "POST",
+        "/workspaces/ops/jobs",
+        runtime_job,
+        &member,
+        S::CREATED,
+    )
+    .await;
+    let runtime_list = json_body(
+        send(
+            &app,
+            "GET",
+            "/settings/execution-runtimes",
+            Value::Null,
+            &admin,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(runtime_list[0]["inUse"], true);
+    send(
+        &app,
+        "PUT",
+        "/settings/execution-runtimes",
+        json!([]),
+        &admin,
+        S::BAD_REQUEST,
+    )
+    .await;
 
     for method in ["GET", "PUT"] {
         send(
@@ -626,10 +794,65 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     .await;
     assert_eq!(list[0]["headers"]["authorization"], "Bearer test-token");
     assert_eq!(list[0]["headers"]["x-receiver-key"], "receiver-key");
+    let hook_id = &list[0]["id"];
+    assert_eq!(list[0]["inUse"], false);
+    send(
+        &app,
+        "PUT",
+        "/settings/webhook-defaults",
+        json!({"webhookId":hook_id,"events":["started","failed"]}),
+        &admin,
+        S::OK,
+    )
+    .await;
+    let hooks = json_body(
+        send(
+            &app,
+            "GET",
+            "/settings/webhooks",
+            Value::Null,
+            &admin,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(hooks[0]["inUse"], true);
+    send(
+        &app,
+        "PUT",
+        "/settings/webhooks",
+        json!([]),
+        &admin,
+        S::BAD_REQUEST,
+    )
+    .await;
+    let defaults = json_body(
+        send(
+            &app,
+            "GET",
+            "/webhooks/defaults",
+            Value::Null,
+            &member,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(defaults["webhookId"], *hook_id);
+    assert_eq!(defaults["events"], json!(["started", "failed"]));
+    send(
+        &app,
+        "PUT",
+        "/settings/webhook-defaults",
+        json!({"webhookId":"00000000-0000-0000-0000-000000000000","events":["started"]}),
+        &admin,
+        S::BAD_REQUEST,
+    )
+    .await;
     send(&app, "PUT", "/settings/webhooks",
         json!([{"name":"Bad","url":"https://example.com/hook","headers":{"Host":"attacker.example"}}]),
         &admin, S::BAD_REQUEST).await;
-    let hook_id = &list[0]["id"];
     let options = json_body(
         send(
             &app,
@@ -663,6 +886,33 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         job["notification"],
         json!({"webhookId":hook_id,"events":["failed"]})
     );
+    send(
+        &app,
+        "PUT",
+        "/settings/webhook-defaults",
+        json!({"webhookId":null,"events":["started","failed"]}),
+        &admin,
+        S::OK,
+    )
+    .await;
+    send(
+        &app,
+        "PUT",
+        "/settings/webhooks",
+        json!([]),
+        &admin,
+        S::BAD_REQUEST,
+    )
+    .await;
+    send(
+        &app,
+        "PUT",
+        "/settings/webhook-defaults",
+        json!({"webhookId":hook_id,"events":["started","failed"]}),
+        &admin,
+        S::OK,
+    )
+    .await;
     let id = job["id"].as_str().unwrap();
     let detail = format!("{jobs}/{id}");
     send(
@@ -705,4 +955,28 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         S::OK,
     )
     .await;
+    send(
+        &app,
+        "PUT",
+        "/settings/webhook-defaults",
+        json!({"webhookId":null,"events":["started","failed"]}),
+        &admin,
+        S::OK,
+    )
+    .await;
+    send(&app, "PUT", "/settings/webhooks", json!([]), &admin, S::OK).await;
+    let defaults = json_body(
+        send(
+            &app,
+            "GET",
+            "/webhooks/defaults",
+            Value::Null,
+            &member,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(defaults["webhookId"], Value::Null);
+    assert_eq!(defaults["events"], json!(["started", "failed"]));
 }

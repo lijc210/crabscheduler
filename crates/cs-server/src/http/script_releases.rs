@@ -180,7 +180,7 @@ async fn commit_snapshot(
     let release_guard = state.release_files.clone().read_owned().await;
     let previous = state.store.snapshot(None).await?;
     let root = state.config.scripts_dir.clone();
-    let blobs = state.config.script_release_dir.clone();
+    let blobs = state.config.script_release_dir();
     let (guard, _files, parent, manifest, changes) = tokio::task::spawn_blocking(move || {
         use cs_core::CsError;
         let stale = || CsError::conflict("待提交内容已变化，请重新检查清单");
@@ -274,7 +274,7 @@ pub async fn publish(
         ),
         ScriptVersionSource::Git => {
             let root = state.config.scripts_dir.clone();
-            let blobs = state.config.script_release_dir.clone();
+            let blobs = state.config.script_release_dir();
             tokio::task::spawn_blocking(move || -> cs_core::CsResult<_> {
                 Ok((
                     script_releases::snapshot(&root, &blobs, &request.commit)?,
@@ -286,6 +286,7 @@ pub async fn publish(
         }
     };
     let publication = state.store.publish(&manifest).await?;
+    state.queue_notify.notify_waiters();
     tracing::info!(commit = %publication.commit, "script version published");
     Ok((StatusCode::CREATED, Json(publication)))
 }
@@ -328,7 +329,7 @@ pub async fn blob(
         .find(|entry| entry.sha256 == hash)
         .map(|entry| entry.size)
         .ok_or_else(|| ApiError::not_found("找不到发布文件"))?;
-    let path = state.config.script_release_dir.join(hash);
+    let path = state.config.script_release_dir().join(hash);
     let metadata = tokio::fs::metadata(&path)
         .await
         .map_err(|_| ApiError::internal("发布文件不可用"))?;

@@ -19,15 +19,14 @@ async fn console_app(state: AppState) -> Router {
 
 const TOKEN: &str = "isolated-script-version-test";
 
-async fn application(store: &Store, root: &Path, blobs: &Path) -> AppState {
+async fn application(store: &Store, root: &Path, data: &Path) -> AppState {
     let config = Config {
         bind: "127.0.0.1:0".into(),
-        database_url: "sqlite::memory:".into(),
         agent_token: TOKEN.into(),
-        web_dir: blobs.join("no-web"),
+        web_dir: data.join("no-web"),
         scripts_dir: root.canonicalize().unwrap(),
-        script_release_dir: blobs.into(),
-        backup_dir: blobs.parent().unwrap().join("backups"),
+        data_dir: data.into(),
+        backup_dir: data.parent().unwrap().join("backups"),
         log: "info".into(),
     };
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
@@ -54,7 +53,7 @@ async fn call(app: &Router, method: &str, path: &str, body: Value, status: Statu
     if actual.is_success() && matches!(path, "/agent/poll" | "/agent/heartbeat") {
         assert_eq!(
             response.headers()[cs_core::api::AGENT_POLL_INTERVAL_HEADER],
-            "5"
+            "30"
         );
     }
     let raw = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -161,7 +160,7 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
     let app = console_app(state.clone()).await;
     assert_eq!(
         get(&app, "/agents/heartbeat-policy").await,
-        json!({"pollIntervalSecs":5, "checkIntervalSecs":1, "offlineAfterSecs":15})
+        json!({"pollIntervalSecs":30, "checkIntervalSecs":1, "offlineAfterSecs":90})
     );
     let registration = json!({"name":"node", "hostname":"test", "os":"unix", "arch":"test",
         "version":"test", "capacity":1});
@@ -318,7 +317,8 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     let root = base.path().join("plain");
     let other = base.path().join("other");
     let blobs = base.path().join("blobs");
-    for dir in [&root, &other, &blobs] {
+    let releases = blobs.join("script-releases");
+    for dir in [&root, &other, &blobs, &releases] {
         fs::create_dir(dir).unwrap();
     }
     let store = Store::connect("sqlite::memory:").await.unwrap();
@@ -337,7 +337,10 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     assert_eq!(stale["paths"], json!(["dep.txt", "gone.txt", "run.sh"]));
     script(&root.join("run.sh"), "#!/bin/sh\necho reviewed");
     commit(&app, &stale, "stale", StatusCode::CONFLICT).await;
-    assert_eq!(fs::read_dir(&blobs).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(blobs.join("script-releases")).unwrap().count(),
+        0
+    );
     let reviewed = get(&app, "/script-commits").await;
     let first = commit(&app, &reviewed, "baseline", StatusCode::CREATED).await;
     let first_id = first["id"].as_str().unwrap();
@@ -370,7 +373,7 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     let job_id = Uuid::parse_str(job["id"].as_str().unwrap()).unwrap();
     let run_id = state
         .store
-        .create_runs(job_id, TriggerKind::Manual)
+        .create_runs(job_id, TriggerKind::Manual, &[])
         .await
         .unwrap()[0];
 
@@ -386,7 +389,10 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     );
     let second = commit(&app, &reviewed, "second", StatusCode::CREATED).await;
     let second_id = second["id"].as_str().unwrap();
-    assert_eq!(fs::read_dir(&blobs).unwrap().count(), 4);
+    assert_eq!(
+        fs::read_dir(blobs.join("script-releases")).unwrap().count(),
+        4
+    );
     let deleted_history = get(&app, "/script-releases?path=gone.txt").await;
     assert_eq!(deleted_history["pathChanges"][first_id], "added");
     assert_eq!(deleted_history["pathChanges"][second_id], "deleted");
@@ -410,7 +416,7 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     publish(&other_app, first_id, StatusCode::NOT_FOUND).await;
     assert!(other_state
         .store
-        .create_runs(job_id, TriggerKind::Manual)
+        .create_runs(job_id, TriggerKind::Manual, &[])
         .await
         .is_err());
     assert_eq!(

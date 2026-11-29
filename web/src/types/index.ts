@@ -30,6 +30,11 @@ export interface JobNotification {
   events: NotificationEvent[]
 }
 
+export interface WebhookDefaults {
+  webhookId: string | null
+  events: NotificationEvent[]
+}
+
 export interface WebhookOption {
   id: string
   name: string
@@ -73,10 +78,24 @@ export interface Workflow {
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled: boolean
-  stepJobIds: string[]
-  stepJobNames: string[]
+  notification: JobNotification | null
+  steps: WorkflowStep[]
   createdAt: string
   updatedAt: string
+}
+
+export interface WorkflowStep {
+  id: string
+  name: string
+  description: string
+  command: string
+  scriptPath: string | null
+  workingDir: string | null
+  executionMode: JobExecutionMode
+  maxConcurrency: number
+  timeoutSecs: number
+  labels: Labels
+  execution: JobExecution | null
 }
 
 export interface WorkflowView extends Workflow {
@@ -111,7 +130,8 @@ export interface SaveWorkflowInput {
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled: boolean
-  stepJobIds: string[]
+  notification: JobNotification | null
+  steps: Array<Omit<WorkflowStep, 'id'> & { id?: string }>
 }
 
 export interface JobSchedulePreview {
@@ -152,6 +172,18 @@ export interface ConsoleUser {
   enabled: boolean
   canWrite: boolean
   workspaceIds: string[]
+  agentIds: string[]
+  agentLabels: AgentLabelGrant[]
+}
+
+export interface AgentLabelGrant {
+  key: string
+  value: string
+}
+
+export interface AgentAccessOptions {
+  agents: { id: string; name: string; hostname: string }[]
+  labels: AgentLabelGrant[]
 }
 
 export interface Agent {
@@ -167,6 +199,7 @@ export interface Agent {
   status: AgentStatus
   acceptsTasks: boolean
   lastHeartbeatAt: string
+  onlineSince: string
   registeredAt: string
 }
 
@@ -216,12 +249,22 @@ export interface DashboardSummary {
   jobsEnabled: number
   agentsTotal: number
   agentsOnline: number
-  runsToday: number
-  runsSucceededToday: number
-  runsFailedToday: number
-  queuedRuns: number
-  runningRuns: number
+  runsCount: number
+  runsSucceeded: number
+  runsFailed: number
+  runsTimeout: number
+  runsQueued: number
+  runsRunning: number
+  runsCanceled: number
   successRate: number
+  slowTasks: DashboardSlowTask[]
+}
+
+export interface DashboardSlowTask {
+  jobName: string
+  averageDurationMs: number
+  maxDurationMs: number
+  runs: number
 }
 
 export interface TriggerJobResponse {
@@ -244,6 +287,13 @@ export interface ScriptListResponse {
   releasedVersion?: GitVersion | null
   releasedScripts?: string[]
   releasedFiles?: string[]
+  /** Files removed by the global hide rules. */
+  hiddenCount?: number
+}
+
+export interface ScriptFilters {
+  hidePatterns: string[]
+  updatedAt: string | null
 }
 
 export interface GitVersion {

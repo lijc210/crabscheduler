@@ -5,6 +5,12 @@
       <div class="page-subtitle">{{ canWriteWorkspace ? '读取并编辑脚本目录下的文件，保存后立即写回磁盘' : '查看脚本目录下的文件' }}</div>
     </div>
     <div class="d-flex flex-wrap ga-2">
+      <v-btn variant="tonal" prepend-icon="mdi-eye-off-outline" @click="openFilters">
+        隐藏规则
+        <v-chip v-if="hiddenCount" class="ms-2" size="x-small" variant="flat">
+          {{ hiddenCount }}
+        </v-chip>
+      </v-btn>
       <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-source-commit"
         :color="dirty || changedPaths.length ? 'warning' : undefined" :disabled="saving || creating" @click="openCommit">
         提交版本
@@ -101,7 +107,7 @@
           </v-list>
 
           <div v-else class="empty-hint text-caption">
-            {{ loading ? '正在读取脚本目录…' : '这里还没有文件。' }}
+            {{ loading ? '正在读取脚本目录…' : hiddenCount ? '所有文件都被隐藏规则过滤了，可在「隐藏规则」中调整。' : '这里还没有文件。' }}
           </div>
         </div>
       </v-card>
@@ -167,6 +173,49 @@
       </v-card>
     </v-col>
   </v-row>
+
+  <v-dialog v-model="filtersOpen" max-width="560" scrollable :persistent="filterSaving">
+    <v-card class="surface-card">
+      <v-card-title class="px-5 pt-5">隐藏规则</v-card-title>
+      <v-card-text class="px-5">
+        <p class="text-body-2 text-medium-emphasis mb-4">
+          一行一条通配符，类似 <code class="mono">.gitignore</code>。规则对所有工作空间生效；被隐藏的文件仍可被任务执行，只是不出现在脚本列表和选择器中。
+        </p>
+        <v-textarea
+          v-model="filterText"
+          class="filter-text mono"
+          label="隐藏规则"
+          placeholder="*.pyc&#10;__pycache__&#10;# 以 # 开头的行是注释&#10;macos/*.log"
+          variant="outlined"          :rows="12"
+          no-resize
+          hide-details
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+          :readonly="!isAdmin"
+          aria-label="隐藏规则，一行一条"
+        />
+        <div class="text-caption text-medium-emphasis mt-3 filter-help">
+          <div><code>*</code> 匹配同一层内的任意字符，<code>?</code> 匹配单个字符，<code>**</code> 可跨目录；空行和 <code>#</code> 注释会被忽略。</div>
+          <div>不含 <code>/</code> 的规则匹配任意层级的文件或目录名，例如 <code>*.pyc</code>、<code>__pycache__</code>；</div>
+          <div>含 <code>/</code> 的规则匹配相对路径，例如 <code>macos/*.log</code>；以 <code>/</code> 开头则只匹配脚本根目录。</div>
+        </div>
+        <p v-if="filterError" class="text-error text-body-2 mt-3" role="status">{{ filterError }}</p>
+        <p v-else-if="filterInvalid" class="text-error text-body-2 mt-3" role="status">{{ filterInvalid }}</p>
+        <p v-else-if="!isAdmin" class="text-caption text-medium-emphasis mt-3">只有管理员可以修改隐藏规则。</p>
+      </v-card-text>
+      <v-card-actions class="px-5 pb-4">
+        <span class="text-caption text-medium-emphasis">
+          {{ draftPatterns.length }} 条规则<template v-if="hiddenCount"> · 当前隐藏 {{ hiddenCount }} 个文件</template>
+        </span>
+        <v-spacer />
+        <v-btn v-if="isAdmin" variant="text" :disabled="filterSaving" @click="fillDefaultFilters">填入默认规则</v-btn>
+        <v-btn variant="text" :disabled="filterSaving" @click="filtersOpen = false">关闭</v-btn>
+        <v-btn v-if="isAdmin" color="primary" :loading="filterSaving" :disabled="!filterDirty || !!filterInvalid"
+          @click="saveFilters">保存</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
 
   <v-dialog v-model="createOpen" max-width="440" :persistent="creating">
     <v-card class="surface-card">
@@ -252,13 +301,15 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useDisplay } from 'vuetify'
 
 import { scriptsApi } from '@/api'
-import { canWriteWorkspace } from '@/api/auth'
+import { canWriteWorkspace, isAdmin } from '@/api/auth'
+import { settingsApi } from '@/api/settings'
 import ScriptReleaseDialog from '@/components/ScriptReleaseDialog.vue'
-import type { GitVersion, ScriptChanges, ScriptSummary, ScriptVersionSource } from '@/types'
+import type { GitVersion, ScriptChanges, ScriptFilters, ScriptSummary, ScriptVersionSource } from '@/types'
 import { formatBytes, formatDateTime, formatRelative } from '@/utils/format'
 import { scriptChangeLabels } from '@/utils/scriptVersions'
 
 const scripts = ref<ScriptSummary[]>([])
+const hiddenCount = ref(0)
 const { smAndDown: compact } = useDisplay()
 const directoryOpen = ref(false)
 const editorHeading = ref<HTMLElement | null>(null)
@@ -358,6 +409,88 @@ const confirmOpen = ref(false)
 const savedSnackbar = ref(false)
 const savedMessage = ref('')
 
+const filtersOpen = ref(false)
+// Keep in sync with MAX_SCRIPT_HIDE_PATTERNS / MAX_SCRIPT_HIDE_PATTERN_CHARS in cs-core.
+const MAX_HIDE_PATTERNS = 100
+const MAX_HIDE_PATTERN_CHARS = 200
+const filterText = ref('')
+const savedPatterns = ref<string[]>([])
+const filterSaving = ref(false)
+const filterError = ref('')
+
+function openFilters(): void {
+  filterText.value = savedPatterns.value.join('\n')
+  filterError.value = ''
+  filtersOpen.value = true
+}
+
+// Keep in sync with DEFAULT_HIDE_PATTERNS in crates/cs-server/src/script_filters.rs.
+const DEFAULT_HIDE_PATTERNS = [
+  '__pycache__', '*.pyc', '*.pyo', 'node_modules', '*.tmp', '*.swp', '*.bak', '*~',
+]
+
+function fillDefaultFilters(): void {
+  filterText.value = DEFAULT_HIDE_PATTERNS.join('\n')
+}
+
+async function loadFilters(): Promise<void> {
+  try {
+    savedPatterns.value = (await settingsApi.getScriptFilters()).hidePatterns
+  } catch {
+    // Filters are optional: keep the listing usable when the request fails.
+  }
+}
+
+/// Parse a gitignore-like textarea: one pattern per line, `#` comments and
+/// blank lines are ignored, and duplicates are dropped.
+const draftPatterns = computed(() => {
+  const patterns: string[] = []
+  for (const raw of filterText.value.split('\n')) {
+    const pattern = raw.trim()
+    if (!pattern || pattern.startsWith('#')) continue
+    if (!patterns.includes(pattern)) patterns.push(pattern)
+  }
+  return patterns
+})
+
+const filterDirty = computed(() => {
+  const draft = draftPatterns.value
+  return draft.length !== savedPatterns.value.length
+    || draft.some((pattern, index) => pattern !== savedPatterns.value[index])
+})
+
+const filterInvalid = computed(() => {
+  if (draftPatterns.value.length > MAX_HIDE_PATTERNS) {
+    return `隐藏规则不能超过 ${MAX_HIDE_PATTERNS} 条。`
+  }
+  for (const raw of filterText.value.split('\n')) {
+    const pattern = raw.trim()
+    if (pattern && pattern.replaceAll('/', '') === '') return '单条规则不能只包含 /。'
+    if (pattern.length > MAX_HIDE_PATTERN_CHARS) {
+      return `单条规则不能超过 ${MAX_HIDE_PATTERN_CHARS} 个字符。`
+    }
+  }
+  return ''
+})
+
+async function saveFilters(): Promise<void> {
+  if (filterSaving.value || !isAdmin.value || filterInvalid.value) return
+  filterSaving.value = true
+  filterError.value = ''
+  try {
+    savedPatterns.value = (await settingsApi.saveScriptFilters(draftPatterns.value)).hidePatterns
+    filterText.value = savedPatterns.value.join('\n')
+    filtersOpen.value = false
+    savedMessage.value = `已保存 ${savedPatterns.value.length} 条隐藏规则`
+    savedSnackbar.value = true
+    await loadList()
+  } catch (err) {
+    filterError.value = messageOf(err)
+  } finally {
+    filterSaving.value = false
+  }
+}
+
 const currentReleaseTitle = computed(() => releasedVersion.value
   ? `当前版本：${releasedVersion.value.summary || '（无版本说明）'} · 版本 ID：${releasedVersion.value.id}${releasePublishedAt.value ? ` · 发布于 ${formatDateTime(releasePublishedAt.value)}` : ''}`
   : '当前空间尚无已发布版本')
@@ -434,6 +567,7 @@ async function loadList(): Promise<boolean> {
   try {
     const data = await scriptsApi.list()
     scripts.value = data.items
+    hiddenCount.value = data.hiddenCount ?? 0
     versionSource.value = data.versionSource ?? 'git'
     releasedVersion.value = data.releasedVersion ?? null
     releasePublishedAt.value = null
@@ -477,7 +611,9 @@ function refreshScripts(): void {
         content.value = ''
         savedContent.value = ''
         savedModifiedAt.value = ''
-        error.value = `脚本「${selectedName}」已不在目录中。`
+        error.value = hiddenCount.value
+          ? `脚本「${selectedName}」已不在目录中，可能被隐藏规则过滤或已被删除。`
+          : `脚本「${selectedName}」已不在目录中。`
       }
     } finally {
       refreshing.value = false
@@ -653,7 +789,7 @@ function handleBeforeUnload(event: BeforeUnloadEvent): void {
 onMounted(async () => {
   window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('focus', refreshChangesOnFocus)
-  await loadList()
+  await Promise.all([loadList(), loadFilters()])
   if (!activeName.value && scripts.value.length > 0) {
     await loadScript(scripts.value[0].name)
   }
@@ -670,6 +806,25 @@ onBeforeUnmount(() => {
   max-height: 12rem;
   overflow: auto;
   overflow-wrap: anywhere;
+}
+
+.hidden-preview {
+  max-height: 16rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.filter-text :deep(textarea) {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, 'Cascadia Code',
+    'Roboto Mono', Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.65;
+  tab-size: 2;
+}
+
+.filter-help code {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, 'Cascadia Code',
+    'Roboto Mono', Menlo, Consolas, monospace;
 }
 
 .dir-path {

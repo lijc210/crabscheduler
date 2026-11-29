@@ -1,9 +1,11 @@
+use std::time::Duration;
 use std::{collections::HashSet, sync::Arc};
 
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use cs_core::api::WorkspaceContact;
 use cs_core::api::{
     AgentContactRequest, AgentContactResponse, AgentRegisterRequest, AgentRegisterResponse,
     AgentReleaseReport, HeartbeatRequest, HeartbeatResponse, PollRequest, PollResponse,
@@ -11,7 +13,7 @@ use cs_core::api::{
     MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_WORKSPACES,
 };
 use cs_core::model::RunStatus;
-use cs_core::{api::WorkspaceContact, CsError};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -69,11 +71,11 @@ pub async fn heartbeat(
     Json(request): Json<HeartbeatRequest>,
 ) -> Result<Response, ApiError> {
     let report = valid_report(request.releases);
+    state.store.record_agent_contact(request.agent_id).await?;
     state
         .store
-        .record_agent_contact(
+        .record_workspace_agent_contact(
             request.agent_id,
-            false,
             report.ready_releases.as_deref(),
             report.failed_releases.as_deref(),
         )
@@ -144,15 +146,15 @@ async fn poll_node(
     reports_runs: bool,
     supports_execution_options: bool,
 ) -> Result<PollResponse, ApiError> {
-    let agent = state.store.get_agent(request.agent_id).await?;
+    let agent = state.primary_store.get_agent(request.agent_id).await?;
     let can_take_tasks = capacity > 0 && agent.accepts_tasks;
     let report = valid_report(request.releases);
     let supports_releases = report.ready_releases.is_some();
+    state.primary_store.record_agent_contact(agent.id).await?;
     state
         .store
-        .record_agent_contact(
+        .record_workspace_agent_contact(
             agent.id,
-            capacity > 0,
             report.ready_releases.as_deref(),
             report.failed_releases.as_deref(),
         )
@@ -185,13 +187,16 @@ async fn poll_node(
         };
         let mut tasks = state
             .store
-            .lease_runs(
+            .lease_runs_with_access(
                 agent.id,
                 &agent.labels,
-                capacity,
-                reports_runs,
-                ready,
-                supports_execution_options,
+                crate::store::LeaseOptions {
+                    accepts_tasks: agent.accepts_tasks,
+                    capacity,
+                    reports_runs,
+                    ready_releases: ready,
+                    supports_execution_options,
+                },
             )
             .await?;
         for task in &mut tasks {
@@ -229,6 +234,21 @@ pub struct BatchState {
     pub states: Arc<Workspaces>,
 }
 
+struct ContactAgent {
+    id: Uuid,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/agent/workspaces",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    responses((status = 200, description = "All configured workspace IDs", body = [String]))
+)]
+pub async fn workspace_ids(State(batch): State<BatchState>) -> Json<Vec<String>> {
+    Json(batch.states.keys().cloned().collect())
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/agent/contact",
@@ -241,6 +261,41 @@ pub async fn contact(
     State(batch): State<BatchState>,
     Json(request): Json<AgentContactRequest>,
 ) -> Result<Json<AgentContactResponse>, ApiError> {
+    validate_contact(&batch, &request)?;
+    if !request.long_poll || request.capacity == 0 {
+        return contact_once(&batch, request).await.map(Json);
+    }
+
+    const MAX_LONG_POLL_SECS: u64 = 25;
+    let configured_interval = batch.states[&batch.default_id]
+        .runtime_config
+        .get()
+        .agent_heartbeat
+        .poll_interval_secs;
+    let wait_secs = configured_interval.clamp(1, MAX_LONG_POLL_SECS);
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let mut notified_by_queue = false;
+
+    loop {
+        // Register before checking the queue to avoid losing a wake-up between
+        // the initial poll and entering the wait.
+        let notified = batch.states[&batch.default_id].queue_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let response = contact_once(&batch, request.clone()).await?;
+        if contact_has_updates(&response, &request) || notified_by_queue {
+            return Ok(Json(response));
+        }
+
+        tokio::select! {
+            _ = &mut notified => notified_by_queue = true,
+            _ = tokio::time::sleep_until(deadline) => return Ok(Json(response)),
+        }
+    }
+}
+
+fn validate_contact(batch: &BatchState, request: &AgentContactRequest) -> Result<(), ApiError> {
     if !(1..=MAX_AGENT_WORKSPACES).contains(&request.workspaces.len())
         || request
             .workspaces
@@ -259,7 +314,74 @@ pub async fn contact(
     {
         return Err(ApiError::bad_request("duplicate workspace in agent batch"));
     }
+    Ok(())
+}
 
+fn contact_has_updates(response: &AgentContactResponse, request: &AgentContactRequest) -> bool {
+    response
+        .workspaces
+        .iter()
+        .zip(&request.workspaces)
+        .any(|(workspace, entry)| {
+            !workspace.poll.tasks.is_empty()
+                || workspace.poll.pending_release.is_some()
+                || workspace
+                    .poll
+                    .current_release
+                    .as_ref()
+                    .is_some_and(|current| {
+                        entry
+                            .releases
+                            .ready_releases
+                            .as_ref()
+                            .is_none_or(|ready| !ready.contains(current))
+                    })
+                || !workspace.results.is_empty()
+                || !workspace.cancelled_run_ids.is_empty()
+                || workspace.error.is_some()
+        })
+}
+
+async fn contact_once(
+    batch: &BatchState,
+    request: AgentContactRequest,
+) -> Result<AgentContactResponse, ApiError> {
+    let registered = if let Some(id) = request.agent_id {
+        let registered = batch.states[&batch.default_id].store.get_agent(id).await?;
+        if registered.name != request.registration.name.trim()
+            || registered.hostname != request.registration.hostname.trim()
+        {
+            return Err(ApiError::conflict(
+                "agent ID does not match its registered identity",
+            ));
+        }
+        registered
+    } else {
+        let store = &batch.states[&batch.default_id].store;
+        match store
+            .find_agent_by_identity(
+                request.registration.name.trim(),
+                request.registration.hostname.trim(),
+            )
+            .await?
+        {
+            Some(agent) => agent,
+            None => {
+                let id = register_node(
+                    &batch.states[&batch.default_id],
+                    request.registration.clone(),
+                )
+                .await?;
+                store.get_agent(id).await?
+            }
+        }
+    };
+    let agent_id = registered.id;
+    batch.states[&batch.default_id]
+        .primary_store
+        .update_agent_registration(agent_id, &request.registration)
+        .await?;
+    let agent = ContactAgent { id: agent_id };
     let base_capacity = request
         .registration
         .capacity
@@ -286,7 +408,6 @@ pub async fn contact(
             .unwrap_or_else(|| batch.default_id.clone());
         let mut reply = WorkspaceContactResponse {
             workspace_id,
-            agent_id: None,
             poll: PollResponse {
                 tasks: Vec::new(),
                 pending_release: None,
@@ -299,7 +420,7 @@ pub async fn contact(
         if let Some(state) = batch.states.get(&reply.workspace_id) {
             if let Err(err) = contact_workspace(
                 state,
-                &request.registration,
+                &agent,
                 entry,
                 &mut reply,
                 capacity,
@@ -325,18 +446,19 @@ pub async fn contact(
         replies.push(reply);
     }
     let settings = batch.states[&batch.default_id].runtime_config.get();
-    Ok(Json(AgentContactResponse {
+    Ok(AgentContactResponse {
+        agent_id,
         poll_interval_secs: settings.agent_heartbeat.poll_interval_secs,
         log_capture: settings.log_capture,
         release_retention_count: settings.retention.agent_release_retention_count,
         effective_capacity,
         workspaces: replies,
-    }))
+    })
 }
 
 async fn contact_workspace(
     state: &AppState,
-    registration: &AgentRegisterRequest,
+    agent: &ContactAgent,
     entry: WorkspaceContact,
     reply: &mut WorkspaceContactResponse,
     capacity: usize,
@@ -351,32 +473,12 @@ async fn contact_workspace(
             "too many active runs in agent report",
         ));
     }
-    let agent_id = if let Some(id) = entry.agent_id {
-        match state.store.get_agent(id).await {
-            Ok(agent)
-                if agent.name == registration.name.trim()
-                    && agent.hostname == registration.hostname.trim() =>
-            {
-                id
-            }
-            Ok(_) => {
-                return Err(ApiError::bad_request(
-                    "agent identity does not match workspace registration",
-                ))
-            }
-            Err(CsError::NotFound(_)) => register_node(state, registration.clone()).await?,
-            Err(err) => return Err(err.into()),
-        }
-    } else {
-        register_node(state, registration.clone()).await?
-    };
-    reply.agent_id = Some(agent_id);
     if let Some(run_ids) = &entry.active_run_ids {
-        reply.cancelled_run_ids = state.store.cancelled_run_ids(agent_id, run_ids).await?;
-        state.store.renew_runs(agent_id, run_ids).await?;
+        reply.cancelled_run_ids = state.store.cancelled_run_ids(agent.id, run_ids).await?;
+        state.store.renew_runs(agent.id, run_ids).await?;
     }
     for result in entry.results {
-        let receipt = if result.agent_id == agent_id {
+        let receipt = if result.agent_id == agent.id {
             state
                 .store
                 .finish_run_once(&result)
@@ -401,7 +503,7 @@ async fn contact_workspace(
     reply.poll = poll_node(
         state,
         PollRequest {
-            agent_id,
+            agent_id: agent.id,
             capacity: capacity as i64,
             releases: entry.releases,
         },

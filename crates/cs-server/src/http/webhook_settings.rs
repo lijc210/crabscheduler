@@ -1,14 +1,20 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use axum::{extract::State, Json};
-use cs_core::{model::JobNotification, CsError};
+use axum::{extract::State, Extension, Json};
+use cs_core::{
+    model::{JobNotification, WebhookDefaults},
+    CsError,
+};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
     error::ApiError,
     webhooks::{self, Webhook},
+    workspaces::Workspaces,
     AppState,
 };
 
@@ -27,18 +33,113 @@ pub(super) struct WebhookOption {
     name: String,
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WebhookSettingsEntry {
+    id: Uuid,
+    name: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    in_use: bool,
+}
+
+impl WebhookSettingsEntry {
+    fn new(hook: Webhook, in_use: bool) -> Self {
+        Self {
+            id: hook.id,
+            name: hook.name,
+            url: hook.url,
+            headers: hook.headers,
+            in_use,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/webhooks/defaults",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    responses((status = 200, description = "Default notification settings for new jobs and workflows", body = WebhookDefaults))
+)]
+pub(super) async fn get_defaults(
+    State(state): State<AppState>,
+) -> Result<Json<WebhookDefaults>, ApiError> {
+    let raw: String =
+        sqlx::query_scalar("SELECT webhook_defaults FROM runtime_settings WHERE id = 1")
+            .fetch_one(&state.primary_store.pool)
+            .await
+            .map_err(CsError::internal)?;
+    let defaults = serde_json::from_str(&raw).map_err(CsError::internal)?;
+    Ok(Json(defaults))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/webhook-defaults",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    request_body = WebhookDefaults,
+    responses((status = 200, description = "Updated default notification settings", body = WebhookDefaults), (status = 400, description = "Invalid default notification settings"))
+)]
+pub(super) async fn save_defaults(
+    State(state): State<AppState>,
+    Json(defaults): Json<WebhookDefaults>,
+) -> Result<Json<WebhookDefaults>, ApiError> {
+    validate_defaults(&state, &defaults).await?;
+    sqlx::query("UPDATE runtime_settings SET webhook_defaults = ? WHERE id = 1")
+        .bind(serde_json::to_string(&defaults).map_err(CsError::internal)?)
+        .execute(&state.primary_store.pool)
+        .await
+        .map_err(CsError::internal)?;
+    Ok(Json(defaults))
+}
+
+async fn validate_defaults(state: &AppState, defaults: &WebhookDefaults) -> Result<(), ApiError> {
+    let events: HashSet<_> = defaults.events.iter().collect();
+    if events.len() != defaults.events.len()
+        || (defaults.webhook_id.is_some() && defaults.events.is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "选择默认通知渠道时至少选择一个通知事件，且事件不能重复",
+        ));
+    }
+    if let Some(webhook_id) = defaults.webhook_id {
+        if !webhooks::list(&state.primary_store)
+            .await
+            .map_err(CsError::internal)?
+            .iter()
+            .any(|hook| hook.id == webhook_id)
+        {
+            return Err(ApiError::bad_request("默认通知渠道不存在"));
+        }
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/settings/webhooks",
     tag = "Settings",
     security(("ConsoleSession" = [])),
-    responses((status = 200, description = "Configured webhooks, including header values", body = [Webhook]))
+    responses((status = 200, description = "Configured webhooks and usage, including header values", body = [WebhookSettingsEntry]))
 )]
-pub(super) async fn list(State(state): State<AppState>) -> Result<Json<Vec<Webhook>>, ApiError> {
+pub(super) async fn list(
+    State(state): State<AppState>,
+    Extension(workspaces): Extension<Arc<Workspaces>>,
+) -> Result<Json<Vec<WebhookSettingsEntry>>, ApiError> {
+    let in_use = webhook_usage(&state, &workspaces).await?;
+    let hooks = webhooks::list(&state.primary_store)
+        .await
+        .map_err(CsError::internal)?;
     Ok(Json(
-        webhooks::list(&state.primary_store)
-            .await
-            .map_err(CsError::internal)?,
+        hooks
+            .into_iter()
+            .map(|hook| {
+                let used = in_use.contains(&hook.id);
+                WebhookSettingsEntry::new(hook, used)
+            })
+            .collect(),
     ))
 }
 
@@ -71,21 +172,31 @@ pub(super) async fn options(
     tag = "Settings",
     security(("ConsoleSession" = [])),
     request_body = [WebhookInput],
-    responses((status = 200, description = "Saved webhook configuration", body = [Webhook]), (status = 400, description = "Invalid webhook configuration"))
+    responses((status = 200, description = "Saved webhook configuration and usage", body = [WebhookSettingsEntry]), (status = 400, description = "Invalid webhook configuration"))
 )]
 pub(super) async fn save(
     State(state): State<AppState>,
+    Extension(workspaces): Extension<Arc<Workspaces>>,
     Json(input): Json<Vec<WebhookInput>>,
-) -> Result<Json<Vec<Webhook>>, ApiError> {
+) -> Result<Json<Vec<WebhookSettingsEntry>>, ApiError> {
     if input.len() > 50 {
         return Err(ApiError::bad_request("最多配置 50 个 Webhook"));
     }
-    let existing: HashSet<_> = webhooks::list(&state.primary_store)
+    let existing_hooks = webhooks::list(&state.primary_store)
         .await
-        .map_err(CsError::internal)?
-        .into_iter()
-        .map(|hook| hook.id)
-        .collect();
+        .map_err(CsError::internal)?;
+    let existing: HashSet<_> = existing_hooks.iter().map(|hook| hook.id).collect();
+    let retained: HashSet<_> = input.iter().filter_map(|entry| entry.id).collect();
+    let in_use = webhook_usage(&state, &workspaces).await?;
+    if let Some(removed) = existing_hooks
+        .iter()
+        .find(|hook| !retained.contains(&hook.id) && in_use.contains(&hook.id))
+    {
+        return Err(ApiError::bad_request(format!(
+            "回调“{}”正在被任务、工作流或默认通知使用，不能移除",
+            removed.name
+        )));
+    }
     let mut used = HashSet::new();
     let mut hooks = Vec::with_capacity(input.len());
     for entry in input {
@@ -116,12 +227,77 @@ pub(super) async fn save(
             headers,
         });
     }
-    sqlx::query("UPDATE runtime_settings SET webhooks = ? WHERE id = 1")
-        .bind(serde_json::to_string(&hooks).map_err(CsError::internal)?)
-        .execute(&state.primary_store.pool)
+    let mut tx = state
+        .primary_store
+        .pool
+        .begin()
         .await
         .map_err(CsError::internal)?;
-    Ok(Json(hooks))
+    let defaults_raw: String =
+        sqlx::query_scalar("SELECT webhook_defaults FROM runtime_settings WHERE id = 1")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(CsError::internal)?;
+    let mut defaults: WebhookDefaults =
+        serde_json::from_str(&defaults_raw).map_err(CsError::internal)?;
+    if defaults
+        .webhook_id
+        .is_some_and(|webhook_id| !hooks.iter().any(|hook| hook.id == webhook_id))
+    {
+        defaults.webhook_id = None;
+        sqlx::query("UPDATE runtime_settings SET webhook_defaults = ? WHERE id = 1")
+            .bind(serde_json::to_string(&defaults).map_err(CsError::internal)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(CsError::internal)?;
+    }
+    sqlx::query("UPDATE runtime_settings SET webhooks = ? WHERE id = 1")
+        .bind(serde_json::to_string(&hooks).map_err(CsError::internal)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(CsError::internal)?;
+    tx.commit().await.map_err(CsError::internal)?;
+    Ok(Json(
+        hooks
+            .into_iter()
+            .map(|hook| {
+                let used = in_use.contains(&hook.id);
+                WebhookSettingsEntry::new(hook, used)
+            })
+            .collect(),
+    ))
+}
+
+async fn webhook_usage(
+    state: &AppState,
+    workspaces: &Workspaces,
+) -> Result<HashSet<Uuid>, ApiError> {
+    let mut used = HashSet::new();
+    for workspace in workspaces.values() {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(notification, '$.webhookId') FROM jobs
+             WHERE deleted_at IS NULL AND notification IS NOT NULL AND json_extract(notification, '$.webhookId') IS NOT NULL
+             UNION SELECT json_extract(notification, '$.webhookId') FROM workflows
+             WHERE notification IS NOT NULL AND json_extract(notification, '$.webhookId') IS NOT NULL
+             UNION SELECT json_extract(notification, '$.webhookId') FROM workflow_runs
+             WHERE status IN ('queued', 'running') AND notification IS NOT NULL
+               AND json_extract(notification, '$.webhookId') IS NOT NULL
+             UNION SELECT webhook_id FROM webhook_outbox",
+        )
+        .fetch_all(&workspace.store.pool)
+        .await
+        .map_err(CsError::internal)?;
+        used.extend(ids.into_iter().filter_map(|id| Uuid::parse_str(&id).ok()));
+    }
+    let defaults_raw: String =
+        sqlx::query_scalar("SELECT webhook_defaults FROM runtime_settings WHERE id = 1")
+            .fetch_one(&state.primary_store.pool)
+            .await
+            .map_err(CsError::internal)?;
+    let defaults: WebhookDefaults =
+        serde_json::from_str(&defaults_raw).map_err(CsError::internal)?;
+    used.extend(defaults.webhook_id);
+    Ok(used)
 }
 
 fn validate_headers(

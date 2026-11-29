@@ -29,9 +29,15 @@
 
   <v-card class="surface-card">
     <v-card-text class="d-flex flex-wrap align-center ga-3">
-      <v-select v-model="filterAgent" :items="agentOptions" label="节点" density="compact"
-        variant="outlined" hide-details class="job-agent-filter" />
-      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">共 {{ jobs.length }} 个任务</span>
+      <v-text-field v-model="search" label="搜索任务" placeholder="名称、描述或命令"
+        prepend-inner-icon="mdi-magnify" clearable density="compact" variant="outlined" hide-details class="job-search-filter" />
+      <v-autocomplete v-model="filterAgent" :items="agentOptions" label="节点任务" clearable
+        placeholder="输入名称或主机名搜索" no-data-text="没有匹配的节点"
+        density="compact" variant="outlined" hide-details class="job-list-filter" />
+      <v-select v-model="filterLabel" :items="labelOptions" label="标签任务" placeholder="全部标签" clearable
+        density="compact" variant="outlined" hide-details class="job-list-filter" />
+      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">显示 {{ filteredJobs.length }} / {{ jobs.length }} 个任务</span>
+      <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">清除筛选</v-btn>
     </v-card-text>
     <ResponsiveTable label="任务列表">
       <thead>
@@ -45,7 +51,7 @@
         </tr>
       </thead>
       <tbody role="rowgroup">
-        <tr v-for="job in jobs" :key="job.id" role="row">
+        <tr v-for="job in filteredJobs" :key="job.id" role="row">
           <td role="cell" class="job-name-cell">
             <router-link
               :to="`/jobs/${job.id}`"
@@ -148,13 +154,13 @@
             </v-tooltip>
           </td>
         </tr>
-        <tr v-if="!loading && jobs.length === 0" role="row">
+        <tr v-if="!loading && filteredJobs.length === 0" role="row">
           <td colspan="6" role="cell">
             <div class="empty-hint">
               <v-icon icon="mdi-calendar-plus" size="40" class="mb-3" />
-              <div class="text-subtitle-1 mb-1">{{ filterAgent ? '没有匹配该节点的任务' : '还没有任务' }}</div>
-              <div v-if="canWriteWorkspace && !filterAgent" class="mb-4">创建第一个任务，让调度器替你跑起来。</div>
-              <v-btn v-if="canWriteWorkspace && !filterAgent" color="primary" prepend-icon="mdi-plus" @click="openCreate">
+              <div class="text-subtitle-1 mb-1">{{ filtersActive ? '没有匹配当前筛选的任务' : '还没有任务' }}</div>
+              <div v-if="canWriteWorkspace && !filtersActive" class="mb-4">创建第一个任务，让调度器替你跑起来。</div>
+              <v-btn v-if="canWriteWorkspace && !filtersActive" color="primary" prepend-icon="mdi-plus" @click="openCreate">
                 新建任务
               </v-btn>
             </div>
@@ -201,18 +207,29 @@
     </v-card>
   </v-dialog>
 
-  <v-dialog v-model="deleteOpen" max-width="440">
+  <v-dialog v-model="deleteOpen" max-width="480">
     <v-card>
       <v-card-title class="pt-5 px-6">删除任务</v-card-title>
       <v-card-text class="px-6">
         确认删除
         <strong>{{ deleteTarget?.name }}</strong>
-        ？该任务的执行记录会一并删除，且无法恢复。
+        ？删除后不再调度，任务会从列表和统计中消失，但执行记录会保留，仍可查看。
+        <v-checkbox
+          v-model="purgeOnDelete"
+          class="mt-4"
+          density="compact"
+          hide-details
+          :disabled="deleting"
+          color="error"
+          label="同时删除全部执行记录与日志（不可恢复）"
+        />
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
         <v-btn variant="text" :disabled="deleting" @click="deleteTarget = null">取消</v-btn>
-        <v-btn color="error" :loading="deleting" @click="confirmDelete">删除</v-btn>
+        <v-btn color="error" :loading="deleting" @click="confirmDelete">
+          {{ purgeOnDelete ? '彻底删除' : '删除' }}
+        </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -241,12 +258,41 @@ const jobs = ref<JobView[]>([])
 const loading = ref(false)
 const error = ref<string | null>(null)
 const pendingId = ref<string | null>(null)
-const filterAgent = ref('')
+const filterAgent = ref<string | null>(null)
+const search = ref('')
+const filterLabel = ref<string | null>(null)
 const agents = ref<AgentOverview[]>([])
 const agentOptions = computed(() => [
   { title: '全部节点', value: '' },
   ...agents.value.map((agent) => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id })),
 ])
+const labelOptions = computed(() => {
+  const labels = new Map<string, { title: string; value: string }>()
+  for (const job of jobs.value) {
+    for (const [key, value] of Object.entries(job.labels)) {
+      const encoded = JSON.stringify([key, value])
+      labels.set(encoded, { title: `${key}=${value}`, value: encoded })
+    }
+  }
+  return [
+    { title: '无标签', value: 'none' },
+    ...Array.from(labels.values()).sort((left, right) => left.title.localeCompare(right.title, 'zh-CN')),
+  ]
+})
+const filtersActive = computed(() => Boolean(filterAgent.value || search.value?.trim() || filterLabel.value))
+const filteredJobs = computed(() => {
+  const query = search.value?.trim().toLocaleLowerCase() ?? ''
+  return jobs.value.filter((job) => {
+    if (filterLabel.value === 'none' && Object.keys(job.labels).length > 0) return false
+    if (filterLabel.value && filterLabel.value !== 'none') {
+      const [key, value] = JSON.parse(filterLabel.value) as [string, string]
+      if (job.labels[key] !== value) return false
+    }
+    if (!query) return true
+    return [job.name, job.description, job.scriptPath, job.command, job.id]
+      .some((value) => value?.toLocaleLowerCase().includes(query))
+  })
+})
 let listRequest = 0
 
 const formOpen = ref(false)
@@ -282,6 +328,8 @@ watch(previewTarget, async (job, _previous, onCleanup) => {
 
 const deleteTarget = ref<JobView | null>(null)
 const deleting = ref(false)
+/// Opt-in: deleting a job keeps its history unless this is checked.
+const purgeOnDelete = ref(false)
 
 const snackbar = reactive({
   open: false,
@@ -292,7 +340,10 @@ const snackbar = reactive({
 const deleteOpen = computed({
   get: () => deleteTarget.value !== null,
   set: (value: boolean) => {
-    if (!value) deleteTarget.value = null
+    if (!value) {
+      deleteTarget.value = null
+      purgeOnDelete.value = false
+    }
   },
 })
 
@@ -314,6 +365,12 @@ function notify(message: string, color = 'success') {
   snackbar.message = message
   snackbar.color = color
   snackbar.open = true
+}
+
+function resetFilters() {
+  search.value = ''
+  filterLabel.value = null
+  filterAgent.value = null
 }
 
 function openCreate() {
@@ -358,11 +415,13 @@ async function toggleEnabled(job: JobView, enabled: boolean) {
 async function confirmDelete() {
   if (!deleteTarget.value) return
   deleting.value = true
+  const purge = purgeOnDelete.value
   try {
-    await jobsApi.remove(deleteTarget.value.id)
+    await jobsApi.remove(deleteTarget.value.id, purge)
     deleteTarget.value = null
+    purgeOnDelete.value = false
     await load()
-    notify('任务已删除')
+    notify(purge ? '任务及执行记录已删除' : '任务已删除，执行记录已保留')
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
@@ -385,9 +444,14 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.job-agent-filter {
+.job-list-filter {
   flex: 1 1 220px;
-  max-width: 360px;
+  max-width: 320px;
+}
+
+.job-search-filter {
+  flex: 1 1 260px;
+  max-width: 380px;
 }
 
 .job-name-cell {

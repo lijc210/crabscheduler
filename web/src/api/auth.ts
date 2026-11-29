@@ -1,7 +1,7 @@
 import { computed, shallowRef } from 'vue'
 
 import { ApiError, globalApi } from '@/api/client'
-import type { ConsoleIdentity, ConsoleUser } from '@/types'
+import type { AgentAccessOptions, ConsoleIdentity, ConsoleUser } from '@/types'
 
 const identity = shallowRef<ConsoleIdentity | null>(null)
 let initialized = false
@@ -38,10 +38,11 @@ export async function logout() {
   clearSession()
 }
 
-type Grants = Pick<ConsoleUser, 'canWrite' | 'workspaceIds'>
+type Grants = Pick<ConsoleUser, 'canWrite' | 'workspaceIds' | 'agentIds' | 'agentLabels'>
 
 export const usersApi = {
   list: () => globalApi.get<ConsoleUser[]>('/users'),
+  agentOptions: () => globalApi.get<AgentAccessOptions>('/user-agent-options'),
   create: (username: string, password: string, grants: Grants) =>
     globalApi.post<ConsoleUser>('/users', { username, password, ...grants }),
   update: (username: string, changes: Partial<Grants & { password: string; enabled: boolean }>) =>

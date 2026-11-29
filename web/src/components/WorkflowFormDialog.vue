@@ -1,52 +1,142 @@
 <template>
-  <v-dialog v-model="open" max-width="720" :fullscreen="xs" :persistent="saving" scrollable>
+  <v-dialog v-model="open" max-width="760" :fullscreen="xs" :persistent="saving" scrollable aria-labelledby="workflow-form-title">
     <v-card>
-      <v-card-title class="pt-5 px-6">{{ workflow ? '编辑工作流' : '新建工作流' }}</v-card-title>
-      <v-card-text class="px-4 px-sm-6">
+      <v-card-title class="d-flex align-center ga-3 pt-5 px-6">
+        <v-icon :icon="workflow ? 'mdi-pencil-outline' : 'mdi-plus-circle-outline'" color="primary" />
+        <span id="workflow-form-title">{{ workflow ? '编辑工作流' : '新建工作流' }}</span>
+      </v-card-title>
+      <v-card-text class="px-4 px-sm-6 break-anywhere">
         <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mb-4">{{ error }}</v-alert>
+
+        <v-tabs v-model="activeTab" color="primary" grow class="mb-3">
+          <v-tab value="basic">基本</v-tab>
+          <v-tab value="notifications">回调通知</v-tab>
+        </v-tabs>
+
+        <v-window v-model="activeTab" :touch="false">
+          <v-window-item value="basic">
         <v-row dense>
-          <v-col cols="12">
-            <v-text-field v-model="name" label="工作流名称" maxlength="120" autofocus />
-          </v-col>
-          <v-col cols="12">
-            <v-text-field v-model="description" label="描述（可选）" />
-          </v-col>
-          <v-col cols="12" sm="6">
-            <v-select v-model="scheduleKind" :items="scheduleOptions" label="启动方式" />
-          </v-col>
+          <v-col cols="12"><v-text-field v-model="name" label="工作流名称" maxlength="120" autofocus /></v-col>
+          <v-col cols="12"><v-text-field v-model="description" label="描述（可选）" /></v-col>
+          <v-col cols="12" sm="6"><v-select v-model="scheduleKind" :items="scheduleOptions" label="启动方式" /></v-col>
           <v-col v-if="scheduleKind !== 'manual'" cols="12" sm="6">
             <v-text-field v-model="scheduleExpr" :label="scheduleKind === 'cron' ? 'Cron 表达式（UTC）' : '执行间隔'"
               :placeholder="scheduleKind === 'cron' ? '0 0 2 * * *' : '5m'"
               :hint="scheduleKind === 'cron' ? '支持 5 或 6 段 Cron' : '例如 30s、5m、2h、1d'" persistent-hint />
           </v-col>
-          <v-col cols="12">
-            <v-autocomplete v-model="stepJobIds" :items="jobOptions" item-title="title" item-value="value"
-              label="工作流步骤" multiple chips closable-chips :loading="loadingJobs"
-              hint="按选择顺序执行；每一步成功后才会启动下一步。任务加入工作流后不会再单独调度。"
-              persistent-hint no-data-text="请先在任务管理中创建普通任务" />
+          <v-col cols="12" class="d-flex align-center justify-space-between mt-2">
+            <div>
+              <div class="text-subtitle-1">工作流步骤</div>
+              <div class="text-caption text-medium-emphasis">步骤默认折叠；每步可配置执行方式、匹配标签和脚本参数，回调通知在对应标签页设置。</div>
+            </div>
+            <v-btn prepend-icon="mdi-plus" variant="tonal" @click="addStep">添加步骤</v-btn>
           </v-col>
-          <v-col cols="12">
-            <v-list v-if="stepJobIds.length" density="compact" class="border rounded">
-              <v-list-item v-for="(jobId, index) in stepJobIds" :key="jobId"
-                :title="`${index + 1}. ${jobTitle(jobId)}`" :subtitle="jobId.slice(0, 8)">
-                <template #append>
-                  <v-btn icon="mdi-chevron-up" size="small" variant="text" :disabled="index === 0"
-                    :aria-label="`上移步骤 ${index + 1}`" @click="moveStep(index, -1)" />
-                  <v-btn icon="mdi-chevron-down" size="small" variant="text" :disabled="index === stepJobIds.length - 1"
-                    :aria-label="`下移步骤 ${index + 1}`" @click="moveStep(index, 1)" />
-                </template>
-              </v-list-item>
-            </v-list>
+          <v-col v-for="(step, index) in steps" :key="step.id" cols="12">
+            <v-card variant="outlined" class="pa-3 pa-sm-4">
+              <div class="d-flex align-center ga-2 mb-2">
+                <v-btn class="step-toggle flex-grow-1" variant="text" :aria-expanded="expandedStepIds.has(step.id!)"
+                  :aria-label="`${expandedStepIds.has(step.id!) ? '折叠' : '展开'}步骤 ${index + 1}：${step.name || '未命名步骤'}`"
+                  @click="toggleStep(step.id!)">
+                  <v-icon :icon="expandedStepIds.has(step.id!) ? 'mdi-chevron-down' : 'mdi-chevron-right'" />
+                  <v-chip size="small" color="primary" variant="tonal">{{ index + 1 }}</v-chip>
+                  <span class="step-summary text-truncate">
+                    <span class="d-block text-body-2">{{ step.name || '未命名步骤' }}</span>
+                    <span class="d-block text-caption text-medium-emphasis">{{ step.scriptPath || step.command || '尚未选择脚本' }}</span>
+                  </span>
+                </v-btn>
+                <v-spacer />
+                <v-btn icon="mdi-chevron-up" size="small" variant="text" :disabled="index === 0"
+                  :aria-label="`上移步骤 ${index + 1}`" @click="moveStep(index, -1)" />
+                <v-btn icon="mdi-chevron-down" size="small" variant="text" :disabled="index === steps.length - 1"
+                  :aria-label="`下移步骤 ${index + 1}`" @click="moveStep(index, 1)" />
+                <v-btn icon="mdi-delete-outline" size="small" variant="text" color="error"
+                  :aria-label="`删除步骤 ${index + 1}`" @click="removeStep(index)" />
+              </div>
+              <v-expand-transition>
+                <v-row v-if="expandedStepIds.has(step.id!)" dense class="mt-2">
+                <v-col cols="12" sm="6">
+                  <v-text-field v-model="step.name" label="步骤名称" maxlength="120" hide-details="auto" />
+                </v-col>
+                <v-col cols="12" sm="6">
+                  <v-select v-model="step.execution.runtimeId" :items="runtimeOptions" label="执行运行时"
+                    hint="选择运行时后可配置参数；默认运行时直接执行发布脚本" persistent-hint />
+                </v-col>
+                <v-col cols="12" sm="6">
+                  <v-text-field v-model.number="step.timeoutSecs" type="number" min="1" max="86400" label="超时秒数" />
+                </v-col>
+                <v-col cols="12" sm="6">
+                  <v-text-field v-model.number="step.maxConcurrency" type="number" min="1" label="最大并发数" />
+                </v-col>
+                <v-col cols="12" sm="6">
+                  <v-select v-model="step.executionMode" :items="executionOptions" label="执行方式"
+                    hint="每个步骤只执行一次；不能选择全部节点执行。" persistent-hint />
+                </v-col>
+                <v-col cols="12">
+                  <v-autocomplete :model-value="stepLabelValues(step)" :items="labelOptions(step)"
+                    :loading="agentsLoading" :disabled="agentsLoading" multiple chips closable-chips
+                    label="任务匹配标签" hint="节点必须匹配所有所选标签；与候选执行节点同时设置时须同时满足。"
+                    persistent-hint no-data-text="节点尚未上报任务匹配标签"
+                    @update:model-value="setStepLabels(step, $event)" />
+                  <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
+                </v-col>
+                <v-col cols="12">
+                  <ScriptPathPicker v-model="step.scriptPath" :paths="scriptPaths(step)" :loading="scriptsLoading"
+                    hint="从已发布版本选择要执行的脚本；步骤会在入队时绑定当前发布版本。"
+                    empty-text="还没有已发布脚本，请先到脚本管理中提交并发布脚本。" />
+                </v-col>
+                <v-col v-if="!step.scriptPath" cols="12">
+                  <v-text-field v-model="step.command" label="命令（兼容已有命令步骤）"
+                    hint="新建步骤建议选择已发布脚本。" persistent-hint />
+                </v-col>
+                <v-col v-if="step.execution.runtimeId" cols="12">
+                  <v-text-field v-model="stepArgs[index]" label="运行参数"
+                    hint="以空格分隔；包含空格的参数请使用引号。" persistent-hint />
+                </v-col>
+                <v-col cols="12">
+                  <v-textarea v-model="stepEnv[index]" label="环境变量（可选）" rows="2" auto-grow
+                    hint="每行一个 NAME=value；敏感变量不会包含在工作流备份中。" persistent-hint />
+                </v-col>
+                </v-row>
+              </v-expand-transition>
+            </v-card>
           </v-col>
-          <v-col cols="12">
-            <v-switch v-model="enabled" color="primary" label="启用工作流" density="compact" hide-details />
+          <v-col v-if="!steps.length" cols="12">
+            <div class="empty-hint">至少添加一个步骤。</div>
           </v-col>
+          <v-col cols="12"><v-switch v-model="enabled" color="primary" label="启用工作流" density="compact" hide-details /></v-col>
         </v-row>
+          </v-window-item>
+
+          <v-window-item value="notifications">
+            <v-row dense>
+              <v-col cols="12">
+                <v-select :model-value="notification?.webhookId ?? ''" :items="workflowWebhookOptions"
+                  label="工作流回调通知" :loading="webhooksLoading" :disabled="webhooksLoading || !!webhooksError"
+                  :error-messages="webhooksError ? [webhooksError] : []" hide-details="auto"
+                  @update:model-value="setWorkflowWebhook($event)" />
+              </v-col>
+              <v-col v-if="notification?.webhookId" cols="12">
+                <v-select :model-value="notification.events" :items="notificationOptions" label="通知事件"
+                  multiple chips :disabled="webhooksLoading || !!webhooksError"
+                  @update:model-value="setNotificationEvents($event)" />
+                <div class="text-caption text-medium-emphasis mt-2">开始通知在首个步骤启动时发送；失败包含步骤失败和超时。</div>
+              </v-col>
+              <v-col v-if="!webhooksLoading && !webhooksError && !webhooks.length" cols="12">
+                <div class="text-body-2 text-medium-emphasis">
+                  尚未配置可用的 Webhook。请先到
+                  <router-link to="/settings" class="text-primary">配置管理 → 回调通知</router-link>添加通知地址。
+                </div>
+              </v-col>
+            </v-row>
+          </v-window-item>
+        </v-window>
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
         <v-btn variant="text" :disabled="saving" @click="open = false">取消</v-btn>
-        <v-btn color="primary" :loading="saving" @click="submit">保存</v-btn>
+        <v-btn color="primary" :loading="saving" @click="submit">
+          {{ workflow ? '保存修改' : '创建工作流' }}
+        </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -56,8 +146,15 @@
 import { computed, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 
-import { jobsApi, workflowsApi } from '@/api'
-import type { JobView, SaveWorkflowInput, ScheduleKind, WorkflowView } from '@/types'
+import { executionRuntimesApi } from '@/api/executionRuntimes'
+import { agentsApi, scriptsApi, workflowsApi } from '@/api'
+import { settingsApi } from '@/api/settings'
+import { webhooksApi } from '@/api/webhooks'
+import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
+import { formatArgs, formatEnv, parseArgs, parseEnv } from '@/utils/executionOptions'
+import type { Agent, ExecutionRuntimeOption, JobExecution, JobExecutionMode, JobNotification, NotificationEvent, SaveWorkflowInput, WebhookDefaults, WebhookOption, WorkflowStep, WorkflowView } from '@/types'
+
+type EditableStep = Omit<WorkflowStep, 'id' | 'execution'> & { id?: string; execution: JobExecution }
 
 const props = defineProps<{ modelValue: boolean; workflow: WorkflowView | null }>()
 const emit = defineEmits<{ (event: 'update:modelValue', value: boolean): void; (event: 'saved'): void }>()
@@ -69,58 +166,214 @@ const open = computed({
 })
 const name = ref('')
 const description = ref('')
-const scheduleKind = ref<ScheduleKind>('interval')
+const scheduleKind = ref<'cron' | 'interval' | 'manual'>('interval')
 const scheduleExpr = ref('5m')
 const enabled = ref(true)
-const stepJobIds = ref<string[]>([])
-const jobs = ref<JobView[]>([])
-const loadingJobs = ref(false)
+const notification = ref<JobNotification | null>(null)
+const notificationDefaults = ref<WebhookDefaults>({ webhookId: null, events: ['started', 'succeeded', 'failed'] })
+const steps = ref<EditableStep[]>([])
+const stepArgs = ref<string[]>([])
+const stepEnv = ref<string[]>([])
+const expandedStepIds = ref<Set<string>>(new Set())
+const releasedScripts = ref<string[]>([])
+const releasedFiles = ref<string[]>([])
+const scriptsLoading = ref(false)
+const runtimes = ref<ExecutionRuntimeOption[]>([])
+const agents = ref<Agent[]>([])
+const agentsLoading = ref(false)
+const agentsError = ref('')
+const webhooks = ref<WebhookOption[]>([])
+const webhooksLoading = ref(false)
+const webhooksError = ref('')
 const saving = ref(false)
+const activeTab = ref('basic')
 const error = ref('')
 
-const scheduleOptions = [
+const scheduleOptions = computed(() => {
+  const options = [
   { title: '固定间隔', value: 'interval' },
   { title: 'Cron 表达式', value: 'cron' },
-  { title: '仅手动触发', value: 'manual' },
+  ]
+  if (props.workflow?.scheduleKind === 'manual') {
+    options.push({ title: '仅手动触发（原有设置）', value: 'manual' })
+  }
+  return options
+})
+const runtimeOptions = computed(() => [
+  { title: '默认（Shell／直接执行发布脚本）', value: null },
+  ...runtimes.value.map((runtime) => ({ title: runtime.name, value: runtime.id })),
+])
+const executionOptions: Array<{ title: string; value: JobExecutionMode }> = [
+  { title: '随机一个节点执行', value: 'random_one' },
+  { title: '由一个候选节点领取', value: 'first_available' },
 ]
-const jobOptions = computed(() => {
-  const names = new Map(jobs.value.map((job) => [job.id, job.name]))
-  props.workflow?.stepJobIds.forEach((id, index) => {
-    if (!names.has(id)) names.set(id, props.workflow?.stepJobNames[index] ?? `任务 ${id.slice(0, 8)}`)
-  })
-  return [...names].map(([value, title]) => ({ value, title }))
+const notificationOptions: Array<{ title: string; value: NotificationEvent }> = [
+  { title: '步骤开始', value: 'started' },
+  { title: '执行成功', value: 'succeeded' },
+  { title: '执行失败（含超时）', value: 'failed' },
+]
+
+function blankStep(): EditableStep {
+  return {
+    id: crypto.randomUUID(), name: '', description: '', command: '', scriptPath: null, workingDir: null,
+    executionMode: 'random_one', maxConcurrency: 1, timeoutSecs: 300, labels: {},
+    execution: { runtimeId: null, args: [], env: {} },
+  }
+}
+
+function toggleStep(id: string) {
+  const expanded = new Set(expandedStepIds.value)
+  if (expanded.has(id)) expanded.delete(id)
+  else expanded.add(id)
+  expandedStepIds.value = expanded
+}
+
+function labelOptions(step: EditableStep) {
+  const values = new Set<string>()
+  for (const [key, value] of Object.entries(step.labels)) values.add(JSON.stringify([key, value]))
+  for (const agent of agents.value) {
+    for (const pair of Object.entries(agent.labels)) values.add(JSON.stringify(pair))
+  }
+  return Array.from(values, (value) => {
+    const [key, labelValue] = JSON.parse(value) as [string, string]
+    return { title: `${key}=${labelValue}`, value }
+  }).sort((left, right) => left.title.localeCompare(right.title, 'zh-CN'))
+}
+
+function stepLabelValues(step: EditableStep) {
+  return Object.entries(step.labels).map(([key, value]) => JSON.stringify([key, value]))
+}
+
+function setStepLabels(step: EditableStep, values: unknown) {
+  const labels: Record<string, string> = {}
+  if (Array.isArray(values)) {
+    for (const value of values) {
+      if (typeof value !== 'string') continue
+      const [key, labelValue] = JSON.parse(value) as [string, string]
+      labels[key] = labelValue
+    }
+  }
+  step.labels = labels
+}
+
+const workflowWebhookOptions = computed(() => {
+  const webhookId = notification.value?.webhookId
+  return [
+    { title: '不发送通知', value: '' },
+    ...webhooks.value.map((webhook) => ({ title: webhook.name, value: webhook.id })),
+    ...(webhookId && !webhooks.value.some((webhook) => webhook.id === webhookId)
+      ? [{ title: webhooksError.value ? '已配置的 Webhook' : '已移除的 Webhook', value: webhookId }]
+      : []),
+  ]
 })
 
-function jobTitle(id: string) {
-  return jobOptions.value.find((option) => option.value === id)?.title ?? id
+function setWorkflowWebhook(webhookId: string) {
+  if (!webhookId) {
+    notification.value = null
+    return
+  }
+  notification.value = {
+    webhookId,
+    events: notification.value?.events.length
+      ? notification.value.events
+      : [...notificationDefaults.value.events],
+  }
+}
+
+function setNotificationEvents(events: unknown) {
+  if (!notification.value) return
+  notification.value.events = Array.isArray(events)
+    ? events.filter((event): event is NotificationEvent => ['started', 'succeeded', 'failed'].includes(String(event)))
+    : []
+}
+
+function scriptPaths(step: EditableStep): string[] {
+  const paths = step.execution.runtimeId ? releasedFiles.value : releasedScripts.value
+  return step.scriptPath && !paths.includes(step.scriptPath) ? [...paths, step.scriptPath] : paths
+}
+
+function addStep() {
+  steps.value.push(blankStep())
+  stepArgs.value.push('')
+  stepEnv.value.push('')
+}
+
+function removeStep(index: number) {
+  const id = steps.value[index]?.id
+  if (id) {
+    const expanded = new Set(expandedStepIds.value)
+    expanded.delete(id)
+    expandedStepIds.value = expanded
+  }
+  steps.value.splice(index, 1)
+  stepArgs.value.splice(index, 1)
+  stepEnv.value.splice(index, 1)
 }
 
 function moveStep(index: number, direction: -1 | 1) {
   const next = index + direction
-  if (next < 0 || next >= stepJobIds.value.length) return
-  const ids = [...stepJobIds.value]
-  ;[ids[index], ids[next]] = [ids[next], ids[index]]
-  stepJobIds.value = ids
+  if (next < 0 || next >= steps.value.length) return
+  ;[steps.value[index], steps.value[next]] = [steps.value[next], steps.value[index]]
+  ;[stepArgs.value[index], stepArgs.value[next]] = [stepArgs.value[next], stepArgs.value[index]]
+  ;[stepEnv.value[index], stepEnv.value[next]] = [stepEnv.value[next], stepEnv.value[index]]
+}
+
+async function loadOptions(workflow: WorkflowView | null) {
+  scriptsLoading.value = true
+  agentsLoading.value = true
+  webhooksLoading.value = true
+  const [scriptResult, runtimeResult, agentsResult, webhooksResult, defaultsResult] = await Promise.allSettled([
+    scriptsApi.list(), executionRuntimesApi.options(), agentsApi.list(), webhooksApi.options(),
+    settingsApi.getWebhookDefaults(),
+  ])
+  if (scriptResult.status === 'fulfilled') {
+    releasedScripts.value = scriptResult.value.releasedScripts ?? []
+    releasedFiles.value = scriptResult.value.releasedFiles ?? releasedScripts.value
+  } else {
+    error.value = scriptResult.reason instanceof Error ? scriptResult.reason.message : String(scriptResult.reason)
+  }
+  if (runtimeResult.status === 'fulfilled') runtimes.value = runtimeResult.value
+  if (agentsResult.status === 'fulfilled') agents.value = agentsResult.value
+  else agentsError.value = agentsResult.reason instanceof Error ? agentsResult.reason.message : String(agentsResult.reason)
+  if (webhooksResult.status === 'fulfilled') webhooks.value = webhooksResult.value
+  else webhooksError.value = '无法加载 Webhook，保存不会修改原有通知配置。'
+  if (defaultsResult.status === 'fulfilled') {
+    notificationDefaults.value = defaultsResult.value
+    if (!workflow) {
+      notification.value = defaultsResult.value.webhookId
+        ? { webhookId: defaultsResult.value.webhookId, events: [...defaultsResult.value.events] }
+        : null
+    }
+  }
+  scriptsLoading.value = false
+  agentsLoading.value = false
+  webhooksLoading.value = false
 }
 
 watch(() => props.modelValue, async (visible) => {
   if (!visible) return
   error.value = ''
+  activeTab.value = 'basic'
+  expandedStepIds.value = new Set()
+  agentsError.value = ''
+  webhooksError.value = ''
+  agents.value = []
+  webhooks.value = []
   const workflow = props.workflow
   name.value = workflow?.name ?? ''
   description.value = workflow?.description ?? ''
   scheduleKind.value = workflow?.scheduleKind ?? 'interval'
   scheduleExpr.value = workflow?.scheduleExpr ?? '5m'
   enabled.value = workflow?.enabled ?? true
-  stepJobIds.value = [...(workflow?.stepJobIds ?? [])]
-  loadingJobs.value = true
-  try {
-    jobs.value = await jobsApi.list()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    loadingJobs.value = false
-  }
+  notification.value = workflow?.notification ? { ...workflow.notification, events: [...workflow.notification.events] } : null
+  steps.value = (workflow?.steps ?? []).map((step) => ({
+    ...step,
+    execution: step.execution ? { ...step.execution, env: { ...step.execution.env }, args: [...step.execution.args] }
+      : { runtimeId: null, args: [], env: {} },
+  }))
+  stepArgs.value = steps.value.map((step) => formatArgs(step.execution?.args))
+  stepEnv.value = steps.value.map((step) => formatEnv(step.execution?.env))
+  await loadOptions(workflow)
 }, { immediate: true })
 
 async function submit() {
@@ -129,8 +382,32 @@ async function submit() {
     error.value = '请填写工作流名称'
     return
   }
-  if (!stepJobIds.value.length) {
-    error.value = '至少选择一个任务步骤'
+  if (!steps.value.length) {
+    error.value = '至少添加一个步骤'
+    return
+  }
+  let payloadSteps: SaveWorkflowInput['steps']
+  try {
+    payloadSteps = steps.value.map((step, index) => {
+      const execution = step.execution ?? { runtimeId: null, args: [], env: {} }
+      const args = execution.runtimeId ? parseArgs(stepArgs.value[index] ?? '') : []
+      const env = parseEnv(stepEnv.value[index] ?? '')
+      if (!step.name.trim()) throw new Error(`请填写第 ${index + 1} 步的名称。`)
+      if (!step.scriptPath && !step.command.trim()) throw new Error(`第 ${index + 1} 步需要选择脚本。`)
+      return {
+        ...step,
+        name: step.name.trim(),
+        execution: execution.runtimeId || Object.keys(env).length
+          ? { runtimeId: execution.runtimeId, args, env }
+          : null,
+      }
+    })
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+    return
+  }
+  if (notification.value && !notification.value.events.length) {
+    error.value = '请选择至少一个工作流通知事件，或关闭回调通知。'
     return
   }
   const payload: SaveWorkflowInput = {
@@ -139,7 +416,8 @@ async function submit() {
     scheduleKind: scheduleKind.value,
     scheduleExpr: scheduleKind.value === 'manual' ? '' : scheduleExpr.value.trim(),
     enabled: enabled.value,
-    stepJobIds: stepJobIds.value,
+    notification: notification.value,
+    steps: payloadSteps,
   }
   saving.value = true
   try {

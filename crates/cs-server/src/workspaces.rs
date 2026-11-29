@@ -123,11 +123,12 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         );
         roots.insert(id.clone(), root);
     }
-    tokio::fs::create_dir_all(&config.script_release_dir).await?;
-    let releases = tokio::fs::canonicalize(&config.script_release_dir).await?;
+    let release_dir = config.script_release_dir();
+    tokio::fs::create_dir_all(&release_dir).await?;
+    let releases = tokio::fs::canonicalize(&release_dir).await?;
     anyhow::ensure!(
         !roots.values().any(|root| releases.starts_with(root)),
-        "CS_SCRIPT_RELEASE_DIR must be outside all script directories"
+        "CS_SERVER_DATA_DIR must be outside all script directories"
     );
     tokio::fs::create_dir_all(&config.backup_dir).await?;
     #[cfg(unix)]
@@ -145,19 +146,20 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     );
     anyhow::ensure!(
         !backups.starts_with(&releases) && !releases.starts_with(&backups),
-        "CS_BACKUP_DIR must not overlap CS_SCRIPT_RELEASE_DIR"
+        "CS_BACKUP_DIR must not overlap CS_SERVER_DATA_DIR"
     );
     if let Ok(web) = tokio::fs::canonicalize(&config.web_dir).await {
         anyhow::ensure!(
             !releases.starts_with(&web),
-            "CS_SCRIPT_RELEASE_DIR must not be served as static content"
+            "CS_SERVER_DATA_DIR must not be served as static content"
         );
         anyhow::ensure!(
             !backups.starts_with(&web) && !web.starts_with(&backups),
             "CS_BACKUP_DIR must not be served as static content"
         );
     }
-    let db_options = SqliteConnectOptions::from_str(&config.database_url)?;
+    let database_url = config.database_url();
+    let db_options = SqliteConnectOptions::from_str(&database_url)?;
     let primary_path = db_options.get_filename();
     let memory = primary_path == Path::new(":memory:");
     let web = std::fs::canonicalize(&config.web_dir).ok();
@@ -205,11 +207,12 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
                 .to_owned(),
         );
     }
-    let primary = Store::connect(&config.database_url).await?;
+    let primary = Store::connect(&database_url).await?;
     let default_id = primary.bind_workspaces(&paths).await?;
     let runtime_config = crate::runtime_settings::RuntimeConfig::load(primary.clone()).await?;
     let mut states = Workspaces::new();
     let release_files = std::sync::Arc::default();
+    let queue_notify = std::sync::Arc::default();
     for (id, root) in &roots {
         let store = if id == &default_id {
             primary.clone()
@@ -222,11 +225,15 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         } else {
             Store::connect("sqlite::memory:").await?
         };
+        if id != &default_id {
+            store.migrate_workspace_agents(&primary).await?;
+        }
         let mut scoped = config.clone();
         scoped.scripts_dir = root.clone();
         let mut state = AppState::new(store, scoped, runtime_config.clone())?;
         state.primary_store = primary.clone();
         state.release_files = std::sync::Arc::clone(&release_files);
+        state.queue_notify = std::sync::Arc::clone(&queue_notify);
         states.insert(id.clone(), state);
     }
     Ok((catalog(default_id, &states), states))

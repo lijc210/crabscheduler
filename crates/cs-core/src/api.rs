@@ -2,7 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use crate::model::{Job, JobExecutionMode, Labels, RunStatus, ScheduleKind};
+use crate::model::{
+    Job, JobExecution, JobExecutionMode, Labels, RunStatus, ScheduleKind, WorkflowStep,
+};
 use crate::release::GitVersion;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -159,8 +161,71 @@ pub struct SaveWorkflowRequest {
     #[serde(default)]
     pub schedule_expr: String,
     pub enabled: Option<bool>,
-    /// Ordered task IDs; each task starts after the previous one succeeds.
-    pub step_job_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub notification: Option<crate::model::JobNotification>,
+    /// Ordered workflow-owned steps; each starts after the previous one succeeds.
+    pub steps: Vec<SaveWorkflowStepRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveWorkflowStepRequest {
+    pub id: Option<Uuid>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub script_path: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default = "default_workflow_step_execution_mode")]
+    pub execution_mode: JobExecutionMode,
+    #[serde(default = "default_workflow_step_concurrency")]
+    pub max_concurrency: i64,
+    #[serde(default = "default_workflow_step_timeout")]
+    pub timeout_secs: i64,
+    #[serde(default)]
+    pub labels: Labels,
+    #[serde(default)]
+    pub execution: Option<JobExecution>,
+}
+
+impl SaveWorkflowStepRequest {
+    pub fn into_step(self) -> WorkflowStep {
+        WorkflowStep {
+            id: self.id.unwrap_or_else(Uuid::new_v4),
+            name: self.name,
+            description: self.description,
+            command: self.command,
+            script_path: self.script_path,
+            working_dir: self.working_dir,
+            execution_mode: self.execution_mode,
+            max_concurrency: self.max_concurrency,
+            timeout_secs: self.timeout_secs,
+            labels: self.labels,
+            execution: self.execution,
+        }
+    }
+}
+
+fn default_workflow_step_execution_mode() -> JobExecutionMode {
+    JobExecutionMode::FirstAvailable
+}
+
+fn default_workflow_step_timeout() -> i64 {
+    300
+}
+
+fn default_workflow_step_concurrency() -> i64 {
+    1
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorkflowEnabledRequest {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -222,6 +287,26 @@ pub struct ScriptListResponse {
     pub released_scripts: Vec<String>,
     #[serde(default)]
     pub released_files: Vec<String>,
+    /// Files removed from `items` by the global script filters.
+    #[serde(default)]
+    pub hidden_count: i64,
+}
+
+pub const MAX_SCRIPT_HIDE_PATTERNS: usize = 100;
+pub const MAX_SCRIPT_HIDE_PATTERN_CHARS: usize = 200;
+
+/// Glob rules that hide script files from the console.
+///
+/// One rule set is stored in the primary database and applied to every
+/// workspace, so the list looks the same everywhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptFilters {
+    /// Wildcard patterns matched against paths relative to the scripts directory.
+    #[serde(default)]
+    pub hide_patterns: Vec<String>,
+    /// Null until an administrator saves the rules.
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -249,17 +334,29 @@ pub struct UpdateScriptRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct DashboardSlowTask {
+    pub job_name: String,
+    pub average_duration_ms: f64,
+    pub max_duration_ms: i64,
+    pub runs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct DashboardSummary {
     pub jobs_total: i64,
     pub jobs_enabled: i64,
     pub agents_total: i64,
     pub agents_online: i64,
-    pub runs_today: i64,
-    pub runs_succeeded_today: i64,
-    pub runs_failed_today: i64,
-    pub queued_runs: i64,
-    pub running_runs: i64,
+    pub runs_count: i64,
+    pub runs_succeeded: i64,
+    pub runs_failed: i64,
+    pub runs_timeout: i64,
+    pub runs_queued: i64,
+    pub runs_running: i64,
+    pub runs_canceled: i64,
     pub success_rate: f64,
+    pub slow_tasks: Vec<DashboardSlowTask>,
 }
 
 // ── Console accounts ────────────────────────────────────────────────────────
@@ -281,6 +378,34 @@ pub struct ConsoleUser {
     pub enabled: bool,
     pub can_write: bool,
     pub workspace_ids: Vec<String>,
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub agent_labels: Vec<AgentLabelGrant>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLabelGrant {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAccessOption {
+    pub id: String,
+    pub name: String,
+    pub hostname: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAccessOptions {
+    pub agents: Vec<AgentAccessOption>,
+    pub labels: Vec<AgentLabelGrant>,
 }
 
 // ── Agent protocol ─────────────────────────────────────────────────────────
@@ -540,11 +665,18 @@ pub const MAX_AGENT_BATCH_BYTES: usize = 24 * 1024 * 1024;
 // Reserve 1 MiB for workspace metadata, separators and the surrounding object.
 pub const MAX_AGENT_BATCH_RESULT_BYTES: usize = MAX_AGENT_BATCH_BYTES - 1024 * 1024;
 
-#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentContactRequest {
     pub registration: AgentRegisterRequest,
+    /// The single global node identity shared by every workspace contact.
+    /// Optional for older clients that registered implicitly while contacting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<Uuid>,
     pub capacity: usize,
+    /// Keep the request open while waiting for work. Older agents default to false.
+    #[serde(default)]
+    pub long_poll: bool,
     #[serde(default)]
     pub supports_execution_options: bool,
     /// Runs executing or awaiting a result receipt, across all workspaces.
@@ -553,12 +685,11 @@ pub struct AgentContactRequest {
     pub workspaces: Vec<WorkspaceContact>,
 }
 
-#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceContact {
     /// Omitted only when addressing the legacy/default workspace.
     pub workspace_id: Option<String>,
-    pub agent_id: Option<Uuid>,
     /// Running executions and finished executions still awaiting a receipt.
     /// Omitted by agents that do not report individual runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -572,6 +703,8 @@ pub struct WorkspaceContact {
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentContactResponse {
+    /// The global node identity used for every workspace in this contact.
+    pub agent_id: Uuid,
     pub poll_interval_secs: u64,
     #[serde(default)]
     pub log_capture: LogCapturePolicy,
@@ -588,7 +721,6 @@ pub struct AgentContactResponse {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceContactResponse {
     pub workspace_id: String,
-    pub agent_id: Option<Uuid>,
     #[serde(flatten)]
     pub poll: PollResponse,
     pub results: Vec<ResultReceipt>,

@@ -24,6 +24,14 @@ pub struct JobsQuery {
     pub agent_id: Option<Uuid>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveJobQuery {
+    /// Delete the job's runs and log files too instead of keeping history.
+    #[serde(default)]
+    pub purge: bool,
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/jobs",
@@ -36,7 +44,7 @@ pub async fn list(
     Query(query): Query<JobsQuery>,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
     let agent = match query.agent_id {
-        Some(id) => Some(state.store.get_agent(id).await?),
+        Some(id) => Some(state.primary_store.get_agent(id).await?),
         None => None,
     };
     let jobs = state.store.list_jobs(query.enabled, agent.as_ref()).await?;
@@ -195,16 +203,29 @@ pub async fn update(
     delete,
     path = "/api/v1/jobs/{id}",
     tag = "Jobs",
-    params(("id" = String, Path, description = "Job UUID")),
-    responses((status = 204, description = "Job deleted"))
+    params(
+        ("id" = String, Path, description = "Job UUID"),
+        ("purge" = Option<bool>, Query, description = "Also delete the execution history and log files"),
+    ),
+    responses(
+        (status = 204, description = "Job deleted"),
+        (status = 404, description = "Job not found"),
+    )
 )]
 pub async fn remove(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(options): Query<RemoveJobQuery>,
 ) -> Result<StatusCode, ApiError> {
     let id = parse_id(&id)?;
-    state.store.delete_job(id).await?;
-    tracing::info!(%id, "job deleted");
+    if options.purge {
+        let runs = state.store.count_job_runs(id).await?;
+        state.store.purge_job(id).await?;
+        tracing::info!(%id, runs, "job purged");
+    } else {
+        state.store.delete_job(id).await?;
+        tracing::info!(%id, "job deleted");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -228,13 +249,24 @@ pub async fn trigger(
         job.updated_at = Utc::now();
         state.store.save_job(&job).await?;
     }
-    let run_ids = state.store.create_runs(job.id, TriggerKind::Manual).await?;
+    let agents = state
+        .primary_store
+        .list_agents()
+        .await?
+        .into_iter()
+        .map(|overview| overview.agent)
+        .collect::<Vec<_>>();
+    let run_ids = state
+        .store
+        .create_runs(job.id, TriggerKind::Manual, &agents)
+        .await?;
     let run_id = run_ids.first().copied().ok_or_else(|| {
         ApiError::conflict(format!(
             "任务「{}」已达到并发批次上限（{}）",
             job.name, job.max_concurrency
         ))
     })?;
+    state.queue_notify.notify_waiters();
 
     tracing::info!(job = %job.name, runs = run_ids.len(), "manual runs queued");
     Ok(Json(TriggerJobResponse { run_id, run_ids }))
@@ -301,6 +333,7 @@ pub async fn runs(
             agent_id: None,
             job_id: Some(job_id),
             status: None,
+            queued_after: None,
             limit,
             offset,
         })

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use cs_core::model::{Job, Workflow};
+use cs_core::model::{Job, JobExecutionMode, Workflow, WorkflowStep};
 use cs_core::{CsError, CsResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -310,6 +310,33 @@ impl BackupService {
     }
 
     async fn document(&self, kind: BackupKind) -> CsResult<String> {
+        let document = self.document_value(kind).await?;
+        let mut output = String::new();
+        write_yaml(&document, 0, &mut output)?;
+        Ok(output)
+    }
+
+    pub async fn bundle(&self) -> CsResult<BackupFile> {
+        let mut categories = serde_json::Map::new();
+        for kind in BackupKind::ALL {
+            categories.insert(kind.as_str().to_owned(), self.document_value(kind).await?);
+        }
+        let bundle = json!({
+            "apiVersion": "crabscheduler.io/backup-bundle/v1",
+            "kind": "backup-bundle",
+            "createdAt": Utc::now().to_rfc3339(),
+            "categories": categories,
+        });
+        let mut content = String::new();
+        write_yaml(&bundle, 0, &mut content)?;
+        let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+        Ok(BackupFile {
+            file_name: format!("crabscheduler-backup-{timestamp}.yaml"),
+            content,
+        })
+    }
+
+    async fn document_value(&self, kind: BackupKind) -> CsResult<Value> {
         let created_at = Utc::now().to_rfc3339();
         let mut document = json!({
             "apiVersion": API_VERSION,
@@ -334,22 +361,22 @@ impl BackupService {
             BackupKind::Workflows => {
                 let mut spaces = Vec::with_capacity(self.states.len());
                 for (id, state) in self.states.iter() {
-                    let workflows = state.store.list_workflows().await?;
-                    let mut items = Vec::with_capacity(workflows.len());
-                    for workflow in workflows {
-                        let mut steps = Vec::with_capacity(workflow.step_job_ids.len());
-                        for job_id in &workflow.step_job_ids {
-                            let mut job = state.store.get_job(*job_id).await?;
-                            if let Some(execution) = &mut job.execution {
+                    let mut workflows = state.store.list_workflows().await?;
+                    for workflow in &mut workflows {
+                        for step in &mut workflow.steps {
+                            if let Some(execution) = &mut step.execution {
                                 execution.env.clear();
                             }
-                            steps.push(job);
                         }
-                        items.push(json!({ "workflow": workflow, "steps": steps }));
                     }
+                    let items = workflows
+                        .into_iter()
+                        .map(|workflow| json!({ "workflow": workflow }))
+                        .collect::<Vec<_>>();
                     spaces.push(json!({ "id": id, "items": items }));
                 }
                 document["workspaces"] = Value::Array(spaces);
+                document["notes"] = json!("工作流步骤环境变量不会导出；恢复后请重新配置。");
             }
             BackupKind::Settings => {
                 let default = self.states.values().next().expect("at least one workspace");
@@ -357,17 +384,27 @@ impl BackupService {
                 let webhooks = crate::webhooks::list(&self.primary)
                     .await
                     .map_err(CsError::internal)?;
+                let webhook_defaults: String = sqlx::query_scalar(
+                    "SELECT webhook_defaults FROM runtime_settings WHERE id = 1",
+                )
+                .fetch_one(&self.primary.pool)
+                .await
+                .map_err(CsError::internal)?;
+                let webhook_defaults: Value =
+                    serde_json::from_str(&webhook_defaults).map_err(CsError::internal)?;
                 document["data"] = json!({
                     "runtimeSettings": default.runtime_config.get(),
+                    "scriptFilters": default.runtime_config.script_filters(),
                     "executionRuntimes": execution_runtimes,
                     "webhooks": webhooks,
+                    "webhookDefaults": webhook_defaults,
                 });
                 document["notes"] =
                     json!(["此文件可能包含 Webhook 地址和请求头等敏感信息，请妥善保管。"]);
             }
             BackupKind::Users => {
                 let users = sqlx::query(
-                    "SELECT username, enabled, can_write, workspace_ids FROM console_users ORDER BY username",
+                    "SELECT username, enabled, can_write, workspace_ids, agent_ids, agent_labels FROM console_users ORDER BY username",
                 )
                 .fetch_all(&self.primary.pool)
                 .await
@@ -378,11 +415,20 @@ impl BackupService {
                         row.try_get("workspace_ids").map_err(CsError::internal)?;
                     let workspace_ids: Vec<String> =
                         serde_json::from_str(&workspace_ids).map_err(CsError::internal)?;
+                    let agent_ids: String = row.try_get("agent_ids").map_err(CsError::internal)?;
+                    let agent_ids: Vec<String> =
+                        serde_json::from_str(&agent_ids).map_err(CsError::internal)?;
+                    let agent_labels: String =
+                        row.try_get("agent_labels").map_err(CsError::internal)?;
+                    let agent_labels: Value =
+                        serde_json::from_str(&agent_labels).map_err(CsError::internal)?;
                     items.push(json!({
                         "username": row.try_get::<String, _>("username").map_err(CsError::internal)?,
                         "enabled": row.try_get::<bool, _>("enabled").map_err(CsError::internal)?,
                         "canWrite": row.try_get::<bool, _>("can_write").map_err(CsError::internal)?,
                         "workspaceIds": workspace_ids,
+                        "agentIds": agent_ids,
+                        "agentLabels": agent_labels,
                     }));
                 }
                 document["data"] = json!({ "users": items });
@@ -390,9 +436,7 @@ impl BackupService {
                     json!(["不包含密码哈希；新恢复的用户需要由管理员重置密码后启用。"]);
             }
         }
-        let mut output = String::new();
-        write_yaml(&document, 0, &mut output)?;
-        Ok(output)
+        Ok(document)
     }
 
     pub async fn restore(
@@ -508,10 +552,29 @@ impl BackupService {
                                 )));
                             }
                         }
-                        imported_jobs.push((job, exists));
+                        let deleted: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ? AND deleted_at IS NOT NULL)",
+                        )
+                        .bind(job.id.to_string())
+                        .fetch_one(&state.store.pool)
+                        .await
+                        .map_err(CsError::internal)?;
+                        imported_jobs.push((job, exists, deleted));
                     }
-                    for (mut job, exists) in imported_jobs {
-                        if exists && matches!(request.mode, RestoreMode::Merge) {
+                    for (mut job, exists, deleted) in imported_jobs {
+                        if deleted {
+                            // A deleted job still owns its row, so it has to be
+                            // revived instead of inserted, and the restored
+                            // definition has to overwrite the tombstone.
+                            sqlx::query("UPDATE jobs SET deleted_at = NULL WHERE id = ?")
+                                .bind(job.id.to_string())
+                                .execute(&state.store.pool)
+                                .await
+                                .map_err(CsError::internal)?;
+                            job.updated_at = Utc::now();
+                            state.store.save_job(&job).await?;
+                            imported += 1;
+                        } else if exists && matches!(request.mode, RestoreMode::Merge) {
                             skipped += 1;
                         } else if exists {
                             job.updated_at = Utc::now();
@@ -532,13 +595,51 @@ impl BackupService {
                             })?,
                         )
                         .map_err(|error| CsError::validation(format!("工作流格式无效：{error}")))?;
-                        let steps = item
-                            .get("steps")
-                            .and_then(Value::as_array)
-                            .ok_or_else(|| CsError::validation("工作流条目缺少 steps 数组"))?;
-                        if steps.len() != workflow.step_job_ids.len() || !seen.insert(workflow.id) {
-                            return Err(CsError::validation("工作流步骤不匹配或存在重复工作流 ID"));
+                        // Backups created before independent workflow steps stored Jobs in a
+                        // sibling `steps` array. Import them as copied step definitions so the
+                        // restored workflow no longer owns or hides those standalone tasks.
+                        if workflow.steps.is_empty() {
+                            if let Some(legacy_steps) = item.get("steps").and_then(Value::as_array)
+                            {
+                                for legacy in legacy_steps {
+                                    let job: Job = serde_json::from_value(legacy.clone()).map_err(
+                                        |error| {
+                                            CsError::validation(format!(
+                                                "旧版工作流步骤格式无效：{error}"
+                                            ))
+                                        },
+                                    )?;
+                                    if workflow.notification.is_none() {
+                                        workflow.notification = job.notification.clone();
+                                    }
+                                    workflow.steps.push(WorkflowStep {
+                                        id: Uuid::new_v4(),
+                                        name: job.name,
+                                        description: job.description,
+                                        command: job.command,
+                                        script_path: job.script_path,
+                                        working_dir: job.working_dir,
+                                        execution_mode: job.execution_mode,
+                                        max_concurrency: job.max_concurrency,
+                                        timeout_secs: job.timeout_secs,
+                                        labels: job.labels,
+                                        execution: job.execution,
+                                    });
+                                }
+                            }
                         }
+                        if workflow.steps.is_empty()
+                            || workflow.steps.len() > 32
+                            || workflow.name.trim().is_empty()
+                            || workflow.name.trim().len() > 120
+                            || !seen.insert(workflow.id)
+                        {
+                            return Err(CsError::validation("工作流步骤为空或存在重复工作流 ID"));
+                        }
+                        cs_core::schedule::validate(
+                            workflow.schedule_kind,
+                            workflow.schedule_expr.trim(),
+                        )?;
                         let workflow_exists: bool = sqlx::query_scalar(
                             "SELECT EXISTS(SELECT 1 FROM workflows WHERE id = ?)",
                         )
@@ -566,79 +667,57 @@ impl BackupService {
                             }
                         }
                         let mut step_ids = std::collections::HashSet::new();
-                        let mut step_jobs = Vec::with_capacity(steps.len());
-                        for (position, step) in steps.iter().enumerate() {
-                            let mut job: Job =
-                                serde_json::from_value(step.clone()).map_err(|error| {
-                                    CsError::validation(format!("工作流步骤任务格式无效：{error}"))
-                                })?;
-                            if workflow.step_job_ids[position] != job.id || !step_ids.insert(job.id)
-                            {
-                                return Err(CsError::validation("工作流步骤任务 ID 不匹配或重复"));
+                        if let Some(notification) = &workflow.notification {
+                            crate::http::webhook_settings::validate_job_notification(
+                                state,
+                                notification,
+                            )
+                            .await
+                            .map_err(|error| CsError::validation(error.message()))?;
+                        }
+                        for step in &mut workflow.steps {
+                            if !step_ids.insert(step.id) {
+                                return Err(CsError::validation("工作流步骤 ID 重复"));
                             }
-                            if let Some(execution) = &mut job.execution {
+                            if let Some(execution) = &mut step.execution {
                                 execution.env.clear();
                             }
-                            job.execution = crate::http::jobs::normalized_execution(
+                            step.execution = crate::http::jobs::normalized_execution(
                                 state,
-                                job.execution.take(),
+                                step.execution.take(),
                             )
                             .await?;
-                            if let Some(notification) = &job.notification {
-                                crate::http::webhook_settings::validate_job_notification(
-                                    state,
-                                    notification,
-                                )
-                                .await
-                                .map_err(|error| CsError::validation(error.message()))?;
-                            }
-                            crate::http::jobs::validate_job(&job)?;
-                            let owner = sqlx::query_as::<_, (String,)>(
-                                "SELECT workflow_id FROM workflow_steps WHERE job_id = ?",
-                            )
-                            .bind(job.id.to_string())
-                            .fetch_optional(&state.store.pool)
-                            .await
-                            .map_err(CsError::internal)?;
-                            if owner.is_some_and(|(owner_id,)| owner_id != workflow.id.to_string())
+                            if step
+                                .script_path
+                                .as_deref()
+                                .is_some_and(|path| !cs_core::release::valid_path(path))
                             {
-                                return Err(CsError::conflict(format!(
-                                    "工作流步骤任务 {} 已属于其他工作流",
-                                    job.name
+                                return Err(CsError::validation(format!(
+                                    "工作流步骤 {} 的脚本路径无效",
+                                    step.name
                                 )));
                             }
-                            let exists: bool = sqlx::query_scalar(
-                                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)",
-                            )
-                            .bind(job.id.to_string())
-                            .fetch_one(&state.store.pool)
-                            .await
-                            .map_err(CsError::internal)?;
-                            if exists && matches!(request.mode, RestoreMode::Overwrite) {
-                                let active: bool = sqlx::query_scalar(
-                                    "SELECT EXISTS(SELECT 1 FROM job_runs WHERE job_id = ? AND status IN ('queued', 'running'))",
-                                )
-                                .bind(job.id.to_string())
-                                .fetch_one(&state.store.pool)
-                                .await
-                                .map_err(CsError::internal)?;
-                                if active {
-                                    return Err(CsError::conflict(format!(
-                                        "工作流步骤任务 {} 有排队或运行中的实例，不能覆盖",
-                                        job.name
-                                    )));
-                                }
+                            if step.script_path.is_some() {
+                                step.working_dir = None;
                             }
-                            step_jobs.push((job, exists));
-                        }
-                        for (mut job, exists) in step_jobs {
-                            if exists && matches!(request.mode, RestoreMode::Merge) {
-                                skipped += 1;
-                            } else if exists {
-                                job.updated_at = Utc::now();
-                                state.store.save_job(&job).await?;
-                            } else {
-                                state.store.insert_job(&job).await?;
+                            if step.name.trim().is_empty()
+                                || step.name.trim().len() > 120
+                                || !(1..=cs_core::api::MAX_TASK_TIMEOUT_SECS)
+                                    .contains(&step.timeout_secs)
+                                || step.execution_mode == JobExecutionMode::All
+                                || step.max_concurrency < 1
+                                || (step.script_path.is_none()
+                                    && step.command.trim().is_empty()
+                                    && step
+                                        .execution
+                                        .as_ref()
+                                        .and_then(|options| options.runtime_id.as_ref())
+                                        .is_none())
+                            {
+                                return Err(CsError::validation(format!(
+                                    "工作流步骤 {} 配置无效",
+                                    step.name
+                                )));
                             }
                         }
                         workflow.updated_at = Utc::now();
@@ -654,7 +733,7 @@ impl BackupService {
             imported,
             skipped,
             workspaces: restored_spaces,
-            warnings: vec!["任务环境变量不会恢复，请在目标空间重新配置。".to_owned()],
+            warnings: vec!["任务和工作流步骤的环境变量不会恢复，请在目标空间重新配置。".to_owned()],
         })
     }
 
@@ -720,6 +799,40 @@ impl BackupService {
                 }
                 grants.push(id.to_owned());
             }
+            let agent_ids = user
+                .get("agentIds")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut validated_agent_ids = Vec::new();
+            for grant in agent_ids {
+                let id = grant
+                    .as_str()
+                    .ok_or_else(|| CsError::validation("agentIds 必须是字符串数组"))?;
+                Uuid::parse_str(id).map_err(|_| CsError::validation("Agent ID 无效"))?;
+                if validated_agent_ids.iter().any(|saved| saved == id) {
+                    return Err(CsError::validation("agentIds 不能重复"));
+                }
+                validated_agent_ids.push(id.to_owned());
+            }
+            let agent_labels = user
+                .get("agentLabels")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for label in &agent_labels {
+                if label
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                    || label.get("value").and_then(Value::as_str).is_none()
+                {
+                    return Err(CsError::validation("agentLabels 条目无效"));
+                }
+            }
+            let agent_labels = serde_json::to_string(&agent_labels).map_err(CsError::internal)?;
+            let agent_ids =
+                serde_json::to_string(&validated_agent_ids).map_err(CsError::internal)?;
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM console_users WHERE username = ?)")
                     .bind(&username)
@@ -732,22 +845,26 @@ impl BackupService {
             }
             if exists {
                 sqlx::query(
-                    "UPDATE console_users SET enabled = 0, can_write = ?, workspace_ids = ? WHERE username = ?",
+                    "UPDATE console_users SET enabled = 0, can_write = ?, workspace_ids = ?, agent_ids = ?, agent_labels = ? WHERE username = ?",
                 )
                 .bind(can_write)
                 .bind(serde_json::to_string(&grants).map_err(CsError::internal)?)
+                .bind(&agent_ids)
+                .bind(&agent_labels)
                 .bind(&username)
                 .execute(&self.primary.pool)
                 .await
                 .map_err(CsError::internal)?;
             } else {
                 sqlx::query(
-                    "INSERT INTO console_users (username, password_hash, enabled, can_write, workspace_ids) VALUES (?, ?, 0, ?, ?)",
+                    "INSERT INTO console_users (username, password_hash, enabled, can_write, workspace_ids, agent_ids, agent_labels) VALUES (?, ?, 0, ?, ?, ?, ?)",
                 )
                 .bind(&username)
                 .bind(&password_hash)
                 .bind(can_write)
                 .bind(serde_json::to_string(&grants).map_err(CsError::internal)?)
+                .bind(&agent_ids)
+                .bind(&agent_labels)
                 .execute(&self.primary.pool)
                 .await
                 .map_err(CsError::internal)?;
