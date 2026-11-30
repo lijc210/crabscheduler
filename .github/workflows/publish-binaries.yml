@@ -85,11 +85,27 @@ jobs:
 
       - name: Build binaries with cross
         if: matrix.cross
-        run: cross build --locked --release --target ${{ matrix.target }} -p cs-server -p cs-agent --bins
+        run: cross build --locked --release --target ${{ matrix.target }} -p cs-server --bin crabscheduler --bin cs-server -p cs-agent --bin cs-agent
 
       - name: Build binaries
         if: ${{ !matrix.cross }}
-        run: cargo build --locked --release --target ${{ matrix.target }} -p cs-server -p cs-agent --bins
+        run: cargo build --locked --release --target ${{ matrix.target }} -p cs-server --bin crabscheduler --bin cs-server -p cs-agent --bin cs-agent
+
+      - name: Verify release binaries
+        shell: bash
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          binary_dir="target/$RELEASE_TARGET/release"
+          suffix=""
+          if [[ "$RELEASE_TARGET" == *windows* ]]; then suffix=".exe"; fi
+          ls -la "$binary_dir"
+          for binary in crabscheduler cs-server cs-agent; do
+            test -f "$binary_dir/$binary$suffix" || {
+              echo "Missing release binary: $binary_dir/$binary$suffix" >&2
+              exit 1
+            }
+          done
 
       - name: Package release
         shell: bash

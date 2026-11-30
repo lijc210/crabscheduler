@@ -84,6 +84,19 @@ CS_HOST_PORT=18080 docker compose up -d
 分体部署中 Agent 默认通过明文 HTTP 连接 Server，而脚本版本同步只允许 HTTPS 或回环
 HTTP；需要使用发布脚本时，请在 Server 前配置 TLS 反向代理。
 
+### 独立二进制包
+
+每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler` 组合启动器、独立的 `crabscheduler-server` 和 `crabscheduler-agent`，以及前端静态文件和配置示例。解压后：
+
+```bash
+cp .env.server.example .env.server
+cp .env.agent.example .env.agent
+# 配置管理员账号，并在两个文件中设置相同的 CS_AGENT_TOKEN
+./crabscheduler
+```
+
+组合启动器会在同一目录下启动 Server 和 Agent；也可分别运行两个独立程序。Windows 使用对应的 `.exe` 文件。Server 和 Agent 会从当前工作目录读取各自的 `.env.server` / `.env.agent` 配置。
+
 ### 单容器部署
 
 `docker-compose.combined.yml` 使用组合镜像，在同一个容器内同时运行 Server 和 Agent：

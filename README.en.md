@@ -88,6 +88,24 @@ cannot be combined with published ports. In the split deployment the agent reach
 plain HTTP by default, while script release sync only allows HTTPS or loopback HTTP; configure a TLS
 reverse proxy in front of the server if you need released scripts.
 
+### Standalone binary packages
+
+Each GitHub Release includes packages for macOS (Intel / Apple silicon), Linux (x86_64 / ARM64), and
+Windows (x86_64). Packages contain the `crabscheduler` combined launcher, standalone
+`crabscheduler-server` and `crabscheduler-agent` binaries, web assets, and example configuration
+files. After extracting a package:
+
+```bash
+cp .env.server.example .env.server
+cp .env.agent.example .env.agent
+# Configure the admin account and set the same CS_AGENT_TOKEN in both files
+./crabscheduler
+```
+
+The combined launcher starts the server and agent from the same directory. You can also run either
+standalone binary. On Windows, use the corresponding `.exe` files. The server and agent load
+`.env.server` and `.env.agent` from the current working directory.
+
 ### Single container
 
 `docker-compose.combined.yml` runs the server and one agent inside a single combined image:
