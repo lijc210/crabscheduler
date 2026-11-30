@@ -1,0 +1,21 @@
+services:
+  crabscheduler-agent:
+    image: crabscheduler-agent-java:latest
+    build:
+      context: .
+      dockerfile: docker/agent-with-java/Dockerfile
+    init: true
+    restart: unless-stopped
+    env_file: .env.agent
+    environment:
+      # 容器间通过服务名访问 Server；TLS 部署时改为反向代理的 https 地址。
+      # Reach the server by service name; switch to the https proxy URL with TLS.
+      CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
+      # 与 Agent 镜像内的 /app/agent-data 卷保持一致。
+      # Must match the /app/agent-data volume in the agent image.
+      CS_AGENT_DATA_DIR: ${CS_AGENT_DATA_DIR:-/app/agent-data}
+    volumes:
+      - crabscheduler-agent-data:/app/agent-data
+
+volumes:
+  crabscheduler-agent-data:

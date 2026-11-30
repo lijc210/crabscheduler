@@ -17,9 +17,9 @@ services:
   crabscheduler-server:
     image: ghcr.io/lijc210/crabscheduler-server:latest
     container_name: crabscheduler-server
-    # build:
-    #   context: .
-    #   target: server
+    build:
+      context: .
+      target: server
     restart: unless-stopped
     env_file: .env.server
     # environment 优先于 env_file：下面固定容器内部地址和路径，避免 .env.* 里
@@ -51,26 +51,6 @@ services:
       retries: 12
       start_period: 10s
 
-  crabscheduler-agent:
-    image: ghcr.io/lijc210/crabscheduler-agent:latest
-    container_name: crabscheduler-agent
-    # build:
-    #   context: .
-    #   target: agent
-    init: true
-    restart: unless-stopped
-    env_file: .env.agent
-    environment:
-      # 容器间通过服务名访问 Server；TLS 部署时改为反向代理的 https 地址。
-      # Reach the server by service name; switch to the https proxy URL with TLS.
-      CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
-      # 与 Agent 镜像内的 /app/agent-data 卷保持一致。
-      # Must match the /app/agent-data volume in the agent image.
-      CS_AGENT_DATA_DIR: ${CS_AGENT_DATA_DIR:-/app/agent-data}
-    volumes:
-      - crabscheduler-agent-data:/app/agent-data
-
 volumes:
   crabscheduler-server-data:
   crabscheduler-scripts:
-  crabscheduler-agent-data:
