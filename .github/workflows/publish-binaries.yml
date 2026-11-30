@@ -93,13 +93,70 @@ jobs:
 
       - name: Package release
         shell: bash
-        run: >-
-          python scripts/package-release.py
-          --target "${{ matrix.target }}"
-          --version "${{ github.event.release.tag_name }}"
-          --binary-dir "target/${{ matrix.target }}/release"
-          --web-dir web/dist
-          --output-dir dist
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ github.event.release.tag_name }}
+        run: |
+          python - "$RELEASE_TARGET" "$RELEASE_VERSION" "target/$RELEASE_TARGET/release" web/dist dist <<'PY'
+          import shutil
+          import sys
+          import tarfile
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          target, version, binary_dir, web_dir, output_dir = sys.argv[1:]
+          binary_dir = Path(binary_dir)
+          web_dir = Path(web_dir)
+          output_dir = Path(output_dir)
+          windows = "windows" in target
+          suffix = ".exe" if windows else ""
+          archive_stem = f"crabscheduler-{version}-{target}"
+          binaries = {
+              f"crabscheduler{suffix}": f"crabscheduler{suffix}",
+              f"cs-server{suffix}": f"crabscheduler-server{suffix}",
+              f"cs-agent{suffix}": f"crabscheduler-agent{suffix}",
+          }
+
+          output_dir.mkdir(parents=True, exist_ok=True)
+          with tempfile.TemporaryDirectory() as temporary_dir:
+              root = Path(temporary_dir) / archive_stem
+              root.mkdir()
+
+              for source_name, archive_name in binaries.items():
+                  source = binary_dir / source_name
+                  if not source.is_file():
+                      raise FileNotFoundError(f"expected release binary: {source}")
+                  destination = root / archive_name
+                  shutil.copy2(source, destination)
+                  if not windows:
+                      destination.chmod(0o755)
+
+              if not web_dir.is_dir():
+                  raise FileNotFoundError(f"expected built web assets: {web_dir}")
+              shutil.copytree(web_dir, root / "web" / "dist")
+              for filename in (
+                  ".env.server.example",
+                  ".env.agent.example",
+                  "README.md",
+                  "README.en.md",
+                  "LICENSE",
+              ):
+                  shutil.copy2(filename, root / filename)
+
+              if windows:
+                  archive = output_dir / f"{archive_stem}.zip"
+                  with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
+                      for file in root.rglob("*"):
+                          if file.is_file():
+                              package.write(file, file.relative_to(root.parent).as_posix())
+              else:
+                  archive = output_dir / f"{archive_stem}.tar.gz"
+                  with tarfile.open(archive, "w:gz") as package:
+                      package.add(root, arcname=archive_stem)
+
+          print(f"Created {archive}")
+          PY
 
       - name: Upload package
         uses: actions/upload-artifact@v4
