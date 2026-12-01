@@ -980,3 +980,240 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     assert_eq!(defaults["webhookId"], Value::Null);
     assert_eq!(defaults["events"], json!(["started", "failed"]));
 }
+
+#[tokio::test]
+async fn job_groups_create_assign_and_delete() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::parse_from([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    let created = send(
+        &app,
+        "POST",
+        "/job-groups",
+        json!({"name":"Ops"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+    let group = json_body(created).await;
+    let group_id = group["id"].as_str().unwrap().to_owned();
+    assert_eq!(group["jobCount"], 0);
+
+    // The unique index is case-insensitive.
+    send(
+        &app,
+        "POST",
+        "/job-groups",
+        json!({"name":"ops"}),
+        &headers,
+        S::CONFLICT,
+    )
+    .await;
+
+    // Saving a job with a group name reuses the existing group.
+    let job = json!({
+        "name":"grouped",
+        "command":"echo ok",
+        "scheduleKind":"manual",
+        "groupName":"Ops"
+    });
+    let job = json_body(send(&app, "POST", "/jobs", job, &headers, S::CREATED).await).await;
+    assert_eq!(job["groupId"], group_id.as_str());
+    assert_eq!(job["groupName"], "Ops");
+
+    let groups =
+        json_body(send(&app, "GET", "/job-groups", Value::Null, &headers, S::OK).await).await;
+    assert_eq!(groups[0]["jobCount"], 1);
+
+    send(
+        &app,
+        "DELETE",
+        &format!("/job-groups/{group_id}"),
+        Value::Null,
+        &headers,
+        S::CONFLICT,
+    )
+    .await;
+    send(
+        &app,
+        "DELETE",
+        &format!("/job-groups/{group_id}?ungroup=true"),
+        Value::Null,
+        &headers,
+        S::NO_CONTENT,
+    )
+    .await;
+
+    let job_id = job["id"].as_str().unwrap();
+    let job = json_body(
+        send(
+            &app,
+            "GET",
+            &format!("/jobs/{job_id}"),
+            Value::Null,
+            &headers,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert!(job.get("groupId").is_none());
+    assert!(job.get("groupName").is_none());
+}
+
+#[tokio::test]
+async fn job_groups_validate_names_and_filter_jobs() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::parse_from([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    for name in [json!("   "), json!("x".repeat(51)), json!("bad\nname")] {
+        send(
+            &app,
+            "POST",
+            "/job-groups",
+            json!({ "name": name }),
+            &headers,
+            S::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    let group = json_body(
+        send(
+            &app,
+            "POST",
+            "/job-groups",
+            json!({"name":"Ops"}),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    let group_id = group["id"].as_str().unwrap().to_owned();
+
+    // Renaming only changes the display name; jobs keep their reference.
+    let renamed = json_body(
+        send(
+            &app,
+            "PATCH",
+            &format!("/job-groups/{group_id}"),
+            json!({"name":"Operations","sortOrder":7}),
+            &headers,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(renamed["name"], "Operations");
+    assert_eq!(renamed["sortOrder"], 7);
+
+    let grouped = json_body(
+        send(
+            &app,
+            "POST",
+            "/jobs",
+            json!({
+                "name":"grouped",
+                "command":"echo ok",
+                "scheduleKind":"manual",
+                "groupId": group_id
+            }),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(grouped["groupName"], "Operations");
+    send(
+        &app,
+        "POST",
+        "/jobs",
+        json!({"name":"loose","command":"echo ok","scheduleKind":"manual"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+
+    let names = |value: Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Group names match case-insensitively; an empty value selects ungrouped jobs.
+    assert_eq!(
+        names(
+            json_body(
+                send(
+                    &app,
+                    "GET",
+                    "/jobs?group=operations",
+                    Value::Null,
+                    &headers,
+                    S::OK,
+                )
+                .await,
+            )
+            .await
+        ),
+        vec!["grouped"]
+    );
+    assert_eq!(
+        names(
+            json_body(send(&app, "GET", "/jobs?group=", Value::Null, &headers, S::OK).await).await
+        ),
+        vec!["loose"]
+    );
+
+    // A group id must exist before a job can reference it.
+    send(
+        &app,
+        "POST",
+        "/jobs",
+        json!({
+            "name":"dangling",
+            "command":"echo ok",
+            "scheduleKind":"manual",
+            "groupId": uuid::Uuid::new_v4().to_string()
+        }),
+        &headers,
+        S::NOT_FOUND,
+    )
+    .await;
+}

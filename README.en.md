@@ -91,31 +91,20 @@ reverse proxy in front of the server if you need released scripts.
 ### Standalone binary packages
 
 Each GitHub Release includes packages for macOS (Intel / Apple silicon), Linux (x86_64 / ARM64), and
-Windows (x86_64). Packages contain the `crabscheduler` combined launcher, standalone
-`crabscheduler-server` and `crabscheduler-agent` binaries, web assets, and example configuration
-files. After extracting a package:
+Windows (x86_64). Packages contain the `crabscheduler-server` and `crabscheduler-agent` executables,
+web assets, and example configuration files. After extracting a package:
 
 ```bash
 cp .env.server.example .env.server
 cp .env.agent.example .env.agent
 # Configure the admin account and set the same CS_AGENT_TOKEN in both files
-./crabscheduler
+./crabscheduler-server   # terminal 1: control plane
+./crabscheduler-agent    # terminal 2: execution agent
 ```
 
-The combined launcher starts the server and agent from the same directory. You can also run either
-standalone binary. On Windows, use the corresponding `.exe` files. The server and agent load
-`.env.server` and `.env.agent` from the current working directory.
-
-### Single container
-
-`docker-compose.combined.yml` runs the server and one agent inside a single combined image:
-
-```bash
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
-# set the admin password in .env.server and the same CS_AGENT_TOKEN in both files
-docker compose -f docker-compose.combined.yml up -d
-```
+The two programs start the control plane and the execution agent separately. On Windows, use the
+corresponding `.exe` files. The server and agent load `.env.server` and `.env.agent` from the current
+working directory.
 
 ### Local development
 
@@ -185,6 +174,12 @@ Generate independent secrets for the admin password and the agent token with `op
 - **Execution runtimes**: configure global runtimes (Python, Java, …) with default arguments. Jobs can
   override arguments and environment variables; agents pass arguments directly to the process, without
   a shell.
+- **Failure retries**: jobs and workflow steps can set a maximum attempt count, retry delay and fixed or
+  exponential backoff. The server requeues failed or timed-out runs after the delay; canceled runs,
+  disabled jobs and resident jobs are not retried.
+- **Job groups**: standalone jobs can belong to a single-level group. The job list groups rows by
+  group and filters by group; groups can be renamed, reordered and deleted, with an option to move
+  their jobs to ungrouped. Groups only organise the console and never affect scheduling.
 - **Webhook notifications**: job state changes can be delivered as webhooks (`started` / `succeeded` /
   `failed`) with backoff retries; delivery failures never change job status.
 - **Workflows and backups**: workflows run steps sequentially; configuration management exports and
@@ -226,7 +221,7 @@ make web-dev      # Frontend dev server (proxies /api to 8080)
 <!--- [ ] Bidirectional gRPC stream between agents and the server (lower-latency push and log streaming)-->
 - [ ] PostgreSQL support and migration adaptation
 - [ ] Full RBAC and audit logging
-- [ ] Job retries, dependency orchestration and job groups
+- [ ] Dependency orchestration and job groups
 - [ ] Leader election for multiple schedulers
 - [ ] Live streaming and archival of run logs
 - [ ] Kubernetes deployment manifests (Helm / manifests)

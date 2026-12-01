@@ -5,7 +5,10 @@ use chrono::Utc;
 use cs_core::api::{
     CreateJobRequest, JobSchedulePreview, JobView, TriggerJobResponse, UpdateJobRequest,
 };
-use cs_core::model::{Job, JobExecution, JobExecutionMode, ScheduleKind, TriggerKind};
+use cs_core::model::{
+    Job, JobExecution, JobExecutionMode, JobRetryPolicy, ScheduleKind, TriggerKind,
+    MAX_RETRY_ATTEMPTS, MAX_RETRY_DELAY_SECS,
+};
 use cs_core::{schedule, CsError, CsResult};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -22,6 +25,8 @@ use super::{resolve_pagination, PaginationQuery};
 pub struct JobsQuery {
     pub enabled: Option<bool>,
     pub agent_id: Option<Uuid>,
+    /// Filter by group name; an empty value selects ungrouped jobs.
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
@@ -48,7 +53,27 @@ pub async fn list(
         None => None,
     };
     let jobs = state.store.list_jobs(query.enabled, agent.as_ref()).await?;
-    Ok(Json(jobs.into_iter().map(to_view).collect()))
+    let group_names = state.store.job_group_names().await?;
+    let mut views = jobs
+        .into_iter()
+        .map(|job| {
+            let group_name = job.group_id.and_then(|id| group_names.get(&id).cloned());
+            to_view(job, group_name)
+        })
+        .collect::<Vec<_>>();
+    if let Some(group) = query.group {
+        if group.trim().is_empty() {
+            views.retain(|view| view.job.group_id.is_none());
+        } else {
+            let group = group.trim();
+            views.retain(|view| {
+                view.group_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(group))
+            });
+        }
+    }
+    Ok(Json(views))
 }
 
 #[utoipa::path(
@@ -66,11 +91,14 @@ pub async fn create(
     if let Some(notification) = &request.notification {
         super::webhook_settings::validate_job_notification(&state, notification).await?;
     }
+    validate_retry_policy(request.retry_policy)?;
+    let group_id = resolve_group(&state, request.group_id, request.group_name).await?;
     let job = Job {
         id: Uuid::new_v4(),
         name: request.name.trim().to_owned(),
         description: request.description.trim().to_owned(),
         command: request.command,
+        group_id,
         execution: normalized_execution(&state, request.execution).await?,
         notification: request.notification,
         script_path: request.script_path,
@@ -84,6 +112,7 @@ pub async fn create(
         enabled: request.enabled.unwrap_or(true),
         resident: request.resident,
         resident_stopped: false,
+        retry_policy: normalize_retry_policy(request.retry_policy),
         max_concurrency: request.max_concurrency.unwrap_or(1),
         timeout_secs: request.timeout_secs.unwrap_or(300),
         labels: request.labels,
@@ -95,7 +124,8 @@ pub async fn create(
     state.store.insert_job(&job).await?;
     tracing::info!(job = %job.name, id = %job.id, "job created");
 
-    Ok((StatusCode::CREATED, Json(to_view(job))))
+    let group_name = state.store.job_group_name(job.group_id).await?;
+    Ok((StatusCode::CREATED, Json(to_view(job, group_name))))
 }
 
 #[utoipa::path(
@@ -110,7 +140,8 @@ pub async fn get_one(
     Path(id): Path<String>,
 ) -> Result<Json<JobView>, ApiError> {
     let job = state.store.get_job(parse_id(&id)?).await?;
-    Ok(Json(to_view(job)))
+    let group_name = state.store.job_group_name(job.group_id).await?;
+    Ok(Json(to_view(job, group_name)))
 }
 
 #[utoipa::path(
@@ -148,6 +179,19 @@ pub async fn update(
         }
         job.notification = notification;
     }
+    if let Some(group_id) = request.group_id {
+        if let Some(id) = group_id {
+            state.store.get_job_group(id).await?;
+        }
+        job.group_id = group_id;
+    } else if let Some(name) = request.group_name {
+        job.group_id = if name.trim().is_empty() {
+            None
+        } else {
+            let name = super::job_groups::normalize_group_name(&name)?;
+            Some(state.store.find_or_create_job_group(&name).await?.id)
+        };
+    }
     if let Some(path) = request.script_path {
         job.script_path = path;
     }
@@ -181,6 +225,10 @@ pub async fn update(
             job.resident_stopped = false;
         }
     }
+    if let Some(retry_policy) = request.retry_policy {
+        validate_retry_policy(retry_policy)?;
+        job.retry_policy = normalize_retry_policy(retry_policy);
+    }
     if let Some(max_concurrency) = request.max_concurrency {
         job.max_concurrency = max_concurrency;
     }
@@ -196,7 +244,8 @@ pub async fn update(
     state.store.save_job(&job).await?;
     tracing::info!(job = %job.name, id = %job.id, "job updated");
 
-    Ok(Json(to_view(job)))
+    let group_name = state.store.job_group_name(job.group_id).await?;
+    Ok(Json(to_view(job, group_name)))
 }
 
 #[utoipa::path(
@@ -343,7 +392,7 @@ pub async fn runs(
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-fn to_view(job: Job) -> JobView {
+fn to_view(job: Job, group_name: Option<String>) -> JobView {
     let next_run_at = if job.enabled {
         schedule::next_after(job.schedule_kind, &job.schedule_expr, Utc::now())
             .ok()
@@ -351,7 +400,32 @@ fn to_view(job: Job) -> JobView {
     } else {
         None
     };
-    JobView { job, next_run_at }
+    JobView {
+        job,
+        group_name,
+        next_run_at,
+    }
+}
+
+/// Resolve the group a new job should join. `groupId` wins when both are set;
+/// a non-empty `groupName` creates the group on demand.
+async fn resolve_group(
+    state: &AppState,
+    group_id: Option<Uuid>,
+    group_name: Option<String>,
+) -> CsResult<Option<Uuid>> {
+    if let Some(id) = group_id {
+        state.store.get_job_group(id).await?;
+        return Ok(Some(id));
+    }
+    let Some(raw) = group_name else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let name = super::job_groups::normalize_group_name(&raw)?;
+    Ok(Some(state.store.find_or_create_job_group(&name).await?.id))
 }
 
 fn normalize_optional(value: Option<String>) -> Option<String> {
@@ -397,7 +471,34 @@ pub(crate) fn validate_job(job: &Job) -> CsResult<()> {
     if job.resident && job.max_concurrency != 1 {
         return Err(CsError::validation("常驻任务的最大并发批次必须为 1"));
     }
+    validate_retry_policy(job.retry_policy)?;
+    if job.resident && job.retry_policy.is_some() {
+        return Err(CsError::validation(
+            "常驻任务由 Agent 自动重启，不能配置失败重试策略",
+        ));
+    }
     schedule::validate(job.schedule_kind, &job.schedule_expr)
+}
+
+pub(crate) fn validate_retry_policy(policy: Option<JobRetryPolicy>) -> CsResult<()> {
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+    if !(1..=MAX_RETRY_ATTEMPTS).contains(&policy.max_attempts) {
+        return Err(CsError::validation(format!(
+            "retryPolicy.maxAttempts must be between 1 and {MAX_RETRY_ATTEMPTS}"
+        )));
+    }
+    if !(0..=MAX_RETRY_DELAY_SECS).contains(&policy.delay_secs) {
+        return Err(CsError::validation(format!(
+            "retryPolicy.delaySecs must be between 0 and {MAX_RETRY_DELAY_SECS}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_retry_policy(policy: Option<JobRetryPolicy>) -> Option<JobRetryPolicy> {
+    policy.filter(|policy| policy.max_attempts > 1)
 }
 
 pub(crate) async fn normalized_execution(

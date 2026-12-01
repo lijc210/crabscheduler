@@ -28,6 +28,7 @@
         :key="item.to"
         :to="item.to"
         :exact="item.to === '/'"
+        :active="isNavActive(item.to)"
         :prepend-icon="item.icon"
         :title="item.title"
         color="primary"
@@ -230,6 +231,12 @@ const navItems = computed(() => [
   { title: '配置管理', icon: 'mdi-tune-variant', to: '/settings' },
   ...(isAdmin.value ? [{ title: '用户管理', icon: 'mdi-account-cog-outline', to: '/users' }] : []),
 ])
+
+/// 常驻任务与定时任务共用 /jobs 入口，侧边栏保持同一项高亮；其余入口沿用默认匹配。
+function isNavActive(to: string): boolean | undefined {
+  if (to !== '/jobs') return undefined
+  return route.path === '/jobs' || route.path.startsWith('/jobs/')
+}
 </script>
 
 <style scoped>

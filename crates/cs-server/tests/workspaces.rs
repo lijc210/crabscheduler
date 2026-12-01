@@ -48,6 +48,7 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
         name: "legacy-target".into(),
         description: String::new(),
         command: "echo legacy".into(),
+        group_id: None,
         script_path: None,
         working_dir: None,
         agent_ids: vec![old_id],
@@ -57,6 +58,7 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
         enabled: true,
         resident: false,
         resident_stopped: false,
+        retry_policy: None,
         max_concurrency: 1,
         timeout_secs: 30,
         labels: BTreeMap::new(),
@@ -1339,4 +1341,172 @@ async fn script_hide_rules_are_global_and_persisted() {
     let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
     let app = console_app(catalog, states).await;
     assert_eq!(get(&app, FILTERS).await["hidePatterns"], json!([]));
+}
+
+#[tokio::test]
+async fn task_backups_export_and_restore_job_groups() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("scripts");
+    std::fs::create_dir(&root).unwrap();
+    let config = config(temp.path(), &json!({"default":root}));
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states).await;
+
+    let group = post(&app, "/job-groups", json!({"name":"Ops"}), S::CREATED).await;
+    let group_id = group["id"].as_str().unwrap().to_owned();
+    let job = post(
+        &app,
+        "/jobs",
+        json!({
+            "name":"grouped",
+            "command":"echo ok",
+            "scheduleKind":"manual",
+            "groupName":"Ops"
+        }),
+        S::CREATED,
+    )
+    .await;
+    let job_id = job["id"].as_str().unwrap().to_owned();
+    assert_eq!(job["groupName"], "Ops");
+
+    let entry = post(&app, "/backups/tasks", Value::Null, S::OK).await;
+    let document = get(
+        &app,
+        &format!("/backups/tasks/{}", entry["id"].as_str().unwrap()),
+    )
+    .await;
+    let content = document["content"].as_str().unwrap();
+    assert!(content.contains("\"groups\":"), "{content}");
+    assert!(content.contains("Ops"), "{content}");
+
+    // Removing the group leaves the job ungrouped; restoring the backup has to
+    // recreate the group and re-attach the job.
+    call(
+        &app,
+        "DELETE",
+        &format!("/job-groups/{group_id}?ungroup=true"),
+        Value::Null,
+        S::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(
+        get(&app, &format!("/jobs/{job_id}")).await["groupName"],
+        Value::Null
+    );
+
+    // The YAML writer has no YAML reader counterpart in the test crate, so the
+    // document is rebuilt from the exported job plus the exported group id.
+    let mut exported_job = job.clone();
+    exported_job.as_object_mut().unwrap().remove("nextRunAt");
+    exported_job.as_object_mut().unwrap().remove("groupName");
+    let restored = post(
+        &app,
+        "/backups/tasks/restore",
+        json!({
+            "document": {
+                "apiVersion":"crabscheduler.io/backup/v1",
+                "kind":"tasks",
+                "workspaces":[{
+                    "id":"default",
+                    "groups":[{
+                        "id":group_id,
+                        "name":"Ops",
+                        "sortOrder":1,
+                        "createdAt":group["createdAt"],
+                        "updatedAt":group["updatedAt"]
+                    }],
+                    "items":[exported_job]
+                }]
+            },
+            "workspaceIds":["default"],
+            "mode":"overwrite"
+        }),
+        S::OK,
+    )
+    .await;
+    assert_eq!(restored["imported"], 1);
+
+    let job = get(&app, &format!("/jobs/{job_id}")).await;
+    assert_eq!(job["groupName"], "Ops");
+    let groups = get(&app, "/job-groups").await;
+    let names: Vec<_> = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["Ops"]);
+    assert_eq!(groups[0]["jobCount"], 1);
+}
+
+#[tokio::test]
+async fn task_restore_reuses_groups_by_name() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("scripts");
+    std::fs::create_dir(&root).unwrap();
+    let config = config(temp.path(), &json!({"default":root}));
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states).await;
+
+    let group = post(&app, "/job-groups", json!({"name":"Ops"}), S::CREATED).await;
+    let existing_id = group["id"].as_str().unwrap().to_owned();
+
+    // The backup was taken from another server, so the group carries a foreign
+    // id but the same (case-insensitive) name.
+    let foreign_id = "6c1e0a74-7f9c-4b25-9d0c-3f4f0f4a1b2c";
+    let now = "2026-01-01T00:00:00Z";
+    let restored = post(
+        &app,
+        "/backups/tasks/restore",
+        json!({
+            "document": {
+                "apiVersion":"crabscheduler.io/backup/v1",
+                "kind":"tasks",
+                "workspaces":[{
+                    "id":"default",
+                    "groups":[{
+                        "id":foreign_id,
+                        "name":"ops",
+                        "sortOrder":1,
+                        "createdAt":now,
+                        "updatedAt":now
+                    }],
+                    "items":[{
+                        "id":"11111111-1111-4111-8111-111111111111",
+                        "name":"restored",
+                        "description":"",
+                        "command":"echo ok",
+                        "groupId":foreign_id,
+                        "agentIds":[],
+                        "scheduleKind":"manual",
+                        "scheduleExpr":"",
+                        "enabled":true,
+                        "maxConcurrency":1,
+                        "timeoutSecs":300,
+                        "labels":{},
+                        "createdAt":now,
+                        "updatedAt":now
+                    }]
+                }]
+            },
+            "workspaceIds":["default"],
+            "mode":"merge"
+        }),
+        S::OK,
+    )
+    .await;
+    assert_eq!(restored["imported"], 1);
+
+    let groups = get(&app, "/job-groups").await;
+    assert_eq!(groups.as_array().unwrap().len(), 1, "{groups}");
+    assert_eq!(groups[0]["id"], existing_id.as_str());
+    assert_eq!(groups[0]["jobCount"], 1);
+
+    let job = get(&app, "/jobs/11111111-1111-4111-8111-111111111111").await;
+    assert_eq!(job["groupId"], existing_id.as_str());
+    assert_eq!(job["groupName"], "Ops");
 }

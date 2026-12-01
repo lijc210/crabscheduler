@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use cs_core::api::{AgentRegisterRequest, ExecutionRuntime, TaskResultRequest};
 use cs_core::model::{
-    Agent, Job, JobExecutionMode, JobNotification, JobRun, NotificationEvent, RunStatus,
-    ScheduleKind, TriggerKind, Workflow, WorkflowRunStatus, WorkflowStep,
+    Agent, Job, JobExecutionMode, JobGroup, JobNotification, JobRetryPolicy, JobRun,
+    NotificationEvent, RetryBackoff, RunStatus, ScheduleKind, TriggerKind, Workflow,
+    WorkflowRunStatus, WorkflowStep,
 };
 use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 use cs_server::store::{RunFilter, Store};
@@ -24,6 +25,7 @@ fn sample_job() -> Job {
         name: "test-job".to_owned(),
         description: String::new(),
         command: "echo hi".to_owned(),
+        group_id: None,
         script_path: None,
         working_dir: None,
         agent_ids: Vec::new(),
@@ -33,6 +35,7 @@ fn sample_job() -> Job {
         enabled: true,
         resident: false,
         resident_stopped: false,
+        retry_policy: None,
         max_concurrency: 1,
         timeout_secs: 30,
         labels: BTreeMap::new(),
@@ -54,6 +57,7 @@ fn workflow_step(job: &Job) -> WorkflowStep {
         timeout_secs: job.timeout_secs,
         labels: job.labels.clone(),
         execution: job.execution.clone(),
+        retry_policy: job.retry_policy,
     }
 }
 
@@ -1366,4 +1370,308 @@ async fn ineligible_runs_do_not_block_later_eligible_runs() {
     assert_eq!(tasks[0].run_id, run.id);
 
     drop(store);
+}
+
+async fn finish_with_status(store: &Store, run_id: Uuid, agent_id: Uuid, status: RunStatus) {
+    store
+        .finish_run(&TaskResultRequest {
+            run_id,
+            agent_id,
+            status,
+            exit_code: Some(if status == RunStatus::Succeeded { 0 } else { 1 }),
+            output: None,
+            stderr: None,
+            error: None,
+            duration_ms: Some(5),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_runs_retry_until_attempts_are_exhausted() {
+    let (url, _temp) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    job.retry_policy = Some(JobRetryPolicy {
+        max_attempts: 3,
+        delay_secs: 0,
+        backoff: RetryBackoff::Fixed,
+    });
+    store.insert_job(&job).await.unwrap();
+    let agent = register(&store, "retry-agent").await;
+    create_run(&store, job.id).await.unwrap().unwrap();
+
+    for attempt in 1..=3 {
+        let tasks = store
+            .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1, "attempt {attempt} should be leaseable");
+        let run = store.get_run(tasks[0].run_id).await.unwrap();
+        assert_eq!(run.attempt, attempt);
+        finish_with_status(&store, run.id, agent, RunStatus::Failed).await;
+    }
+
+    assert!(
+        store
+            .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no attempts remain"
+    );
+    let page = store
+        .list_runs(&RunFilter {
+            agent_id: None,
+            job_id: Some(job.id),
+            status: None,
+            queued_after: None,
+            limit: 10,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+    let mut attempts = page.items.iter().map(|run| run.attempt).collect::<Vec<_>>();
+    attempts.sort_unstable();
+    assert_eq!(attempts, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn delayed_retries_stay_queued_until_their_delay_elapses() {
+    let (url, _temp) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    job.retry_policy = Some(JobRetryPolicy {
+        max_attempts: 2,
+        delay_secs: 3_600,
+        backoff: RetryBackoff::Exponential,
+    });
+    store.insert_job(&job).await.unwrap();
+    let agent = register(&store, "delayed-agent").await;
+
+    let first = create_run(&store, job.id).await.unwrap().unwrap();
+    let tasks = store
+        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks[0].run_id, first.id);
+    finish_with_status(&store, first.id, agent, RunStatus::Timeout).await;
+
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let retry_at: Option<String> =
+        sqlx::query_scalar("SELECT retry_at FROM job_runs WHERE status = 'queued'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(retry_at.is_some());
+    assert!(
+        !store.release_due_retries(Utc::now()).await.unwrap(),
+        "a future retry must not be released yet"
+    );
+    assert!(
+        store
+            .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a future retry must not be leased yet"
+    );
+
+    sqlx::query("UPDATE job_runs SET retry_at = ? WHERE status = 'queued'")
+        .bind("2000-01-01T00:00:00.000Z")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        store.release_due_retries(Utc::now()).await.unwrap(),
+        "a due retry is released to the queue"
+    );
+    assert!(
+        !store.release_due_retries(Utc::now()).await.unwrap(),
+        "releasing an already available run is a no-op"
+    );
+    let retry_at: Option<String> =
+        sqlx::query_scalar("SELECT retry_at FROM job_runs WHERE status = 'queued'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(retry_at.is_none());
+
+    let tasks = store
+        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(store.get_run(tasks[0].run_id).await.unwrap().attempt, 2);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn expired_leases_retry_when_the_job_allows_it() {
+    let (url, _temp) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    job.retry_policy = Some(JobRetryPolicy {
+        max_attempts: 2,
+        delay_secs: 0,
+        backoff: RetryBackoff::Fixed,
+    });
+    store.insert_job(&job).await.unwrap();
+    let agent = register(&store, "expiring-retry").await;
+    let first = create_run(&store, job.id).await.unwrap().unwrap();
+    let tasks = store
+        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks[0].run_id, first.id);
+
+    assert_eq!(
+        store
+            .expire_leases(Utc::now() + chrono::Duration::minutes(5), 60)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.get_run(first.id).await.unwrap().status,
+        RunStatus::Failed
+    );
+
+    // The zero-delay retry is parked at the expiry time until the scheduler releases it.
+    assert!(store
+        .release_due_retries(Utc::now() + chrono::Duration::minutes(6))
+        .await
+        .unwrap());
+    let tasks = store
+        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(store.get_run(tasks[0].run_id).await.unwrap().attempt, 2);
+}
+
+#[tokio::test]
+async fn workflow_step_retries_keep_the_workflow_running_until_success() {
+    let (url, _temp) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    job.retry_policy = Some(JobRetryPolicy {
+        max_attempts: 2,
+        delay_secs: 0,
+        backoff: RetryBackoff::Fixed,
+    });
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "retrying workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        notification: None,
+        steps: vec![workflow_step(&job)],
+        created_at: now,
+        updated_at: now,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    let agent = register(&store, "workflow-retry-agent").await;
+    let workflow_run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store.advance_workflow_runs(&[]).await.unwrap();
+
+    let first = store
+        .lease_runs(agent, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap()
+        .remove(0);
+    finish_with_status(&store, first.run_id, agent, RunStatus::Failed).await;
+
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Running);
+    assert_eq!(run.steps[0].status, "queued");
+    assert_eq!(run.steps[0].job_run.as_ref().unwrap().attempt, 2);
+
+    store.advance_workflow_runs(&[]).await.unwrap();
+    assert_eq!(
+        store
+            .get_workflow_run(workflow_run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Running
+    );
+
+    let second = store
+        .lease_runs(agent, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(second.run_id, run.steps[0].job_run.as_ref().unwrap().id);
+    finish_with_status(&store, second.run_id, agent, RunStatus::Succeeded).await;
+    store.advance_workflow_runs(&[]).await.unwrap();
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Succeeded);
+    assert_eq!(run.steps[0].status, "succeeded");
+}
+
+#[tokio::test]
+async fn job_groups_organise_jobs_and_survive_renames() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+
+    let group = store.find_or_create_job_group("Ops").await.unwrap();
+    assert_eq!(group.name, "Ops");
+    // Names are matched case-insensitively, so no duplicate group is created.
+    let same = store.find_or_create_job_group("ops").await.unwrap();
+    assert_eq!(same.id, group.id);
+
+    let mut job = sample_job();
+    job.group_id = Some(group.id);
+    store.insert_job(&job).await.unwrap();
+
+    let groups = store.list_job_groups().await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].job_count, 1);
+    assert_eq!(
+        store.job_group_names().await.unwrap().get(&group.id),
+        Some(&"Ops".to_owned())
+    );
+
+    let mut renamed = group.clone();
+    renamed.name = "Operations".to_owned();
+    store.save_job_group(&renamed).await.unwrap();
+    assert_eq!(
+        store
+            .job_group_name(Some(group.id))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Operations")
+    );
+    assert_eq!(
+        store.get_job(job.id).await.unwrap().group_id,
+        Some(group.id),
+        "renaming a group must not touch its jobs"
+    );
+
+    let duplicate = JobGroup {
+        id: Uuid::new_v4(),
+        name: "operations".to_owned(),
+        sort_order: 99,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert!(matches!(
+        store.insert_job_group(&duplicate).await.unwrap_err(),
+        cs_core::CsError::Conflict(_)
+    ));
+
+    let error = store.delete_job_group(group.id, false).await.unwrap_err();
+    assert!(matches!(error, cs_core::CsError::Conflict(_)));
+    store.delete_job_group(group.id, true).await.unwrap();
+    assert!(store.get_job(job.id).await.unwrap().group_id.is_none());
+    assert!(store.list_job_groups().await.unwrap().is_empty());
 }

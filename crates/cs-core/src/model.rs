@@ -266,6 +266,63 @@ pub struct JobExecution {
     pub env: Labels,
 }
 
+/// How the delay between retries grows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryBackoff {
+    #[default]
+    Fixed,
+    Exponential,
+}
+
+/// Server-side retry policy applied when a run fails or times out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRetryPolicy {
+    /// Total attempts including the first one. A value of 1 disables retries.
+    pub max_attempts: i64,
+    /// Base delay before the second attempt.
+    pub delay_secs: i64,
+    #[serde(default)]
+    pub backoff: RetryBackoff,
+}
+
+impl JobRetryPolicy {
+    /// Whether another attempt should follow the given attempt number.
+    pub const fn has_retry(self, attempt: i64) -> bool {
+        attempt < self.max_attempts
+    }
+
+    /// Delay before retrying after `attempt` (1-based).
+    pub fn delay_after(self, attempt: i64) -> i64 {
+        let multiplier = match self.backoff {
+            RetryBackoff::Fixed => 1,
+            RetryBackoff::Exponential => 1_i64 << attempt.saturating_sub(1).min(16),
+        };
+        self.delay_secs
+            .saturating_mul(multiplier)
+            .clamp(0, MAX_RETRY_DELAY_SECS)
+    }
+}
+
+/// Accepts attempts 1–10 and delays 0–86400 seconds.
+pub const MAX_RETRY_ATTEMPTS: i64 = 10;
+pub const MAX_RETRY_DELAY_SECS: i64 = 86_400;
+
+/// A named group used to organise standalone jobs in the console.
+///
+/// Groups are per workspace and do not affect scheduling or execution.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobGroup {
+    pub id: Uuid,
+    pub name: String,
+    /// Ascending display order; groups with equal values sort by name.
+    pub sort_order: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// A scheduled unit of work owned by the control plane.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -275,6 +332,9 @@ pub struct Job {
     pub description: String,
     /// Shell command executed by the agent.
     pub command: String,
+    /// Optional group membership. `None` means the job is ungrouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
     #[serde(default)]
     pub execution: Option<JobExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +355,9 @@ pub struct Job {
     pub resident: bool,
     #[serde(skip)]
     pub resident_stopped: bool,
+    /// Automatic retries for failed or timed-out runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<JobRetryPolicy>,
     /// Maximum number of trigger batches with queued or running executions.
     pub max_concurrency: i64,
     pub timeout_secs: i64,
@@ -362,6 +425,9 @@ pub struct JobRun {
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
     pub queued_at: DateTime<Utc>,
+    /// Earliest time the server may lease this queued retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub lease_expires_at: Option<DateTime<Utc>>,
@@ -405,6 +471,8 @@ pub struct WorkflowStep {
     pub labels: Labels,
     #[serde(default)]
     pub execution: Option<JobExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<JobRetryPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -451,4 +519,34 @@ pub struct Agent {
     pub last_heartbeat_at: DateTime<Utc>,
     pub online_since: DateTime<Utc>,
     pub registered_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_policy_counts_attempts_and_caps_delays() {
+        let fixed = JobRetryPolicy {
+            max_attempts: 3,
+            delay_secs: 15,
+            backoff: RetryBackoff::Fixed,
+        };
+        assert!(fixed.has_retry(1));
+        assert!(fixed.has_retry(2));
+        assert!(!fixed.has_retry(3));
+        assert_eq!(fixed.delay_after(1), 15);
+        assert_eq!(fixed.delay_after(2), 15);
+
+        let exponential = JobRetryPolicy {
+            max_attempts: 10,
+            delay_secs: 10,
+            backoff: RetryBackoff::Exponential,
+        };
+        assert_eq!(exponential.delay_after(1), 10);
+        assert_eq!(exponential.delay_after(2), 20);
+        assert_eq!(exponential.delay_after(3), 40);
+        assert_eq!(exponential.delay_after(9), 2_560);
+        assert_eq!(exponential.delay_after(30), MAX_RETRY_DELAY_SECS);
+    }
 }

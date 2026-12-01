@@ -46,6 +46,14 @@
             <div class="detail-label">触发方式</div>
             <div class="detail-value">{{ triggerLabel(run.trigger) }}</div>
           </v-col>
+          <v-col v-if="run.attempt > 1" cols="12" md="6">
+            <div class="detail-label">尝试次数</div>
+            <div class="detail-value">第 {{ run.attempt }} 次</div>
+          </v-col>
+          <v-col v-if="run.retryAt" cols="12" md="6">
+            <div class="detail-label">下次重试</div>
+            <div class="detail-value">{{ formatDateTime(run.retryAt) }}</div>
+          </v-col>
           <v-col cols="12" md="6">
             <div class="detail-label">执行 ID</div>
             <div class="detail-value mono">{{ run.id }}</div>

@@ -86,27 +86,17 @@ HTTP；需要使用发布脚本时，请在 Server 前配置 TLS 反向代理。
 
 ### 独立二进制包
 
-每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler` 组合启动器、独立的 `crabscheduler-server` 和 `crabscheduler-agent`，以及前端静态文件和配置示例。解压后：
+每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件，以及前端静态文件和配置示例。解压后：
 
 ```bash
 cp .env.server.example .env.server
 cp .env.agent.example .env.agent
 # 配置管理员账号，并在两个文件中设置相同的 CS_AGENT_TOKEN
-./crabscheduler
+./crabscheduler-server   # 终端 1：控制平面
+./crabscheduler-agent    # 终端 2：执行节点
 ```
 
-组合启动器会在同一目录下启动 Server 和 Agent；也可分别运行两个独立程序。Windows 使用对应的 `.exe` 文件。Server 和 Agent 会从当前工作目录读取各自的 `.env.server` / `.env.agent` 配置。
-
-### 单容器部署
-
-`docker-compose.combined.yml` 使用组合镜像，在同一个容器内同时运行 Server 和 Agent：
-
-```bash
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
-# 在 .env.server 中填写管理员密码，并在两份文件中填写相同的 CS_AGENT_TOKEN
-docker compose -f docker-compose.combined.yml up -d
-```
+两个程序分别启动控制平面和执行节点，Windows 使用对应的 `.exe` 文件。Server 和 Agent 会从当前工作目录读取各自的 `.env.server` / `.env.agent` 配置。
 
 ### 本地开发
 
@@ -175,6 +165,10 @@ Vue Router 的 history 模式可直接工作。
   已入队运行锁定版本，回滚只需重新发布旧版本。
 - **任务运行时**：可配置 Python、Java 等全局运行时及默认参数，任务可覆盖参数与环境变量；
   参数由 Agent 逐项传给进程，不经 Shell。
+- **失败重试**：任务和工作流步骤可配置最多尝试次数、重试间隔与固定/指数退避；失败或超时后
+  由服务端延迟重新排队，取消、停用或常驻任务不参与重试。
+- **任务分组**：普通任务可归入单级分组，任务列表按分组分段展示并支持筛选；分组可重命名、
+  排序和删除，删除非空分组时可将任务移到未分组。分组只影响组织与展示，不影响调度。
 - **回调通知**：任务状态变化可推送到 Webhook（`started` / `succeeded` / `failed`），
   失败按退避重试，投递结果不影响任务状态。
 - **工作流与备份**：工作流按步骤串行执行；「配置管理」支持任务、工作流、参数和用户的
@@ -215,7 +209,7 @@ make web-dev      # 前端开发服务器（代理 /api 到 8080）
 <!--- [ ] Agent ↔ Server 的 gRPC 双向流（更低延迟的推送与日志流）-->
 - [ ] PostgreSQL 支持与迁移适配
 - [ ] 完整 RBAC 与审计日志
-- [ ] 任务重试策略、依赖编排、任务分组
+- [ ] 依赖编排、任务分组
 - [ ] 多调度中心选主（leader election）
 - [ ] 运行日志实时流式查看与归档
 - [ ] Kubernetes 部署清单（Helm / manifests）

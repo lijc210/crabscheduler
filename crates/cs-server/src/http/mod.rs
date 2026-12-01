@@ -4,6 +4,7 @@ pub mod auth;
 pub(crate) mod console;
 pub mod dashboard;
 pub(crate) mod execution_runtimes;
+pub mod job_groups;
 pub mod jobs;
 mod openapi;
 pub mod runs;
@@ -91,6 +92,14 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
     Router::new()
         .route("/dashboard/summary", get(dashboard::summary))
         .route("/jobs", get(jobs::list).post(jobs::create))
+        .route(
+            "/job-groups",
+            get(job_groups::list).post(job_groups::create),
+        )
+        .route(
+            "/job-groups/{id}",
+            patch(job_groups::update).delete(job_groups::remove),
+        )
         .route("/execution-runtimes", get(execution_runtimes::options))
         .route("/webhooks", get(webhook_settings::options))
         .route(

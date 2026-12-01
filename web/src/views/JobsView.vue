@@ -1,20 +1,25 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">任务管理</h1>
-      <div class="page-subtitle">定义调度规则与执行命令，任务由在线节点认领执行</div>
+      <h1 class="page-title">{{ isResidentView ? '常驻任务' : '定时任务' }}</h1>
+      <div class="page-subtitle">
+        {{ isResidentView
+          ? '常驻任务由节点持续运行，异常退出自动退避重启；停用任务会停止进程'
+          : '定义调度规则与执行命令，任务由在线节点认领执行' }}
+      </div>
     </div>
     <div class="d-flex flex-wrap align-center ga-2">
-      <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">
-        新建任务
+      <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-folder-cog-outline"
+        @click="groupManagerOpen = true">
+        分组管理
+      </v-btn>
+      <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate(isResidentView)">
+        {{ isResidentView ? '新建常驻任务' : '新建任务' }}
       </v-btn>
     </div>
   </div>
 
-  <v-tabs class="mb-4" color="primary" aria-label="任务类型">
-    <v-tab to="/jobs">任务管理</v-tab>
-    <v-tab to="/workflows">工作流管理</v-tab>
-  </v-tabs>
+  <JobNavTabs />
 
   <v-alert
     v-if="error"
@@ -36,7 +41,11 @@
         density="compact" variant="outlined" hide-details class="job-list-filter" />
       <v-select v-model="filterLabel" :items="labelOptions" label="标签任务" placeholder="全部标签" clearable
         density="compact" variant="outlined" hide-details class="job-list-filter" />
-      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">显示 {{ filteredJobs.length }} / {{ jobs.length }} 个任务</span>
+      <v-select v-if="groups.length" v-model="filterGroup" :items="groupFilterOptions" label="分组" placeholder="全部分组" clearable
+        density="compact" variant="outlined" hide-details class="job-list-filter" />
+      <v-switch v-if="groups.length" v-model="groupByGroup" color="primary" label="按分组显示" density="compact" hide-details
+        class="job-group-switch" />
+      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">显示 {{ filteredJobs.length }} / {{ tabJobs.length }} 个任务</span>
       <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">清除筛选</v-btn>
     </v-card-text>
     <ResponsiveTable label="任务列表">
@@ -50,8 +59,23 @@
           <th class="text-right">操作</th>
         </tr>
       </thead>
-      <tbody role="rowgroup">
-        <tr v-for="job in filteredJobs" :key="job.id" role="row">
+      <tbody v-for="section in displaySections" :key="section.key" role="rowgroup">
+        <tr v-if="showGroupHeaders" class="job-group-row" role="row">
+          <td colspan="6" role="cell">
+            <button
+              type="button"
+              class="job-group-toggle"
+              :aria-expanded="!collapsedGroups.has(section.key)"
+              @click="toggleGroup(section.key)"
+            >
+              <v-icon :icon="collapsedGroups.has(section.key) ? 'mdi-chevron-right' : 'mdi-chevron-down'" size="small" />
+              <v-icon icon="mdi-folder-outline" size="small" />
+              <span class="font-weight-medium">{{ section.name }}</span>
+              <v-chip size="x-small" variant="tonal">{{ section.count }}</v-chip>
+            </button>
+          </td>
+        </tr>
+        <tr v-for="job in section.jobs" :key="job.id" role="row">
           <td role="cell" class="job-name-cell">
             <router-link
               :to="`/jobs/${job.id}`"
@@ -65,6 +89,9 @@
             <div v-if="job.description" class="text-caption text-medium-emphasis">
               {{ job.description }}
             </div>
+            <v-chip v-if="job.groupName && !showGroupHeaders" size="x-small" variant="tonal" color="primary" class="mt-1 mr-1">
+              {{ job.groupName }}
+            </v-chip>
             <v-chip v-if="filterAgent" size="x-small" variant="tonal" class="mt-1">
               {{ job.agentIds.length ? '指定节点' : Object.keys(job.labels).length ? '按标签匹配' : '不限节点' }}
             </v-chip>
@@ -98,7 +125,7 @@
             <span v-else>已暂停</span>
           </td>
           <td role="cell" data-label="并发 / 超时" class="text-medium-emphasis">
-            {{ job.maxConcurrency }} / {{ job.timeoutSecs }}s
+            {{ job.maxConcurrency }} / {{ job.resident ? '不限时' : `${job.timeoutSecs}s` }}
           </td>
           <td role="cell" class="text-right">
             <v-tooltip text="查看任务计划" location="top">
@@ -154,14 +181,25 @@
             </v-tooltip>
           </td>
         </tr>
-        <tr v-if="!loading && filteredJobs.length === 0" role="row">
+      </tbody>
+      <tbody v-if="!loading && filteredJobs.length === 0" role="rowgroup">
+        <tr role="row">
           <td colspan="6" role="cell">
             <div class="empty-hint">
-              <v-icon icon="mdi-calendar-plus" size="40" class="mb-3" />
-              <div class="text-subtitle-1 mb-1">{{ filtersActive ? '没有匹配当前筛选的任务' : '还没有任务' }}</div>
-              <div v-if="canWriteWorkspace && !filtersActive" class="mb-4">创建第一个任务，让调度器替你跑起来。</div>
-              <v-btn v-if="canWriteWorkspace && !filtersActive" color="primary" prepend-icon="mdi-plus" @click="openCreate">
-                新建任务
+              <v-icon :icon="isResidentView ? 'mdi-restart' : 'mdi-calendar-plus'" size="40" class="mb-3" />
+              <div class="text-subtitle-1 mb-1">
+                {{ filtersActive
+                  ? '没有匹配当前筛选的任务'
+                  : isResidentView ? '还没有常驻任务' : '还没有任务' }}
+              </div>
+              <div v-if="canWriteWorkspace && !filtersActive" class="mb-4">
+                {{ isResidentView
+                  ? '常驻任务由 Agent 持续运行，异常退出自动退避重启；禁用任务会停止进程。'
+                  : '创建第一个任务，让调度器替你跑起来。' }}
+              </div>
+              <v-btn v-if="canWriteWorkspace && !filtersActive" color="primary" prepend-icon="mdi-plus"
+                @click="openCreate(isResidentView)">
+                {{ isResidentView ? '新建常驻任务' : '新建任务' }}
               </v-btn>
             </div>
           </td>
@@ -170,7 +208,8 @@
     </ResponsiveTable>
   </v-card>
 
-  <JobFormDialog v-model="formOpen" :job="editingJob" @saved="handleSaved" />
+  <JobFormDialog v-model="formOpen" :job="editingJob" :preset-resident="presetResident" @saved="handleSaved" />
+  <JobGroupManagerDialog v-model="groupManagerOpen" @changed="load" />
 
   <v-dialog v-model="previewOpen" max-width="520" aria-labelledby="schedule-preview-title">
     <v-card>
@@ -246,21 +285,38 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
-import { agentsApi, jobsApi } from '@/api'
+import { agentsApi, jobGroupsApi, jobsApi } from '@/api'
 import { canWriteWorkspace } from '@/api/auth'
 import JobFormDialog from '@/components/JobFormDialog.vue'
+import JobGroupManagerDialog from '@/components/JobGroupManagerDialog.vue'
+import JobNavTabs from '@/components/JobNavTabs.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
-import type { AgentOverview, JobSchedulePreview, JobView } from '@/types'
+import type { AgentOverview, JobGroupView, JobSchedulePreview, JobView } from '@/types'
 import { formatDateTime, formatRelative, scheduleLabel, scheduleText, scriptLabel } from '@/utils/format'
 
+const route = useRoute()
+const router = useRouter()
+
 const jobs = ref<JobView[]>([])
+/// 常驻任务现在是独立页面（`/daemons`），列表逻辑与普通任务共用。
+const isResidentView = computed(() => route.name === 'daemons')
 const loading = ref(false)
 const error = ref<string | null>(null)
 const pendingId = ref<string | null>(null)
 const filterAgent = ref<string | null>(null)
 const search = ref('')
 const filterLabel = ref<string | null>(null)
+const groups = ref<JobGroupView[]>([])
+const filterGroup = ref<string | null>(null)
+const groupByGroup = ref(true)
+const collapsedGroups = ref(new Set<string>())
+const groupManagerOpen = ref(false)
+const groupFilterOptions = computed(() => [
+  { title: '未分组', value: 'none' },
+  ...groups.value.map((group) => ({ title: group.name, value: group.id })),
+])
 const agents = ref<AgentOverview[]>([])
 const agentOptions = computed(() => [
   { title: '全部节点', value: '' },
@@ -279,24 +335,97 @@ const labelOptions = computed(() => {
     ...Array.from(labels.values()).sort((left, right) => left.title.localeCompare(right.title, 'zh-CN')),
   ]
 })
-const filtersActive = computed(() => Boolean(filterAgent.value || search.value?.trim() || filterLabel.value))
+const filtersActive = computed(() => Boolean(filterAgent.value || search.value?.trim() || filterLabel.value || filterGroup.value))
+/// 定时任务与常驻任务共享同一份列表，只按归类切分展示。
+const scheduledJobs = computed(() => jobs.value.filter((job) => !job.resident))
+const residentJobs = computed(() => jobs.value.filter((job) => job.resident))
+const tabJobs = computed(() => (isResidentView.value ? residentJobs.value : scheduledJobs.value))
 const filteredJobs = computed(() => {
   const query = search.value?.trim().toLocaleLowerCase() ?? ''
-  return jobs.value.filter((job) => {
+  return tabJobs.value.filter((job) => {
+    if (filterGroup.value === 'none' && job.groupId) return false
+    if (filterGroup.value && filterGroup.value !== 'none' && job.groupId !== filterGroup.value) return false
     if (filterLabel.value === 'none' && Object.keys(job.labels).length > 0) return false
     if (filterLabel.value && filterLabel.value !== 'none') {
       const [key, value] = JSON.parse(filterLabel.value) as [string, string]
       if (job.labels[key] !== value) return false
     }
     if (!query) return true
-    return [job.name, job.description, job.scriptPath, job.command, job.id]
+    return [job.name, job.description, job.scriptPath, job.command, job.groupName, job.id]
       .some((value) => value?.toLocaleLowerCase().includes(query))
   })
+})
+
+interface JobSection {
+  key: string
+  name: string
+  count: number
+  jobs: JobView[]
+}
+
+/// Groups keep their server-defined order; ungrouped jobs always come last.
+const groupSections = computed<JobSection[]>(() => {
+  const sections = groups.value.map<JobSection>((group) => ({
+    key: group.id,
+    name: group.name,
+    count: 0,
+    jobs: [],
+  }))
+  const byId = new Map(sections.map((section) => [section.key, section]))
+  const ungrouped: JobSection = { key: 'none', name: '未分组', count: 0, jobs: [] }
+  for (const job of filteredJobs.value) {
+    const target = (job.groupId && byId.get(job.groupId)) || ungrouped
+    target.jobs.push(job)
+  }
+  for (const section of sections) section.count = section.jobs.length
+  ungrouped.count = ungrouped.jobs.length
+  const visible = sections.filter((section) => section.count > 0)
+  if (ungrouped.count > 0) visible.push(ungrouped)
+  return visible
+})
+
+const displaySections = computed<JobSection[]>(() => {
+  if (!groupByGroup.value) {
+    return [{
+      key: 'all',
+      name: '',
+      count: filteredJobs.value.length,
+      jobs: filteredJobs.value,
+    }]
+  }
+  return groupSections.value.map((section) => (
+    collapsedGroups.value.has(section.key) ? { ...section, jobs: [] } : section
+  ))
+})
+
+/// Without any named group the single "未分组" heading is only noise.
+const showGroupHeaders = computed(() => (
+  groupByGroup.value
+  && (groupSections.value.length > 1 || groupSections.value[0]?.key !== 'none')
+))
+
+function toggleGroup(key: string) {
+  const next = new Set(collapsedGroups.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  collapsedGroups.value = next
+}
+
+// Deleting a group must not leave the list filtered on a missing id.
+watch(groups, (list) => {
+  if (
+    filterGroup.value
+    && filterGroup.value !== 'none'
+    && !list.some((group) => group.id === filterGroup.value)
+  ) {
+    filterGroup.value = null
+  }
 })
 let listRequest = 0
 
 const formOpen = ref(false)
 const editingJob = ref<JobView | null>(null)
+const presetResident = ref(false)
 
 const previewTarget = ref<JobView | null>(null)
 const preview = ref<JobSchedulePreview | null>(null)
@@ -352,8 +481,15 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    const result = await jobsApi.list(filterAgent.value || undefined)
-    if (request === listRequest) jobs.value = result
+    const [result, groupList] = await Promise.all([
+      jobsApi.list(filterAgent.value || undefined),
+      // Grouping is decorative; a failed group fetch must not hide the job list.
+      jobGroupsApi.list().catch(() => [] as JobGroupView[]),
+    ])
+    if (request === listRequest) {
+      jobs.value = result
+      groups.value = groupList
+    }
   } catch (err) {
     if (request === listRequest) error.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -371,22 +507,28 @@ function resetFilters() {
   search.value = ''
   filterLabel.value = null
   filterAgent.value = null
+  filterGroup.value = null
 }
 
-function openCreate() {
+function openCreate(resident = false) {
   editingJob.value = null
+  presetResident.value = resident
   formOpen.value = true
 }
 
 function openEdit(job: JobView) {
   editingJob.value = job
+  presetResident.value = false
   formOpen.value = true
 }
 
-async function handleSaved() {
+async function handleSaved(job: JobView) {
   deleteTarget.value = null
+  // 常驻与定时任务分属不同页面；任务类型变化后跟随跳转，避免保存完就从当前列表消失。
+  const switched = job.resident !== isResidentView.value
+  if (switched) await router.replace(job.resident ? '/daemons' : '/jobs')
   await load()
-  notify('任务已保存')
+  notify(switched ? `任务已保存，已切换到${job.resident ? '常驻任务' : '定时任务'}` : '任务已保存')
 }
 
 async function trigger(job: JobView) {
@@ -456,6 +598,34 @@ onMounted(async () => {
 
 .job-name-cell {
   max-width: 420px;
+}
+
+.job-group-switch {
+  flex: 0 0 auto;
+}
+
+.job-group-row > td {
+  background: rgba(var(--v-theme-primary), 0.05);
+  padding-top: 14px;
+  padding-bottom: 6px;
+}
+
+.job-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.job-group-toggle:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
 }
 
 @media (max-width: 959.98px) {

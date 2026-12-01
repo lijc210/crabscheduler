@@ -67,6 +67,27 @@
                 <v-col cols="12" sm="6">
                   <v-text-field v-model.number="step.maxConcurrency" type="number" min="1" label="最大并发数" />
                 </v-col>
+                <v-col cols="12">
+                  <v-switch :model-value="!!step.retryPolicy" color="primary" density="compact" hide-details
+                    label="失败自动重试" @update:model-value="setStepRetry(step, $event)" />
+                  <div class="text-caption text-medium-emphasis">
+                    失败或超时后重新执行本步骤；重试未成功前，后续步骤保持等待。
+                  </div>
+                </v-col>
+                <template v-if="step.retryPolicy">
+                  <v-col cols="12" sm="4">
+                    <v-text-field v-model.number="step.retryPolicy.maxAttempts" type="number" min="2" max="10"
+                      label="最多尝试次数（含首次）" hide-details="auto" />
+                  </v-col>
+                  <v-col cols="12" sm="4">
+                    <v-text-field v-model.number="step.retryPolicy.delaySecs" type="number" min="0" max="86400"
+                      label="重试间隔（秒）" hide-details="auto" />
+                  </v-col>
+                  <v-col cols="12" sm="4">
+                    <v-select v-model="step.retryPolicy.backoff" :items="retryBackoffOptions" label="退避方式"
+                      hide-details="auto" />
+                  </v-col>
+                </template>
                 <v-col cols="12" sm="6">
                   <v-select v-model="step.executionMode" :items="executionOptions" label="执行方式"
                     hint="每个步骤只执行一次；不能选择全部节点执行。" persistent-hint />
@@ -212,12 +233,23 @@ const notificationOptions: Array<{ title: string; value: NotificationEvent }> = 
   { title: '执行成功', value: 'succeeded' },
   { title: '执行失败（含超时）', value: 'failed' },
 ]
+const retryBackoffOptions = [
+  { title: '固定间隔', value: 'fixed' },
+  { title: '指数退避', value: 'exponential' },
+]
+
+function setStepRetry(step: EditableStep, enabled: boolean | null) {
+  step.retryPolicy = enabled
+    ? { maxAttempts: 3, delaySecs: 30, backoff: 'fixed' }
+    : null
+}
 
 function blankStep(): EditableStep {
   return {
     id: crypto.randomUUID(), name: '', description: '', command: '', scriptPath: null, workingDir: null,
     executionMode: 'random_one', maxConcurrency: 1, timeoutSecs: 300, labels: {},
     execution: { runtimeId: null, args: [], env: {} },
+    retryPolicy: null,
   }
 }
 
@@ -368,6 +400,7 @@ watch(() => props.modelValue, async (visible) => {
   notification.value = workflow?.notification ? { ...workflow.notification, events: [...workflow.notification.events] } : null
   steps.value = (workflow?.steps ?? []).map((step) => ({
     ...step,
+    retryPolicy: step.retryPolicy ?? null,
     execution: step.execution ? { ...step.execution, env: { ...step.execution.env }, args: [...step.execution.args] }
       : { runtimeId: null, args: [], env: {} },
   }))
@@ -394,6 +427,15 @@ async function submit() {
       const env = parseEnv(stepEnv.value[index] ?? '')
       if (!step.name.trim()) throw new Error(`请填写第 ${index + 1} 步的名称。`)
       if (!step.scriptPath && !step.command.trim()) throw new Error(`第 ${index + 1} 步需要选择脚本。`)
+      if (step.retryPolicy) {
+        const { maxAttempts, delaySecs } = step.retryPolicy
+        if (!Number.isInteger(maxAttempts) || maxAttempts < 2 || maxAttempts > 10) {
+          throw new Error(`第 ${index + 1} 步的最多尝试次数必须是 2–10 的整数。`)
+        }
+        if (!Number.isInteger(delaySecs) || delaySecs < 0 || delaySecs > 86400) {
+          throw new Error(`第 ${index + 1} 步的重试间隔必须是 0–86400 秒的整数。`)
+        }
+      }
       return {
         ...step,
         name: step.name.trim(),

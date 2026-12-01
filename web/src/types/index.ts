@@ -24,6 +24,14 @@ export interface ExecutionRuntime extends ExecutionRuntimeOption {
 }
 
 export type NotificationEvent = 'started' | 'succeeded' | 'failed'
+export type RetryBackoff = 'fixed' | 'exponential'
+
+export interface JobRetryPolicy {
+  /** Total attempts including the first one. */
+  maxAttempts: number
+  delaySecs: number
+  backoff: RetryBackoff
+}
 
 export interface JobNotification {
   webhookId: string
@@ -52,6 +60,7 @@ export interface Job {
   command: string
   execution?: JobExecution | null
   notification?: JobNotification | null
+  groupId?: string | null
   scriptPath?: string | null
   workingDir: string | null
   agentIds: string[]
@@ -60,6 +69,7 @@ export interface Job {
   scheduleExpr: string
   enabled: boolean
   resident: boolean
+  retryPolicy?: JobRetryPolicy | null
   maxConcurrency: number
   timeoutSecs: number
   labels: Labels
@@ -68,7 +78,20 @@ export interface Job {
 }
 
 export interface JobView extends Job {
+  groupName?: string | null
   nextRunAt?: string | null
+}
+
+export interface JobGroup {
+  id: string
+  name: string
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface JobGroupView extends JobGroup {
+  jobCount: number
 }
 
 export interface Workflow {
@@ -96,6 +119,7 @@ export interface WorkflowStep {
   timeoutSecs: number
   labels: Labels
   execution: JobExecution | null
+  retryPolicy?: JobRetryPolicy | null
 }
 
 export interface WorkflowView extends Workflow {
@@ -155,6 +179,7 @@ export interface JobRun {
   error: string | null
   durationMs: number | null
   queuedAt: string
+  retryAt?: string | null
   startedAt: string | null
   finishedAt: string | null
   leaseExpiresAt: string | null
@@ -346,6 +371,8 @@ export interface CreateJobInput {
   command: string
   execution?: JobExecution | null
   notification?: JobNotification | null
+  groupId?: string | null
+  groupName?: string | null
   scriptPath?: string | null
   workingDir?: string | null
   agentIds?: string[]
@@ -354,6 +381,7 @@ export interface CreateJobInput {
   scheduleExpr: string
   enabled?: boolean
   resident?: boolean
+  retryPolicy?: JobRetryPolicy | null
   maxConcurrency?: number
   timeoutSecs?: number
   labels?: Labels

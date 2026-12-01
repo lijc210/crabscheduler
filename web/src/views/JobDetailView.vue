@@ -1,6 +1,6 @@
 <template>
   <div class="d-flex align-center ga-2 mb-3">
-    <v-btn prepend-icon="mdi-arrow-left" variant="text" size="small" to="/jobs">返回任务列表</v-btn>
+    <v-btn prepend-icon="mdi-arrow-left" variant="text" size="small" :to="listPath">返回任务列表</v-btn>
   </div>
 
   <v-alert
@@ -29,6 +29,16 @@
           </v-chip>
           <v-chip size="small" variant="tonal" color="secondary" label>
             {{ job.resident ? '常驻任务' : scheduleLabel(job.scheduleKind) }}
+          </v-chip>
+          <v-chip
+            v-if="job.groupName"
+            size="small"
+            variant="tonal"
+            color="primary"
+            label
+            prepend-icon="mdi-folder-outline"
+          >
+            {{ job.groupName }}
           </v-chip>
         </div>
         <div class="page-subtitle">{{ job.description || '暂无描述' }}</div>
@@ -93,6 +103,10 @@
             <span class="section-title">调度信息</span>
           </v-card-title>
           <v-card-text class="px-5">
+            <div class="info-row">
+              <span class="info-label">分组</span>
+              <span>{{ job.groupName || '未分组' }}</span>
+            </div>
             <div v-if="!job.resident" class="info-row">
               <span class="info-label">调度表达式</span>
               <span class="mono">{{ job.scheduleExpr || '—' }}</span>
@@ -301,6 +315,8 @@ const router = useRouter()
 const jobId = computed(() => String(route.params.id ?? ''))
 
 const job = ref<JobView | null>(null)
+/// 常驻任务有独立列表页，返回与删除后的跳转都跟随任务类型。
+const listPath = computed(() => (job.value?.resident ? '/daemons' : '/jobs'))
 const agentNames = ref(new Map<string, string>())
 const runs = ref<JobRun[]>([])
 const totalRuns = ref(0)
@@ -404,7 +420,7 @@ async function confirmDelete() {
   deleting.value = true
   try {
     await jobsApi.remove(jobId.value, purgeOnDelete.value)
-    await router.push('/jobs')
+    await router.push(listPath.value)
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
     deleting.value = false

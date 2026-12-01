@@ -27,7 +27,13 @@ const router = createRouter({
           path: 'jobs',
           name: 'jobs',
           component: () => import('@/views/JobsView.vue'),
-          meta: { title: '任务管理' },
+          meta: { title: '定时任务' },
+        },
+        {
+          path: 'daemons',
+          name: 'daemons',
+          component: () => import('@/views/JobsView.vue'),
+          meta: { title: '常驻任务' },
         },
         {
           path: 'jobs/:id',
@@ -39,7 +45,7 @@ const router = createRouter({
           path: 'workflows',
           name: 'workflows',
           component: () => import('@/views/WorkflowsView.vue'),
-          meta: { title: '工作流管理' },
+          meta: { title: '工作流任务' },
         },
         {
           path: 'scripts',

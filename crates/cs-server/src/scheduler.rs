@@ -269,6 +269,11 @@ async fn tick(
     states.retain(|id, _| alive.contains(id));
     *state.planned_runs.write().await = planned_runs;
 
+    // A delayed retry becomes leaseable without a new run being inserted.
+    if state.store.release_due_retries(now).await? {
+        state.queue_notify.notify_waiters();
+    }
+
     let workflows = state.store.list_schedulable_workflows().await?;
     let mut active_workflows = HashSet::with_capacity(workflows.len());
     for workflow in workflows {

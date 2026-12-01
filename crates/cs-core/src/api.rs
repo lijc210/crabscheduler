@@ -3,7 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::model::{
-    Job, JobExecution, JobExecutionMode, Labels, RunStatus, ScheduleKind, WorkflowStep,
+    Job, JobExecution, JobExecutionMode, JobRetryPolicy, Labels, RunStatus, ScheduleKind,
+    WorkflowStep,
 };
 use crate::release::GitVersion;
 
@@ -72,6 +73,9 @@ impl<T> Page<T> {
 pub struct JobView {
     #[serde(flatten)]
     pub job: Job,
+    /// Resolved group name, filled by the store via a join.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<DateTime<Utc>>,
 }
@@ -88,6 +92,10 @@ pub struct CreateJobRequest {
     pub command: String,
     pub execution: Option<crate::model::JobExecution>,
     pub notification: Option<crate::model::JobNotification>,
+    /// Existing group to join; takes precedence over `groupName`.
+    pub group_id: Option<Uuid>,
+    /// Group name to join or create. An empty string leaves the job ungrouped.
+    pub group_name: Option<String>,
     pub script_path: Option<String>,
     pub working_dir: Option<String>,
     /// Candidate agents; an empty list allows any matching node.
@@ -101,6 +109,7 @@ pub struct CreateJobRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub resident: bool,
+    pub retry_policy: Option<JobRetryPolicy>,
     pub max_concurrency: Option<i64>,
     pub timeout_secs: Option<i64>,
     #[serde(default)]
@@ -117,6 +126,11 @@ pub struct UpdateJobRequest {
     pub execution: Option<Option<crate::model::JobExecution>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub notification: Option<Option<crate::model::JobNotification>>,
+    /// Omit to keep the current group; pass `null` to leave the job ungrouped.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub group_id: Option<Option<Uuid>>,
+    /// Group name to join or create; an empty string leaves the job ungrouped.
+    pub group_name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub script_path: Option<Option<String>>,
     /// An empty string clears the working directory.
@@ -131,9 +145,34 @@ pub struct UpdateJobRequest {
     pub schedule_expr: Option<String>,
     pub enabled: Option<bool>,
     pub resident: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub retry_policy: Option<Option<JobRetryPolicy>>,
     pub max_concurrency: Option<i64>,
     pub timeout_secs: Option<i64>,
     pub labels: Option<Labels>,
+}
+
+/// A group plus the number of visible jobs it contains.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobGroupView {
+    #[serde(flatten)]
+    pub group: crate::model::JobGroup,
+    pub job_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateJobGroupRequest {
+    pub name: String,
+    pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateJobGroupRequest {
+    pub name: Option<String>,
+    pub sort_order: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -190,6 +229,8 @@ pub struct SaveWorkflowStepRequest {
     pub labels: Labels,
     #[serde(default)]
     pub execution: Option<JobExecution>,
+    #[serde(default)]
+    pub retry_policy: Option<JobRetryPolicy>,
 }
 
 impl SaveWorkflowStepRequest {
@@ -206,6 +247,7 @@ impl SaveWorkflowStepRequest {
             timeout_secs: self.timeout_secs,
             labels: self.labels,
             execution: self.execution,
+            retry_policy: self.retry_policy,
         }
     }
 }

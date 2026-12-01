@@ -71,11 +71,20 @@ Agent，重复/越权回传会得到 409。
 
 ```mermaid
 erDiagram
+    JOB_GROUPS ||--o{ JOBS : "id = group_id"
     JOBS ||--o{ JOB_RUNS : "id = job_id"
+    JOB_GROUPS {
+        text id PK
+        text name
+        int sort_order
+        text created_at
+        text updated_at
+    }
     JOBS {
         text id PK
         text name
         text command
+        text group_id FK
         text schedule_kind
         text schedule_expr
         int enabled
@@ -111,6 +120,8 @@ erDiagram
 
 - 时间统一存 RFC3339 UTC 字符串，可直接按字典序比较，便于租约/心跳查询；
 - `labels` 存 JSON 文本，骨架阶段避免引入额外表；需要按标签查询时可扩展为关联表；
+- `job_groups` 与 `jobs.group_id` 组成单级分组：名称在空间内不区分 ASCII 大小写唯一，
+  `NULL` 表示未分组；分组可改名而不触动任务，删除时按 `?ungroup` 把任务移回未分组；
 - 删除任务会级联删除运行记录（启用 SQLite `foreign_keys`）；
 - 迁移使用 `sqlx::migrate!` 内嵌，新增变更请追加新的迁移文件，不要修改已发布文件。
 

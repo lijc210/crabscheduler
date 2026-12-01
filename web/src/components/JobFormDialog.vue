@@ -6,7 +6,7 @@
           :icon="isEditing ? 'mdi-pencil-outline' : 'mdi-plus-circle-outline'"
           color="primary"
         />
-        <span id="job-form-title">{{ isEditing ? '编辑任务' : '新建任务' }}</span>
+        <span id="job-form-title">{{ isEditing ? '编辑任务' : (form.resident ? '新建常驻任务' : '新建任务') }}</span>
       </v-card-title>
 
       <v-card-text class="px-4 px-sm-6 break-anywhere">
@@ -34,6 +34,11 @@
               </v-col>
               <v-col cols="12">
                 <v-text-field v-model="form.description" label="描述（可选）" hide-details="auto" />
+              </v-col>
+              <v-col cols="12">
+                <v-combobox v-model="form.groupName" :items="groupOptions" :loading="groupsLoading"
+                  label="分组（可选）" hint="输入名称可新建分组；清空表示不分组"
+                  persistent-hint clearable no-data-text="输入名称即可新建分组" />
               </v-col>
               <v-col cols="12">
                 <v-switch v-model="form.resident" color="primary" label="常驻任务" density="compact" hide-details />
@@ -76,6 +81,28 @@
               <v-col v-if="!form.resident" cols="6">
                 <v-text-field v-model="form.timeoutSecs" type="number" min="1" label="超时（秒）" hide-details="auto" />
               </v-col>
+              <v-col v-if="!form.resident" cols="12">
+                <v-divider class="my-2" />
+                <v-switch v-model="form.retryEnabled" color="primary" density="compact" hide-details
+                  label="失败自动重试" />
+                <div class="text-caption text-medium-emphasis">
+                  失败或超时后由服务端重新排队；已取消的运行不会重试。常驻任务由 Agent 自动重启。
+                </div>
+              </v-col>
+              <template v-if="!form.resident && form.retryEnabled">
+                <v-col cols="12" sm="4">
+                  <v-text-field v-model="form.retryMaxAttempts" type="number" min="2" max="10"
+                    label="最多尝试次数（含首次）" hide-details="auto" />
+                </v-col>
+                <v-col cols="12" sm="4">
+                  <v-text-field v-model="form.retryDelaySecs" type="number" min="0" max="86400"
+                    label="重试间隔（秒）" hide-details="auto" />
+                </v-col>
+                <v-col cols="12" sm="4">
+                  <v-select v-model="form.retryBackoff" :items="retryBackoffOptions" label="退避方式"
+                    hide-details="auto" />
+                </v-col>
+              </template>
               <v-col cols="12">
                 <v-switch v-model="form.enabled" color="primary" label="启用任务" density="compact" hide-details />
               </v-col>
@@ -188,12 +215,12 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 
-import { agentsApi, jobsApi, scriptsApi } from '@/api'
+import { agentsApi, jobGroupsApi, jobsApi, scriptsApi } from '@/api'
 import { executionRuntimesApi } from '@/api/executionRuntimes'
 import { settingsApi } from '@/api/settings'
 import { webhooksApi } from '@/api/webhooks'
 import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
-import type { Agent, ExecutionRuntimeOption, GitVersion, JobExecution, JobExecutionMode, JobView, NotificationEvent, ScheduleKind, ScriptSummary, WebhookOption } from '@/types'
+import type { Agent, ExecutionRuntimeOption, GitVersion, JobExecution, JobExecutionMode, JobGroupView, JobRetryPolicy, JobView, NotificationEvent, RetryBackoff, ScheduleKind, ScriptSummary, WebhookOption } from '@/types'
 import { formatArgs, formatEnv, parseArgs, parseEnv } from '@/utils/executionOptions'
 
 const { xs } = useDisplay()
@@ -201,16 +228,19 @@ const { xs } = useDisplay()
 const props = defineProps<{
   modelValue: boolean
   job: JobView | null
+  /// Pre-selects 常驻任务 when creating; ignored while editing.
+  presetResident?: boolean
 }>()
 
 const emit = defineEmits<{
   (event: 'update:modelValue', value: boolean): void
-  (event: 'saved'): void
+  (event: 'saved', job: JobView): void
 }>()
 
 interface JobFormState {
   name: string
   description: string
+  groupName: string | null
   workingDir: string
   agentIds: string[]
   labelIds: string[]
@@ -222,6 +252,10 @@ interface JobFormState {
   intervalExpr: string
   maxConcurrency: string
   timeoutSecs: string
+  retryEnabled: boolean
+  retryMaxAttempts: string
+  retryDelaySecs: string
+  retryBackoff: RetryBackoff
   enabled: boolean
 }
 
@@ -239,6 +273,7 @@ function emptyForm(): JobFormState {
   return {
     name: '',
     description: '',
+    groupName: '',
     workingDir: '',
     agentIds: [],
     labelIds: [],
@@ -250,6 +285,10 @@ function emptyForm(): JobFormState {
     intervalExpr: '5m',
     maxConcurrency: '1',
     timeoutSecs: '300',
+    retryEnabled: false,
+    retryMaxAttempts: '3',
+    retryDelaySecs: '30',
+    retryBackoff: 'fixed',
     enabled: true,
   }
 }
@@ -264,6 +303,21 @@ const error = ref<string | null>(null)
 const legacyCronExpr = ref('')
 
 const isEditing = computed(() => props.job !== null)
+
+const groups = ref<JobGroupView[]>([])
+const groupsLoading = ref(false)
+const groupOptions = computed(() => groups.value.map((group) => group.name))
+
+async function loadGroups() {
+  groupsLoading.value = true
+  try {
+    groups.value = await jobGroupsApi.list()
+  } catch {
+    groups.value = []
+  } finally {
+    groupsLoading.value = false
+  }
+}
 
 const scripts = ref<ScriptSummary[]>([])
 const scriptsDir = ref('')
@@ -466,6 +520,10 @@ const scheduleOptions = computed(() => {
   }
   return options
 })
+const retryBackoffOptions = [
+  { title: '固定间隔', value: 'fixed' },
+  { title: '指数退避', value: 'exponential' },
+]
 
 watch(
   () => props.modelValue,
@@ -487,6 +545,7 @@ watch(
     legacyCommand.value = job?.command ?? ''
     legacyCronExpr.value = ''
     const defaults = emptyForm()
+    if (!job && props.presetResident) defaults.resident = true
     if (job?.scheduleKind === 'cron') {
       const parts = job.scheduleExpr.trim().split(/\s+/)
       if (parts.length === 5) defaults.cronParts = ['0', ...parts]
@@ -502,6 +561,7 @@ watch(
         ? {
             name: job.name,
             description: job.description,
+            groupName: job.groupName ?? '',
             workingDir: job.workingDir ?? '',
             agentIds: [...job.agentIds],
             labelIds: Object.entries(job.labels).map(pair => JSON.stringify(pair)),
@@ -511,6 +571,10 @@ watch(
             resident: job.resident,
             maxConcurrency: String(job.maxConcurrency),
             timeoutSecs: String(job.timeoutSecs),
+            retryEnabled: Boolean(job.retryPolicy),
+            retryMaxAttempts: String(job.retryPolicy?.maxAttempts ?? 3),
+            retryDelaySecs: String(job.retryPolicy?.delaySecs ?? 30),
+            retryBackoff: job.retryPolicy?.backoff ?? 'fixed',
             enabled: job.enabled,
           }
         : {},
@@ -519,6 +583,7 @@ watch(
     void loadAgents()
     void loadRuntimes()
     void loadWebhooks(job)
+    void loadGroups()
   },
   { immediate: true },
 )
@@ -595,6 +660,21 @@ async function submit() {
     return
   }
 
+  let retryPolicy: JobRetryPolicy | null = null
+  if (!form.resident && form.retryEnabled) {
+    const maxAttempts = Number(form.retryMaxAttempts)
+    const delaySecs = Number(form.retryDelaySecs)
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 2 || maxAttempts > 10) {
+      error.value = '最多尝试次数必须是 2–10 的整数'
+      return
+    }
+    if (!Number.isInteger(delaySecs) || delaySecs < 0 || delaySecs > 86400) {
+      error.value = '重试间隔必须是 0–86400 秒的整数'
+      return
+    }
+    retryPolicy = { maxAttempts, delaySecs, backoff: form.retryBackoff }
+  }
+
   let scheduleExpr = ''
   if (!form.resident && form.scheduleKind === 'cron') {
     const parts = form.cronParts.map((part) => part.trim())
@@ -623,6 +703,7 @@ async function submit() {
     execution,
     notification: webhooksError.value || webhooksLoading.value ? undefined : webhookId.value
       ? { webhookId: webhookId.value, events: notificationEvents.value } : null,
+    groupName: (form.groupName ?? '').trim(),
     scriptPath,
     workingDir: managedScript.value ? '' : form.workingDir.trim(),
     agentIds,
@@ -631,6 +712,7 @@ async function submit() {
     scheduleExpr: form.resident ? '' : scheduleExpr,
     resident: form.resident,
     enabled: form.enabled,
+    retryPolicy,
     maxConcurrency,
     timeoutSecs,
     labels: Object.fromEntries(labelPairs),
@@ -638,12 +720,10 @@ async function submit() {
 
   saving.value = true
   try {
-    if (props.job) {
-      await jobsApi.update(props.job.id, payload)
-    } else {
-      await jobsApi.create(payload)
-    }
-    emit('saved')
+    const saved = props.job
+      ? await jobsApi.update(props.job.id, payload)
+      : await jobsApi.create(payload)
+    emit('saved', saved)
     open.value = false
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)

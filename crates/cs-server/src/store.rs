@@ -7,13 +7,14 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use cs_core::api::{
     AgentHeartbeatPolicy, AgentLocalScriptRelease, AgentOverview, AgentRegisterRequest,
     AgentReleaseStatus, AgentScriptRelease, DashboardSlowTask, DashboardSummary, ExecutionRuntime,
-    LogCapturePolicy, Page, RetentionPolicy, RuntimeSettings, ScriptChange, ScriptChangeKind,
-    ScriptFilters, TaskAssignment, TaskResultRequest, DEFAULT_RETENTION_POLICY,
+    JobGroupView, LogCapturePolicy, Page, RetentionPolicy, RuntimeSettings, ScriptChange,
+    ScriptChangeKind, ScriptFilters, TaskAssignment, TaskResultRequest, DEFAULT_RETENTION_POLICY,
     MAX_TASK_TIMEOUT_SECS,
 };
 use cs_core::model::{
-    Agent, AgentStatus, Job, JobExecutionMode, JobRun, Labels, RunStatus, ScheduleKind,
-    TriggerKind, Workflow, WorkflowRun, WorkflowRunStatus, WorkflowRunStep, WorkflowStep,
+    Agent, AgentStatus, Job, JobExecutionMode, JobGroup, JobRetryPolicy, JobRun, Labels, RunStatus,
+    ScheduleKind, TriggerKind, Workflow, WorkflowRun, WorkflowRunStatus, WorkflowRunStep,
+    WorkflowStep,
 };
 use cs_core::release::{GitVersion, Publication, ReleaseManifest, ReleasedScript};
 use cs_core::{CsError, CsResult};
@@ -25,7 +26,7 @@ use crate::run_logs::{EncodedLog, RunLogs};
 use crate::script_filters;
 
 const JOB_COLUMNS: &str = "id, name, description, command, working_dir, agent_ids, schedule_kind, \
-     schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped";
+     schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped, retry_policy, group_id";
 
 const RESULT_GRACE_SECS: i64 = 60;
 
@@ -35,7 +36,7 @@ const LEASE_EXPIRED_ERROR: &str = "lease expired before the agent reported a res
 
 const RUN_COLUMNS: &str =
     "r.id, r.job_id, j.name AS job_name, r.agent_id, r.target_agent_id, r.status, r.trigger, \
-     r.attempt, r.exit_code, r.duration_ms, r.queued_at, r.started_at, \
+     r.attempt, r.exit_code, r.duration_ms, r.queued_at, r.retry_at, r.started_at, \
      r.finished_at, r.lease_expires_at, r.script_commit";
 
 const AGENT_COLUMNS: &str =
@@ -434,7 +435,7 @@ impl Store {
     pub async fn insert_job(&self, job: &Job) -> CsResult<()> {
         let sql = "INSERT INTO jobs (id, name, description, command, working_dir, agent_ids, \
                     schedule_kind, schedule_expr, enabled, max_concurrency, timeout_secs, labels, \
-                    created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped, retry_policy, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         sqlx::query(sql)
             .bind(job.id.to_string())
             .bind(&job.name)
@@ -456,6 +457,8 @@ impl Store {
             .bind(encode_optional_json(job.notification.as_ref())?)
             .bind(i64::from(job.resident))
             .bind(i64::from(job.resident_stopped))
+            .bind(encode_optional_json(job.retry_policy.as_ref())?)
+            .bind(job.group_id.map(|id| id.to_string()))
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -465,7 +468,7 @@ impl Store {
     pub async fn save_job(&self, job: &Job) -> CsResult<()> {
         let sql = "UPDATE jobs SET name = ?, description = ?, command = ?, working_dir = ?, \
                    agent_ids = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
-                     max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ?, execution_mode = ?, execution = ?, notification = ?, resident = ?, resident_stopped = ? WHERE id = ?";
+                     max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ?, execution_mode = ?, execution = ?, notification = ?, resident = ?, resident_stopped = ?, retry_policy = ?, group_id = ? WHERE id = ?";
         let result = sqlx::query(sql)
             .bind(&job.name)
             .bind(&job.description)
@@ -485,6 +488,8 @@ impl Store {
             .bind(encode_optional_json(job.notification.as_ref())?)
             .bind(i64::from(job.resident))
             .bind(i64::from(job.resident_stopped))
+            .bind(encode_optional_json(job.retry_policy.as_ref())?)
+            .bind(job.group_id.map(|id| id.to_string()))
             .bind(job.id.to_string())
             .execute(&self.pool)
             .await
@@ -494,6 +499,189 @@ impl Store {
             return Err(CsError::not_found(format!("job `{}` not found", job.id)));
         }
         Ok(())
+    }
+
+    // ── Job groups ──────────────────────────────────────────────────────────
+
+    pub async fn list_job_groups(&self) -> CsResult<Vec<JobGroupView>> {
+        let rows = sqlx::query(
+            "SELECT g.id, g.name, g.sort_order, g.created_at, g.updated_at,
+                    (SELECT COUNT(*) FROM jobs j
+                      WHERE j.group_id = g.id AND j.deleted_at IS NULL
+                        AND j.workflow_owned = 0) AS job_count
+             FROM job_groups g
+             ORDER BY g.sort_order ASC, g.name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(row_to_job_group_view).collect()
+    }
+
+    pub async fn get_job_group(&self, id: Uuid) -> CsResult<JobGroup> {
+        let row = sqlx::query(
+            "SELECT id, name, sort_order, created_at, updated_at FROM job_groups WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| CsError::not_found(format!("job group `{id}` not found")))?;
+        row_to_job_group(&row)
+    }
+
+    /// Resolve the display name of a job's group in one query.
+    pub async fn job_group_name(&self, id: Option<Uuid>) -> CsResult<Option<String>> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        sqlx::query_scalar("SELECT name FROM job_groups WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    /// All group names keyed by id, used to decorate job listings in one query.
+    pub async fn job_group_names(&self) -> CsResult<BTreeMap<Uuid, String>> {
+        let rows = sqlx::query("SELECT id, name FROM job_groups")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut names = BTreeMap::new();
+        for row in &rows {
+            names.insert(
+                parse_uuid(&row.try_get::<String, _>("id").map_err(db_err)?)?,
+                row.try_get("name").map_err(db_err)?,
+            );
+        }
+        Ok(names)
+    }
+
+    pub async fn find_job_group_by_name(&self, name: &str) -> CsResult<Option<JobGroup>> {
+        let row = sqlx::query(
+            "SELECT id, name, sort_order, created_at, updated_at
+             FROM job_groups WHERE name = ? COLLATE NOCASE",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(row_to_job_group).transpose()
+    }
+
+    pub async fn insert_job_group(&self, group: &JobGroup) -> CsResult<()> {
+        sqlx::query(
+            "INSERT INTO job_groups (id, name, sort_order, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(group.id.to_string())
+        .bind(&group.name)
+        .bind(group.sort_order)
+        .bind(to_ts(group.created_at))
+        .bind(to_ts(group.updated_at))
+        .execute(&self.pool)
+        .await
+        .map_err(unique_conflict)?;
+        Ok(())
+    }
+
+    pub async fn save_job_group(&self, group: &JobGroup) -> CsResult<()> {
+        let result = sqlx::query(
+            "UPDATE job_groups SET name = ?, sort_order = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&group.name)
+        .bind(group.sort_order)
+        .bind(to_ts(group.updated_at))
+        .bind(group.id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(unique_conflict)?;
+        if result.rows_affected() == 0 {
+            return Err(CsError::not_found(format!(
+                "job group `{}` not found",
+                group.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Delete a group, optionally moving its jobs to "ungrouped" first.
+    pub async fn delete_job_group(&self, id: Uuid, ungroup: bool) -> CsResult<()> {
+        let count = self.count_job_group_jobs(id).await?;
+        if count > 0 && !ungroup {
+            return Err(CsError::conflict(format!(
+                "分组下还有 {count} 个任务，请先移动任务或选择一并移出分组"
+            )));
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        if ungroup {
+            sqlx::query("UPDATE jobs SET group_id = NULL WHERE group_id = ?")
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        let result = sqlx::query("DELETE FROM job_groups WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(CsError::not_found(format!("job group `{id}` not found")));
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Find a group by name (ignoring ASCII case) or create it with the next
+    /// sort position. Used when a job is saved with a group name.
+    pub async fn find_or_create_job_group(&self, name: &str) -> CsResult<JobGroup> {
+        if let Some(group) = self.find_job_group_by_name(name).await? {
+            return Ok(group);
+        }
+        let now = Utc::now();
+        let group = JobGroup {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            sort_order: self.next_job_group_sort_order().await?,
+            created_at: now,
+            updated_at: now,
+        };
+        match self.insert_job_group(&group).await {
+            Ok(()) => Ok(group),
+            // Another request created the same name between the lookup and the
+            // insert; reuse it instead of failing.
+            Err(CsError::Conflict(_)) => self
+                .find_job_group_by_name(name)
+                .await?
+                .ok_or_else(|| CsError::internal("job group disappeared during creation")),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn next_job_group_sort_order(&self) -> CsResult<i64> {
+        let max: Option<i64> = sqlx::query_scalar("SELECT MAX(sort_order) FROM job_groups")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(max.unwrap_or(0) + 1)
+    }
+
+    /// Visible (not deleted, not workflow-owned) jobs assigned to a group.
+    pub async fn count_job_group_jobs(&self, id: Uuid) -> CsResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jobs
+              WHERE group_id = ? AND deleted_at IS NULL AND workflow_owned = 0",
+        )
+        .bind(id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     pub async fn list_workflows(&self) -> CsResult<Vec<Workflow>> {
@@ -724,8 +912,9 @@ impl Store {
                 "INSERT INTO jobs
                  (id, name, description, command, working_dir, agent_ids, schedule_kind, schedule_expr,
                   enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path,
-                  execution_mode, execution, notification, resident, resident_stopped, workflow_owned)
-                 VALUES (?, ?, ?, ?, ?, ?, 'manual', '', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1)",
+                  execution_mode, execution, notification, resident, resident_stopped, workflow_owned,
+                  retry_policy)
+                 VALUES (?, ?, ?, ?, ?, ?, 'manual', '', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?)",
             )
             .bind(execution_job_id.to_string())
             .bind(&step.name)
@@ -742,6 +931,7 @@ impl Store {
             .bind(step.execution_mode.as_str())
             .bind(encode_optional_json(step.execution.as_ref())?)
             .bind(Option::<String>::None)
+            .bind(encode_optional_json(step.retry_policy.as_ref())?)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -1414,7 +1604,8 @@ impl Store {
              WHERE r.status = 'queued' AND j.deleted_at IS NULL AND {eligibility}
                AND (j.execution IS NULL OR ?)
                AND (r.script_commit IS NULL OR r.script_commit IN (SELECT value FROM json_each(?)))
-             ORDER BY r.queued_at ASC
+               AND (r.retry_at IS NULL OR r.retry_at <= ?)
+             ORDER BY COALESCE(r.retry_at, r.queued_at) ASC
              LIMIT ?",
         );
         let candidates = sqlx::query(&select_sql)
@@ -1423,6 +1614,7 @@ impl Store {
             .bind(&agent_labels)
             .bind(supports_execution_options)
             .bind(serde_json::to_string(ready_releases).map_err(CsError::internal)?)
+            .bind(to_ts(now))
             .bind(capacity.saturating_mul(8).max(capacity))
             .fetch_all(&self.pool)
             .await
@@ -1763,6 +1955,178 @@ impl Store {
             .collect()
     }
 
+    /// Queue the next attempt when the job policy allows it. The current run
+    /// must already be terminal inside the same transaction.
+    async fn schedule_retry(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        run_id: Uuid,
+        status: RunStatus,
+        now: DateTime<Utc>,
+    ) -> CsResult<Option<Uuid>> {
+        if !matches!(status, RunStatus::Failed | RunStatus::Timeout) {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT r.job_id, r.attempt, r.trigger, r.script_path, r.script_commit, \
+                    r.target_agent_id, r.trigger_id, r.workflow_step_run_id, \
+                    j.retry_policy, j.enabled, j.resident, j.deleted_at
+             FROM job_runs r JOIN jobs j ON j.id = r.job_id WHERE r.id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let resident: bool = row.try_get("resident").map_err(db_err)?;
+        let enabled: bool = row.try_get("enabled").map_err(db_err)?;
+        let deleted_at: Option<String> = row.try_get("deleted_at").map_err(db_err)?;
+        if resident || !enabled || deleted_at.is_some() {
+            return Ok(None);
+        }
+        let raw: Option<String> = row.try_get("retry_policy").map_err(db_err)?;
+        let Some(policy) = raw
+            .as_deref()
+            .map(serde_json::from_str::<JobRetryPolicy>)
+            .transpose()
+            .map_err(CsError::internal)?
+        else {
+            return Ok(None);
+        };
+        let attempt: i64 = row.try_get("attempt").map_err(db_err)?;
+        if !policy.has_retry(attempt) {
+            return Ok(None);
+        }
+
+        let retry_id = Uuid::new_v4();
+        let retry_at = now + chrono::Duration::seconds(policy.delay_after(attempt));
+        let workflow_step_run_id: Option<String> =
+            row.try_get("workflow_step_run_id").map_err(db_err)?;
+        sqlx::query(
+            "INSERT INTO job_runs
+             (id, job_id, status, trigger, attempt, queued_at, retry_at, script_path,
+              script_commit, target_agent_id, trigger_id, workflow_step_run_id)
+             VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(retry_id.to_string())
+        .bind(row.try_get::<String, _>("job_id").map_err(db_err)?)
+        .bind(row.try_get::<String, _>("trigger").map_err(db_err)?)
+        .bind(attempt + 1)
+        .bind(to_ts(now))
+        .bind(to_ts(retry_at))
+        .bind(
+            row.try_get::<Option<String>, _>("script_path")
+                .map_err(db_err)?,
+        )
+        .bind(
+            row.try_get::<Option<String>, _>("script_commit")
+                .map_err(db_err)?,
+        )
+        .bind(
+            row.try_get::<Option<String>, _>("target_agent_id")
+                .map_err(db_err)?,
+        )
+        .bind(
+            row.try_get::<Option<String>, _>("trigger_id")
+                .map_err(db_err)?,
+        )
+        .bind(&workflow_step_run_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        if let Some(step_id) = workflow_step_run_id {
+            // Keep the workflow alive: the step now points at the new attempt.
+            sqlx::query(
+                "UPDATE workflow_run_steps SET status = 'queued', job_run_id = ?, \
+                 finished_at = NULL WHERE id = ?",
+            )
+            .bind(retry_id.to_string())
+            .bind(step_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(Some(retry_id))
+    }
+
+    /// Clear the delay of due retries so they become leaseable, and report
+    /// whether anything changed so long-polling agents can be woken once.
+    pub async fn release_due_retries(&self, now: DateTime<Utc>) -> CsResult<bool> {
+        let result = sqlx::query(
+            "UPDATE job_runs SET retry_at = NULL WHERE status = 'queued' \
+             AND retry_at IS NOT NULL AND retry_at <= ?",
+        )
+        .bind(to_ts(now))
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn finalize_workflow_step(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        run_id: Uuid,
+        status: RunStatus,
+        finished_at: &str,
+    ) -> CsResult<()> {
+        let workflow_step: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, workflow_run_id FROM workflow_run_steps WHERE job_run_id = ?",
+        )
+        .bind(run_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let Some((step_id, workflow_run_id)) = workflow_step else {
+            return Ok(());
+        };
+        let step_status = if status == RunStatus::Succeeded {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        sqlx::query("UPDATE workflow_run_steps SET status = ?, finished_at = ? WHERE id = ?")
+            .bind(step_status)
+            .bind(finished_at)
+            .bind(&step_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        if status == RunStatus::Succeeded {
+            sqlx::query(
+                "UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM workflow_run_steps WHERE workflow_run_id = ? AND status != 'succeeded'
+                )",
+            )
+            .bind(finished_at)
+            .bind(&workflow_run_id)
+            .bind(&workflow_run_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query("UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?")
+                .bind(finished_at)
+                .bind(&workflow_run_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query(
+                "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ? WHERE workflow_run_id = ? AND status = 'waiting'",
+            )
+            .bind(finished_at)
+            .bind(&workflow_run_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     pub async fn finish_run(&self, result: &TaskResultRequest) -> CsResult<()> {
         self.finish_run_inner(result, false).await
     }
@@ -1816,58 +2180,13 @@ impl Store {
                     .await
                     .map_err(db_err)?;
             }
-            let workflow_step: Option<(String, String)> = sqlx::query_as(
-                "SELECT id, workflow_run_id FROM workflow_run_steps WHERE job_run_id = ?",
-            )
-            .bind(result.run_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            if let Some((step_id, workflow_run_id)) = workflow_step {
-                let step_status = if status == RunStatus::Succeeded {
-                    "succeeded"
-                } else {
-                    "failed"
-                };
-                sqlx::query(
-                    "UPDATE workflow_run_steps SET status = ?, finished_at = ? WHERE id = ?",
-                )
-                .bind(step_status)
-                .bind(&finished_at)
-                .bind(&step_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-                if status == RunStatus::Succeeded {
-                    sqlx::query(
-                        "UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE id = ? AND NOT EXISTS (
-                            SELECT 1 FROM workflow_run_steps WHERE workflow_run_id = ? AND status != 'succeeded'
-                        )",
-                    )
-                    .bind(&finished_at)
-                    .bind(&workflow_run_id)
-                    .bind(&workflow_run_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                } else {
-                    sqlx::query(
-                        "UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?",
-                    )
-                    .bind(&finished_at)
-                    .bind(&workflow_run_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                    sqlx::query(
-                        "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ? WHERE workflow_run_id = ? AND status = 'waiting'",
-                    )
-                    .bind(&finished_at)
-                    .bind(&workflow_run_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                }
+            let retry_scheduled = self
+                .schedule_retry(&mut tx, result.run_id, status, Utc::now())
+                .await?
+                .is_some();
+            if !retry_scheduled {
+                self.finalize_workflow_step(&mut tx, result.run_id, status, &finished_at)
+                    .await?;
             }
             if let Some(log) = log {
                 self.run_logs
@@ -1956,18 +2275,48 @@ impl Store {
     /// Fail runs that missed their deadline or are no longer being reported.
     pub async fn expire_leases(&self, now: DateTime<Utc>, offline_secs: i64) -> CsResult<u64> {
         let cutoff = to_ts(now - chrono::Duration::seconds(offline_secs));
-        let result = sqlx::query(
-            "UPDATE job_runs SET status = 'failed', lease_expired = 1, finished_at = ?, \
-             lease_expires_at = NULL
-             WHERE status = 'running' AND (lease_expires_at <= ? OR COALESCE(last_reported_at, started_at) <= ?)",
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM job_runs WHERE status = 'running' \
+             AND (lease_expires_at <= ? OR COALESCE(last_reported_at, started_at) <= ?)",
         )
         .bind(to_ts(now))
-        .bind(to_ts(now))
-        .bind(cutoff)
-        .execute(&self.pool)
+        .bind(&cutoff)
+        .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(result.rows_affected())
+
+        let mut expired = 0;
+        for raw_id in ids {
+            let run_id = parse_uuid(&raw_id)?;
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(db_err)?;
+            let result = sqlx::query(
+                "UPDATE job_runs SET status = 'failed', lease_expired = 1, finished_at = ?, \
+                 lease_expires_at = NULL WHERE id = ? AND status = 'running'",
+            )
+            .bind(to_ts(now))
+            .bind(&raw_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if result.rows_affected() == 0 {
+                continue;
+            }
+            let retry_scheduled = self
+                .schedule_retry(&mut tx, run_id, RunStatus::Failed, now)
+                .await?
+                .is_some();
+            if !retry_scheduled {
+                self.finalize_workflow_step(&mut tx, run_id, RunStatus::Failed, &to_ts(now))
+                    .await?;
+            }
+            tx.commit().await.map_err(db_err)?;
+            expired += 1;
+        }
+        Ok(expired)
     }
 
     // ── Agents ──────────────────────────────────────────────────────────────
@@ -2755,6 +3104,7 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
         notification: decode_optional_json(row, "notification")?,
         resident: row.try_get::<i64, _>("resident").map_err(db_err)? != 0,
         resident_stopped: row.try_get::<i64, _>("resident_stopped").map_err(db_err)? != 0,
+        retry_policy: decode_optional_json(row, "retry_policy")?,
         script_path: row.try_get("script_path").map_err(db_err)?,
         working_dir,
         agent_ids: serde_json::from_str(&agent_ids).map_err(CsError::internal)?,
@@ -2767,6 +3117,28 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
         labels: parse_labels(&row.try_get::<String, _>("labels").map_err(db_err)?)?,
         created_at: parse_ts(&row.try_get::<String, _>("created_at").map_err(db_err)?)?,
         updated_at: parse_ts(&row.try_get::<String, _>("updated_at").map_err(db_err)?)?,
+        group_id: row
+            .try_get::<Option<String>, _>("group_id")
+            .map_err(db_err)?
+            .map(|raw| parse_uuid(&raw))
+            .transpose()?,
+    })
+}
+
+fn row_to_job_group(row: &SqliteRow) -> CsResult<JobGroup> {
+    Ok(JobGroup {
+        id: parse_uuid(&row.try_get::<String, _>("id").map_err(db_err)?)?,
+        name: row.try_get("name").map_err(db_err)?,
+        sort_order: row.try_get("sort_order").map_err(db_err)?,
+        created_at: parse_ts(&row.try_get::<String, _>("created_at").map_err(db_err)?)?,
+        updated_at: parse_ts(&row.try_get::<String, _>("updated_at").map_err(db_err)?)?,
+    })
+}
+
+fn row_to_job_group_view(row: &SqliteRow) -> CsResult<JobGroupView> {
+    Ok(JobGroupView {
+        group: row_to_job_group(row)?,
+        job_count: row.try_get("job_count").map_err(db_err)?,
     })
 }
 
@@ -2811,6 +3183,7 @@ fn row_to_run(row: &SqliteRow) -> CsResult<JobRun> {
         error: None,
         duration_ms: row.try_get("duration_ms").map_err(db_err)?,
         queued_at: parse_ts(&row.try_get::<String, _>("queued_at").map_err(db_err)?)?,
+        retry_at: parse_optional_ts(row.try_get("retry_at").map_err(db_err)?)?,
         started_at: parse_optional_ts(row.try_get("started_at").map_err(db_err)?)?,
         finished_at: parse_optional_ts(row.try_get("finished_at").map_err(db_err)?)?,
         lease_expires_at: parse_optional_ts(row.try_get("lease_expires_at").map_err(db_err)?)?,
@@ -2876,6 +3249,18 @@ fn db_err(err: sqlx::Error) -> CsError {
     match err {
         sqlx::Error::RowNotFound => CsError::not_found("record not found"),
         other => CsError::internal(format!("database error: {other}")),
+    }
+}
+
+/// Map a unique-index violation to a user-facing conflict.
+fn unique_conflict(err: sqlx::Error) -> CsError {
+    let message = err.to_string();
+    // Only the name index is a user-visible conflict; a primary-key clash means
+    // something else went wrong and should keep its database error.
+    if message.contains("UNIQUE constraint failed: job_groups.name") {
+        CsError::conflict("同名分组已存在")
+    } else {
+        db_err(err)
     }
 }
 

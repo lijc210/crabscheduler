@@ -99,7 +99,10 @@
             </router-link>
             <div class="text-caption text-medium-emphasis mono">{{ run.id.slice(0, 8) }}</div>
           </td>
-          <td role="cell" data-label="状态"><StatusChip :status="run.status" /></td>
+          <td role="cell" data-label="状态">
+            <StatusChip :status="run.status" />
+            <div v-if="run.attempt > 1" class="text-caption text-medium-emphasis">第 {{ run.attempt }} 次</div>
+          </td>
           <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
           <td role="cell" data-label="节点" class="mono text-caption text-medium-emphasis">
             {{ (run.agentId ?? run.targetAgentId)?.slice(0, 8) ?? '—' }}

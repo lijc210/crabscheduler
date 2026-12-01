@@ -299,6 +299,7 @@ fn validate(request: &SaveWorkflowRequest) -> CsResult<()> {
         if !(1..=cs_core::api::MAX_TASK_TIMEOUT_SECS).contains(&step.timeout_secs) {
             return Err(CsError::validation("步骤超时必须为 1–86400 秒"));
         }
+        super::jobs::validate_retry_policy(step.retry_policy)?;
     }
     schedule::validate(request.schedule_kind, request.schedule_expr.trim())
 }
@@ -324,6 +325,7 @@ async fn normalize_steps(
             step.working_dir = None;
         }
         step.execution = super::jobs::normalized_execution(state, step.execution).await?;
+        step.retry_policy = super::jobs::normalize_retry_policy(step.retry_policy);
         normalized.push(step.into_step());
     }
     Ok(normalized)

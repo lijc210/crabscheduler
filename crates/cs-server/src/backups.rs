@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use cs_core::model::{Job, JobExecutionMode, Workflow, WorkflowStep};
+use cs_core::model::{Job, JobExecutionMode, JobGroup, Workflow, WorkflowStep};
 use cs_core::{CsError, CsResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -353,10 +353,20 @@ impl BackupService {
                             execution.env.clear();
                         }
                     }
-                    spaces.push(json!({ "id": id, "items": jobs }));
+                    let groups = state
+                        .store
+                        .list_job_groups()
+                        .await?
+                        .into_iter()
+                        .map(|view| view.group)
+                        .collect::<Vec<_>>();
+                    spaces.push(json!({ "id": id, "groups": groups, "items": jobs }));
                 }
                 document["workspaces"] = Value::Array(spaces);
-                document["notes"] = json!(["任务环境变量不会导出；恢复后请重新配置。"]);
+                document["notes"] = json!([
+                    "任务环境变量不会导出；恢复后请重新配置。",
+                    "任务分组随任务一起导出；恢复时按名称合并。"
+                ]);
             }
             BackupKind::Workflows => {
                 let mut spaces = Vec::with_capacity(self.states.len());
@@ -506,6 +516,47 @@ impl BackupService {
                 .ok_or_else(|| CsError::validation("工作空间条目缺少 items 数组"))?;
             match kind {
                 BackupKind::Tasks => {
+                    // Groups are restored before jobs so `jobs.group_id` keeps a
+                    // valid reference. Names are matched case-insensitively, so a
+                    // group that already exists under another id is reused.
+                    let mut group_map: std::collections::HashMap<Uuid, Uuid> =
+                        std::collections::HashMap::new();
+                    if let Some(groups) = source.get("groups").and_then(Value::as_array) {
+                        for item in groups {
+                            let group: JobGroup =
+                                serde_json::from_value(item.clone()).map_err(|error| {
+                                    CsError::validation(format!("分组格式无效：{error}"))
+                                })?;
+                            let name = crate::http::job_groups::normalize_group_name(&group.name)?;
+                            let exists_by_id: bool = sqlx::query_scalar(
+                                "SELECT EXISTS(SELECT 1 FROM job_groups WHERE id = ?)",
+                            )
+                            .bind(group.id.to_string())
+                            .fetch_one(&state.store.pool)
+                            .await
+                            .map_err(CsError::internal)?;
+                            if exists_by_id {
+                                if matches!(request.mode, RestoreMode::Overwrite) {
+                                    let mut updated = group.clone();
+                                    updated.name = name;
+                                    updated.updated_at = Utc::now();
+                                    state.store.save_job_group(&updated).await?;
+                                }
+                                group_map.insert(group.id, group.id);
+                                continue;
+                            }
+                            if let Some(existing) =
+                                state.store.find_job_group_by_name(&name).await?
+                            {
+                                group_map.insert(group.id, existing.id);
+                                continue;
+                            }
+                            let mut created = group.clone();
+                            created.name = name;
+                            state.store.insert_job_group(&created).await?;
+                            group_map.insert(group.id, group.id);
+                        }
+                    }
                     let mut seen = std::collections::HashSet::new();
                     let mut imported_jobs = Vec::with_capacity(items.len());
                     for item in items {
@@ -513,6 +564,20 @@ impl BackupService {
                             serde_json::from_value(item.clone()).map_err(|error| {
                                 CsError::validation(format!("任务格式无效：{error}"))
                             })?;
+                        // Drop references to groups that are missing from the
+                        // file. Legacy backups have no `groups` array at all, so
+                        // a group that still exists in the workspace is kept.
+                        if let Some(group_id) = job.group_id {
+                            job.group_id = match group_map.get(&group_id).copied() {
+                                Some(mapped) => Some(mapped),
+                                None => state
+                                    .store
+                                    .get_job_group(group_id)
+                                    .await
+                                    .ok()
+                                    .map(|group| group.id),
+                            };
+                        }
                         if !seen.insert(job.id) {
                             return Err(CsError::validation("YAML 中存在重复任务 ID"));
                         }
@@ -624,6 +689,7 @@ impl BackupService {
                                         timeout_secs: job.timeout_secs,
                                         labels: job.labels,
                                         execution: job.execution,
+                                        retry_policy: job.retry_policy,
                                     });
                                 }
                             }

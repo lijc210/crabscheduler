@@ -1,7 +1,7 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">工作流管理</h1>
+      <h1 class="page-title">工作流任务</h1>
       <div class="page-subtitle">按顺序执行工作流自有脚本步骤；执行节点和回调统一配置</div>
     </div>
     <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">
@@ -9,10 +9,7 @@
     </v-btn>
   </div>
 
-  <v-tabs class="mb-4" color="primary" aria-label="任务类型">
-    <v-tab to="/jobs">任务管理</v-tab>
-    <v-tab to="/workflows">工作流管理</v-tab>
-  </v-tabs>
+  <JobNavTabs />
 
   <v-alert v-if="error" type="error" variant="tonal" class="mb-5" closable @click:close="error = ''">
     {{ error }}
@@ -175,6 +172,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 
 import { canWriteWorkspace } from '@/api/auth'
 import { agentsApi, workflowsApi } from '@/api'
+import JobNavTabs from '@/components/JobNavTabs.vue'
 import WorkflowFormDialog from '@/components/WorkflowFormDialog.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import type { AgentOverview, JobSchedulePreview, WorkflowView } from '@/types'
