@@ -68,6 +68,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Key per target so the five matrix legs never share a target dir.
+          key: ${{ matrix.target }}
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -79,17 +85,20 @@ jobs:
           name: web-dist
           path: web/dist
 
+      # Prebuilt binary; `cargo install cross` would compile it on every run.
       - name: Install cross
         if: matrix.cross
-        run: cargo install cross --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
 
       - name: Build binaries with cross
         if: matrix.cross
-        run: cross build --locked --release --target ${{ matrix.target }} -p cs-server --bin crabscheduler --bin cs-server -p cs-agent --bin cs-agent
+        run: cross build --locked --release --target ${{ matrix.target }} -p cs-server --bin crabscheduler-server -p cs-agent --bin crabscheduler-agent
 
       - name: Build binaries
         if: ${{ !matrix.cross }}
-        run: cargo build --locked --release --target ${{ matrix.target }} -p cs-server --bin crabscheduler --bin cs-server -p cs-agent --bin cs-agent
+        run: cargo build --locked --release --target ${{ matrix.target }} -p cs-server --bin crabscheduler-server -p cs-agent --bin crabscheduler-agent
 
       - name: Verify release binaries
         shell: bash
@@ -100,7 +109,7 @@ jobs:
           suffix=""
           if [[ "$RELEASE_TARGET" == *windows* ]]; then suffix=".exe"; fi
           ls -la "$binary_dir"
-          for binary in crabscheduler cs-server cs-agent; do
+          for binary in crabscheduler-server crabscheduler-agent; do
             test -f "$binary_dir/$binary$suffix" || {
               echo "Missing release binary: $binary_dir/$binary$suffix" >&2
               exit 1
@@ -128,22 +137,21 @@ jobs:
           windows = "windows" in target
           suffix = ".exe" if windows else ""
           archive_stem = f"crabscheduler-{version}-{target}"
-          binaries = {
-              f"crabscheduler{suffix}": f"crabscheduler{suffix}",
-              f"cs-server{suffix}": f"crabscheduler-server{suffix}",
-              f"cs-agent{suffix}": f"crabscheduler-agent{suffix}",
-          }
+          binaries = [
+              f"crabscheduler-server{suffix}",
+              f"crabscheduler-agent{suffix}",
+          ]
 
           output_dir.mkdir(parents=True, exist_ok=True)
           with tempfile.TemporaryDirectory() as temporary_dir:
               root = Path(temporary_dir) / archive_stem
               root.mkdir()
 
-              for source_name, archive_name in binaries.items():
-                  source = binary_dir / source_name
+              for name in binaries:
+                  source = binary_dir / name
                   if not source.is_file():
                       raise FileNotFoundError(f"expected release binary: {source}")
-                  destination = root / archive_name
+                  destination = root / name
                   shutil.copy2(source, destination)
                   if not windows:
                       destination.chmod(0o755)

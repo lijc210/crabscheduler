@@ -3,7 +3,11 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "cs-server", version, about = "Crabscheduler control plane")]
+#[command(
+    name = "crabscheduler-server",
+    version,
+    about = "Crabscheduler control plane"
+)]
 pub struct Config {
     /// Address the HTTP server listens on.
     #[arg(long, env = "CS_BIND", default_value = "127.0.0.1:8080")]

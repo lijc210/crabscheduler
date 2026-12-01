@@ -14,5 +14,7 @@
 !web/src/**
 !docker/
 !docker/**
+!pyproject.toml
+!.python-version
 **/.env
 **/.env.*

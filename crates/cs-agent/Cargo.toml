@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# 二进制产物统一以 crabscheduler- 前缀命名，发布包与容器内文件名保持一致。
+# Binaries use the crabscheduler- prefix so packages and images share one name.
+autobins = false
+
+[[bin]]
+name = "crabscheduler-agent"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }

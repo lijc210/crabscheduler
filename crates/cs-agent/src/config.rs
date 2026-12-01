@@ -9,7 +9,11 @@ use cs_core::model::Labels;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "cs-agent", version, about = "Crabscheduler executor node")]
+#[command(
+    name = "crabscheduler-agent",
+    version,
+    about = "Crabscheduler executor node"
+)]
 pub struct Config {
     /// Base URL of the control plane.
     #[arg(long, env = "CS_SERVER_URL", default_value = "http://127.0.0.1:8080")]
@@ -68,7 +72,7 @@ fn unsigned_env(name: &str, default: usize) -> anyhow::Result<usize> {
 fn default_agent_name() -> String {
     hostname::get()
         .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "cs-agent".to_owned())
+        .unwrap_or_else(|_| "crabscheduler-agent".to_owned())
 }
 
 pub fn hostname() -> String {

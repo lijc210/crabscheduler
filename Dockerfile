@@ -21,17 +21,17 @@ WORKDIR /app
 
 FROM runtime AS agent
 RUN install -d -o crabscheduler -g crabscheduler /app/agent-data
-COPY --from=rust-build /src/target/release/cs-agent /usr/local/bin/cs-agent
+COPY --from=rust-build /src/target/release/crabscheduler-agent /usr/local/bin/crabscheduler-agent
 ENV CS_AGENT_DATA_DIR=/app/agent-data
 USER crabscheduler
-ENTRYPOINT ["cs-agent"]
+ENTRYPOINT ["crabscheduler-agent"]
 
 FROM runtime AS server
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o crabscheduler -g crabscheduler /app/data /app/scripts
-COPY --from=rust-build /src/target/release/cs-server /usr/local/bin/cs-server
+COPY --from=rust-build /src/target/release/crabscheduler-server /usr/local/bin/crabscheduler-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
 ENV CS_BIND=0.0.0.0:8080 \
     CS_SCRIPTS_DIR='{"default":"/app/scripts"}' \
@@ -39,24 +39,4 @@ ENV CS_BIND=0.0.0.0:8080 \
     CS_WEB_DIR=/app/web/dist
 USER crabscheduler
 EXPOSE 8080
-ENTRYPOINT ["cs-server"]
-
-FROM runtime AS combined
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && install -d -o crabscheduler -g crabscheduler /app/data /app/scripts /app/agent-data
-COPY --from=rust-build /src/target/release/cs-server /usr/local/bin/cs-server
-COPY --from=rust-build /src/target/release/cs-agent /usr/local/bin/cs-agent
-COPY --from=web-build /src/web/dist/ /app/web/dist/
-COPY docker/combined-entrypoint.sh /usr/local/bin/combined-entrypoint
-RUN chmod 0755 /usr/local/bin/combined-entrypoint
-ENV CS_BIND=0.0.0.0:8080 \
-    CS_SCRIPTS_DIR='{"default":"/app/scripts"}' \
-    CS_SERVER_DATA_DIR=/app/data \
-    CS_WEB_DIR=/app/web/dist \
-    CS_SERVER_URL=http://127.0.0.1:8080 \
-    CS_AGENT_DATA_DIR=/app/agent-data
-USER crabscheduler
-EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/combined-entrypoint"]
+ENTRYPOINT ["crabscheduler-server"]

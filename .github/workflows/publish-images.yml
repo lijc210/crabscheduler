@@ -9,15 +9,26 @@ permissions:
   packages: write
 
 jobs:
-  publish:
-    name: Build and publish GHCR images
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Both platforms build natively; no QEMU emulation is involved.
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Prepare
+        run: |
+          platform='${{ matrix.platform }}'
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -29,6 +40,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Tags are applied by the merge job; here metadata only supplies labels.
+      # Keep the tag rules in sync with the merge job below.
       - name: Generate server image metadata
         id: server-meta
         uses: docker/metadata-action@v5
@@ -49,58 +62,129 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }},enable=${{ !github.event.release.prerelease }}
             type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
 
-      - name: Generate combined image metadata
-        id: combined-meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }},enable=${{ !github.event.release.prerelease }}
-            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
-
-      # This target depends on every expensive shared stage (Rust and Web).
-      # Export its complete graph once so the remaining images reuse the same
-      # multi-platform build layers without racing cache exporters.
-      - name: Build and publish combined image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          target: combined
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.combined-meta.outputs.tags }}
-          labels: ${{ steps.combined-meta.outputs.labels }}
-          cache-from: type=gha,scope=crabscheduler-common
-          cache-to: type=gha,mode=max,scope=crabscheduler-common
-
-      - name: Build and publish server image
+      # The server build covers every shared stage, so the agent build on the
+      # same runner reuses the warm local BuildKit cache.
+      - name: Build server image by digest
+        id: server-build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           target: server
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.server-meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.server-meta.outputs.labels }}
-          cache-from: |
-            type=gha,scope=crabscheduler-common
-            type=gha,scope=crabscheduler-server
-          cache-to: type=gha,mode=max,scope=crabscheduler-server
+          outputs: type=image,name=ghcr.io/${{ github.repository }}-server,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=crabscheduler-${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=crabscheduler-${{ env.PLATFORM_PAIR }}
 
-      - name: Build and publish agent image
+      - name: Build agent image by digest
+        id: agent-build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           target: agent
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.agent-meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.agent-meta.outputs.labels }}
-          cache-from: |
-            type=gha,scope=crabscheduler-common
-            type=gha,scope=crabscheduler-agent
-          cache-to: type=gha,mode=max,scope=crabscheduler-agent
+          outputs: type=image,name=ghcr.io/${{ github.repository }}-agent,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=crabscheduler-${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=crabscheduler-${{ env.PLATFORM_PAIR }}
+
+      - name: Export digests
+        run: |
+          mkdir -p /tmp/digests/server /tmp/digests/agent
+          server_digest="${{ steps.server-build.outputs.digest }}"
+          agent_digest="${{ steps.agent-build.outputs.digest }}"
+          touch "/tmp/digests/server/${server_digest#sha256:}"
+          touch "/tmp/digests/agent/${agent_digest#sha256:}"
+
+      - name: Upload server digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-digests-${{ env.PLATFORM_PAIR }}
+          path: /tmp/digests/server/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload agent digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-digests-${{ env.PLATFORM_PAIR }}
+          path: /tmp/digests/agent/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge multi-arch manifests
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Download server digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: server-digests-*
+          path: /tmp/digests/server
+          merge-multiple: true
+
+      - name: Download agent digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: agent-digests-*
+          path: /tmp/digests/agent
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Keep the tag rules in sync with the build job above.
+      - name: Generate server image tags
+        id: server-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}-server
+          tags: |
+            type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }},enable=${{ !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
+
+      - name: Generate agent image tags
+        id: agent-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}-agent
+          tags: |
+            type=semver,pattern={{version}},value=${{ github.event.release.tag_name }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.release.tag_name }},enable=${{ !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
+
+      - name: Create server manifest list
+        working-directory: /tmp/digests/server
+        env:
+          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.server-meta.outputs.json }}
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'ghcr.io/${{ github.repository }}-server@sha256:%s ' *)
+
+      - name: Create agent manifest list
+        working-directory: /tmp/digests/agent
+        env:
+          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.agent-meta.outputs.json }}
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'ghcr.io/${{ github.repository }}-agent@sha256:%s ' *)
+
+      - name: Verify published manifests
+        run: |
+          docker buildx imagetools inspect \
+            "ghcr.io/${{ github.repository }}-server:${{ steps.server-meta.outputs.version }}"
+          docker buildx imagetools inspect \
+            "ghcr.io/${{ github.repository }}-agent:${{ steps.agent-meta.outputs.version }}"
