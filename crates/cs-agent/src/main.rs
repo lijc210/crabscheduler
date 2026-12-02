@@ -1,14 +1,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
-use cs_agent::{client, config, executor, releases};
+use cs_agent::{client, config, executor, logs, releases};
 use cs_core::api::{
-    valid_workspace_id, AgentContactRequest, AgentRegisterRequest, AgentReleaseReport,
-    TaskResultRequest, WorkspaceContact, WorkspaceContactResponse,
+    valid_workspace_id, AgentContactRequest, AgentLogPushRequest, AgentLogStream,
+    AgentRegisterRequest, AgentReleaseReport, AgentRunLogPushRequest, RunLogStream,
+    TaskResultRequest, WorkspaceContact, WorkspaceContactResponse, AGENT_PROTOCOL_VERSION,
     DEFAULT_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS,
-    MAX_AGENT_BATCH_RESULT_BYTES, MAX_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_WORKSPACES,
+    MAX_AGENT_BATCH_RESULT_BYTES, MAX_AGENT_LOG_ENTRIES, MAX_AGENT_POLL_INTERVAL_SECS,
+    MAX_AGENT_WORKSPACES, MAX_RUN_LOG_ENTRIES,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -28,6 +31,231 @@ struct ReleaseFailure {
     commit: String,
     retry_at: Instant,
     delay: Duration,
+}
+
+/// Dedicated log stream for a node whose log panel is open in the console.
+///
+/// The server opens it by sending a directive with a contact response and stops
+/// it by omitting the directive once the panel leaves. Lines are buffered in the
+/// agent, so a closed panel loses nothing locally; it just stops uploading.
+struct LogStream {
+    stop: watch::Sender<bool>,
+    directive: Arc<Mutex<AgentLogStream>>,
+}
+
+fn start_log_stream(
+    http: &reqwest::Client,
+    server_url: &str,
+    agent_id: Uuid,
+    session: Uuid,
+    buffer: Arc<logs::LogBuffer>,
+    directive: AgentLogStream,
+) -> LogStream {
+    let directive = Arc::new(Mutex::new(directive));
+    let (stop, mut stop_rx) = watch::channel(false);
+    let http = http.clone();
+    let server_url = server_url.to_owned();
+    let shared = Arc::clone(&directive);
+    tokio::spawn(async move {
+        let mut cursor: Option<u64> = None;
+        let mut delay = interval_of(&shared);
+        loop {
+            let (interval, after, same_session) = {
+                let current = lock(&shared);
+                (
+                    Duration::from_millis(current.interval_ms.clamp(200, 10_000)),
+                    current.after_seq,
+                    current.session == Some(session),
+                )
+            };
+            let start = match cursor {
+                // First push: resume where the server left off, or replay the
+                // buffer when the stored session belongs to an older process.
+                None if same_session => after,
+                None => 0,
+                // A server restart clears its cache; replay what it is missing.
+                Some(current) if same_session && after < current => after,
+                Some(current) => current,
+            };
+            cursor = Some(start);
+            let entries = buffer.pending(start, MAX_AGENT_LOG_ENTRIES);
+            if !entries.is_empty() {
+                let last = entries.last().map_or(start, |entry| entry.seq);
+                let request = AgentLogPushRequest {
+                    agent_id,
+                    session: Some(session),
+                    entries,
+                };
+                match client::push_logs(&http, &server_url, &request).await {
+                    Ok(response) => {
+                        cursor = Some(response.latest_seq.max(last));
+                        delay = interval;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "agent log push failed");
+                        delay = (delay * 2).min(Duration::from_secs(30));
+                    }
+                }
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    });
+    LogStream { stop, directive }
+}
+
+fn interval_of(directive: &Arc<Mutex<AgentLogStream>>) -> Duration {
+    Duration::from_millis(lock(directive).interval_ms.clamp(200, 10_000))
+}
+
+fn lock<T>(shared: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Dedicated live-output stream for one running execution.
+///
+/// The server opens it while a console watches the run and closes it by
+/// omitting the directive. Lines are buffered in the executor, so closing the
+/// panel loses nothing locally; it just stops uploading.
+struct RunLogStreamHandle {
+    stop: watch::Sender<bool>,
+    directive: Arc<Mutex<RunLogStream>>,
+    task: JoinHandle<()>,
+}
+
+fn start_run_log_stream(
+    http: &reqwest::Client,
+    server_url: &str,
+    agent_id: Uuid,
+    session: Uuid,
+    tap: Arc<executor::RunLogTap>,
+    directive: RunLogStream,
+) -> RunLogStreamHandle {
+    let run_id = directive.run_id;
+    let directive = Arc::new(Mutex::new(directive));
+    let (stop, mut stop_rx) = watch::channel(false);
+    let http = http.clone();
+    let server_url = server_url.to_owned();
+    let shared = Arc::clone(&directive);
+    let task = tokio::spawn(async move {
+        let mut cursor: Option<u64> = None;
+        let mut sent_dropped = 0u64;
+        let mut delay = Duration::from_millis(lock(&shared).interval_ms.clamp(200, 10_000));
+        loop {
+            let (interval, after) = {
+                let current = lock(&shared);
+                (
+                    Duration::from_millis(current.interval_ms.clamp(200, 10_000)),
+                    // A server that knows this process's session can tell us
+                    // where to resume; otherwise start at the beginning.
+                    if current.session == Some(session) {
+                        current.after_seq
+                    } else {
+                        0
+                    },
+                )
+            };
+            // Resume where the server stopped; a server restart reports a lower
+            // cursor and gets the lines replayed.
+            let start = match cursor {
+                None => after,
+                Some(current) if after < current => after,
+                Some(current) => current,
+            };
+            cursor = Some(start);
+            let entries = tap.pending(start, MAX_RUN_LOG_ENTRIES);
+            let closed = tap.is_closed();
+            let dropped_total = tap.dropped();
+            if entries.is_empty() && !closed {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                continue;
+            }
+            let last = entries.last().map_or(start, |entry| entry.seq);
+            let request = AgentRunLogPushRequest {
+                agent_id,
+                run_id,
+                session,
+                entries,
+                dropped: dropped_total.saturating_sub(sent_dropped),
+                closed,
+            };
+            match client::push_run_logs(&http, &server_url, &request).await {
+                Ok(response) => {
+                    cursor = Some(response.latest_seq.max(last));
+                    sent_dropped = dropped_total;
+                    // The process ended and its tail is acknowledged, or the
+                    // server no longer wants this stream.
+                    if closed || response.stop {
+                        break;
+                    }
+                    delay = interval;
+                }
+                Err(err) => {
+                    tracing::debug!(run = %run_id, error = %err, "run log push failed");
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                }
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    });
+    RunLogStreamHandle {
+        stop,
+        directive,
+        task,
+    }
+}
+
+/// Match the local streaming tasks to the runs the server is watching.
+fn sync_run_log_streams(
+    handles: &mut HashMap<Uuid, RunLogStreamHandle>,
+    directives: &[RunLogStream],
+    taps: &HashMap<Uuid, Arc<executor::RunLogTap>>,
+    http: &reqwest::Client,
+    server_url: &str,
+    agent_id: Uuid,
+    session: Uuid,
+) {
+    handles.retain(|_, handle| !handle.task.is_finished());
+    let wanted: HashSet<Uuid> = directives.iter().map(|entry| entry.run_id).collect();
+    let stale: Vec<Uuid> = handles
+        .keys()
+        .filter(|run_id| !wanted.contains(run_id))
+        .copied()
+        .collect();
+    for run_id in stale {
+        if let Some(handle) = handles.remove(&run_id) {
+            let _ = handle.stop.send(true);
+        }
+    }
+    for directive in directives {
+        match handles.get_mut(&directive.run_id) {
+            Some(handle) => *lock(&handle.directive) = directive.clone(),
+            None => {
+                let Some(tap) = taps.get(&directive.run_id) else {
+                    continue;
+                };
+                let handle = start_run_log_stream(
+                    http,
+                    server_url,
+                    agent_id,
+                    session,
+                    Arc::clone(tap),
+                    directive.clone(),
+                );
+                handles.insert(directive.run_id, handle);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,7 +397,16 @@ async fn main() -> anyhow::Result<()> {
     let config = config::Config::parse();
     let base_capacity = config::capacity()?;
     let mut capacity = base_capacity;
-    config::init_tracing(&config.log);
+    let log_buffer = config::init_tracing(&config.log);
+    // Identifies this process so the server drops the previous stream's lines
+    // when the sequence numbers restart.
+    let log_session = Uuid::new_v4();
+    // Opened and closed by directives from the server while a console watches.
+    let mut log_stream: Option<LogStream> = None;
+    // Live output of running executions; buffers exist for every active run but
+    // only leave the node while one of them is watched.
+    let mut run_log_taps: HashMap<Uuid, Arc<executor::RunLogTap>> = HashMap::new();
+    let mut run_log_streams: HashMap<Uuid, RunLogStreamHandle> = HashMap::new();
     let http = client::build(&config.token)?;
     let workspace_ids = client::workspace_ids(&http, &config.server_url).await?;
     let mut seen = HashSet::new();
@@ -197,8 +434,19 @@ async fn main() -> anyhow::Result<()> {
         labels: config::parse_labels(&config.labels)?,
         label: String::new(),
         capacity: base_capacity as i64,
+        protocol_version: AGENT_PROTOCOL_VERSION,
     };
     let agent_id = client::register(&http, &config.server_url, &registration).await?;
+    info!(
+        agent = %registration.name,
+        hostname = %registration.hostname,
+        %agent_id,
+        server = %config.server_url,
+        workspaces = workspace_ids.len(),
+        capacity = base_capacity,
+        protocol = AGENT_PROTOCOL_VERSION,
+        "agent started"
+    );
     let supports_releases = releases::supported(&config.server_url);
     let (completed_tx, mut completed_rx) =
         mpsc::channel::<(usize, TaskResultRequest)>(MAX_AGENT_ACTIVE_RUNS);
@@ -235,6 +483,7 @@ async fn main() -> anyhow::Result<()> {
             Some((index, result)) = completed_rx.recv() => {
                 running -= 1;
                 workspaces[index].running.remove(&result.run_id);
+                run_log_taps.remove(&result.run_id);
                 workspaces[index].results.push_back(result);
                 flush_at.get_or_insert(Instant::now() + FLUSH_WINDOW);
                 continue;
@@ -291,8 +540,12 @@ async fn main() -> anyhow::Result<()> {
             supports_execution_options: true,
             long_poll: true,
             registration: registration.clone(),
+            protocol_version: AGENT_PROTOCOL_VERSION,
             agent_id: Some(agent_id),
             occupied_slots: Some(running + pending),
+            // Lines travel on the dedicated stream, not on the contact payload.
+            log_session: None,
+            logs: Vec::new(),
             capacity: if periodic && shutdown.is_none() {
                 capacity.saturating_sub(running + pending)
             } else {
@@ -300,7 +553,20 @@ async fn main() -> anyhow::Result<()> {
             },
             workspaces: entries,
         };
-        let response = client::contact(&http, &config.server_url, &request).await;
+        // A contact can stay open for the whole poll interval. When a run
+        // finishes meanwhile, drop the request and resend right away so the
+        // result reaches the server promptly.
+        let response = tokio::select! {
+            response = client::contact(&http, &config.server_url, &request) => response,
+            Some((index, result)) = completed_rx.recv() => {
+                running -= 1;
+                workspaces[index].running.remove(&result.run_id);
+                run_log_taps.remove(&result.run_id);
+                workspaces[index].results.push_back(result);
+                flush_at = Some(Instant::now());
+                continue;
+            }
+        };
         let mut leased = 0;
         let mut transient = false;
         match response {
@@ -309,14 +575,62 @@ async fn main() -> anyhow::Result<()> {
                     .effective_capacity
                     .filter(|capacity| (1..=MAX_AGENT_ACTIVE_RUNS).contains(capacity))
                     .unwrap_or(base_capacity);
+                match (log_stream.as_mut(), response.log_stream.clone()) {
+                    (None, Some(directive)) => {
+                        info!(
+                            interval_ms = directive.interval_ms,
+                            "log stream opened by console"
+                        );
+                        log_stream = Some(start_log_stream(
+                            &http,
+                            &config.server_url,
+                            agent_id,
+                            log_session,
+                            Arc::clone(&log_buffer),
+                            directive,
+                        ));
+                    }
+                    (Some(_), None) => {
+                        if let Some(stream) = log_stream.take() {
+                            let _ = stream.stop.send(true);
+                            info!("log stream closed");
+                        }
+                    }
+                    (Some(stream), Some(directive)) => {
+                        *lock(&stream.directive) = directive;
+                    }
+                    (None, None) => {}
+                }
+                sync_run_log_streams(
+                    &mut run_log_streams,
+                    &response.run_log_streams,
+                    &run_log_taps,
+                    &http,
+                    &config.server_url,
+                    agent_id,
+                    log_session,
+                );
                 let release_retention_count = response.release_retention_count as usize;
                 retry = Duration::from_secs(1);
                 if (1..=MAX_AGENT_POLL_INTERVAL_SECS).contains(&response.poll_interval_secs) {
                     interval = Duration::from_secs(response.poll_interval_secs);
                 }
-                for (index, reply) in order.iter().copied().zip(response.workspaces) {
+                let replies = response.workspaces;
+                if replies.len() != order.len() {
+                    warn!(
+                        expected = order.len(),
+                        received = replies.len(),
+                        "server returned an unexpected number of workspace replies"
+                    );
+                }
+                for (index, reply) in order.iter().copied().zip(replies) {
                     let ws = &mut workspaces[index];
                     if ws.id.as_ref().is_some_and(|id| id != &reply.workspace_id) {
+                        warn!(
+                            expected = ?ws.id,
+                            received = %reply.workspace_id,
+                            "dropping a workspace reply for a different workspace"
+                        );
                         continue;
                     }
                     if let Some(error) = &reply.error {
@@ -366,12 +680,15 @@ async fn main() -> anyhow::Result<()> {
                                 .map(|(_, path)| path.clone())
                         });
                         let log_capture = response.log_capture;
+                        let tap = executor::RunLogTap::new();
+                        run_log_taps.insert(task.run_id, Arc::clone(&tap));
                         tokio::spawn(async move {
                             let result = executor::execute_managed(
                                 agent_id,
                                 &task,
                                 release.as_deref(),
                                 log_capture,
+                                Some(tap),
                                 stop_rx,
                             )
                             .await;
@@ -419,11 +736,22 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             Err(err) => {
-                warn!(error = %err, retry_in = ?retry, "agent contact failed");
+                if err.to_string().contains("protocol") {
+                    warn!(
+                        error = %err,
+                        retry_in = ?retry,
+                        "the server rejected this agent's protocol version; upgrade the agent binary"
+                    );
+                } else {
+                    warn!(error = %err, retry_in = ?retry, "agent contact failed");
+                }
                 next_request = Instant::now() + retry;
                 retry = (retry * 2).min(interval);
             }
         }
+    }
+    if let Some(stream) = log_stream.take() {
+        let _ = stream.stop.send(true);
     }
     Ok(())
 }

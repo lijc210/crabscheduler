@@ -21,7 +21,7 @@ A Rust-based distributed task scheduler: **central scheduling + remote execution
 - **Workflows**: steps run sequentially, and the next step only starts after the previous one succeeds
 - **Fault recovery**: expired leases are marked failed; silent agents are shown as offline
 - **Concurrency control**: per-job concurrency limits are enforced atomically in SQL
-- **Observability**: structured logs, captured output (256 KiB per stream by default, configurable), dashboard metrics
+- **Observability**: structured logs, captured output (256 KiB per stream by default, configurable), live logs for agents and for the control-plane node itself, live output of a running execution, dashboard metrics
 - **No external database**: SQLite with embedded migrations
 
 ## Architecture
@@ -79,6 +79,16 @@ Open <http://127.0.0.1:8080>. If port 8080 is taken:
 CS_HOST_PORT=18080 docker compose up -d
 ```
 
+Images use `latest` by default. Pin the server and agent versions with `CS_SERVER_TAG` and
+`CS_AGENT_TAG` (or put them in the project-root `.env`):
+
+```bash
+CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
+```
+
+These are Compose interpolation variables and are not read from `.env.server` /
+`.env.agent`.
+
 The console only binds to the host loopback address by default. For remote access, terminate HTTPS in
 a reverse proxy, preserve the browser's `Host` header, and set `CS_AUTH_COOKIE_SECURE=true` in
 `.env.server`.
@@ -105,6 +115,9 @@ cp .env.agent.example .env.agent
 The two programs start the control plane and the execution agent separately. On Windows, use the
 corresponding `.exe` files. The server and agent load `.env.server` and `.env.agent` from the current
 working directory.
+
+Server and agent must be upgraded together: an agent with an outdated protocol is rejected by the
+server (the console flags it next to the agent version) instead of silently going quiet.
 
 ### Local development
 
@@ -186,8 +199,19 @@ Generate independent secrets for the admin password and the agent token with `op
   restores jobs, workflows, settings and users as YAML.
 - **Execution logs**: agents truncate and report stdout/stderr, and the server stores them per workspace.
   Retention policies cover runs, server releases and agent-local releases.
+- **Live output**: the run detail dialog has an "Output" and a "Live" tab. A running execution streams
+  stdout/stderr while it runs, with stderr in red, auto-scroll on by default and a pause button. Lines
+  are pulled only while the tab is open, kept in memory only, and discarded as soon as the agent reports
+  the result or the process exits; the archived "Output" tab remains the record of what happened. All
+  three log panels show local timestamps as `2026/12/02 15:39:07`.
+- **Run history**: split into scheduled, resident and workflow tabs; the page heading and app-bar title
+  follow the selected tab, as do the settings tabs (users / general / server node).
 - **Agent management**: admins can pause/resume task acceptance, adjust capacity, and clean up retired
   offline agents.
+- **Control-plane node**: "Settings → Server node" lists the control-plane process the way agents are
+  listed — hostname, listen address, status, start time and uptime, version, workspace count, online
+  agents, and running/queued run counts — refreshed every 30 seconds. The icon next to the node name
+  opens its own runtime log (memory only, last 2000 lines, cleared on restart).
 
 See [`AGENTS.md`](AGENTS.md#运行时行为) for edge cases, storage layout and upgrade migration details.
 
@@ -219,11 +243,15 @@ make web-dev      # Frontend dev server (proxies /api to 8080)
 ## Roadmap
 
 <!--- [ ] Bidirectional gRPC stream between agents and the server (lower-latency push and log streaming)-->
-- [ ] PostgreSQL support and migration adaptation
-- [ ] Full RBAC and audit logging
-- [ ] Dependency orchestration and job groups
-- [ ] Leader election for multiple schedulers
-- [ ] Live streaming and archival of run logs
+
+<!--- [ ] PostgreSQL support and migration adaptation-->
+
+<!--- [ ] Full RBAC and audit logging-->
+
+- [ ] Step dependency orchestration (DAG)
+
+<!--- [ ] Leader election for multiple schedulers-->
+
 - [ ] Kubernetes deployment manifests (Helm / manifests)
 
 ## License

@@ -1,8 +1,8 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">执行记录</h1>
-      <div class="page-subtitle">所有任务的运行历史，点击行查看输出详情</div>
+      <h1 class="page-title">{{ pageTitle }}</h1>
+      <div class="page-subtitle">{{ recordKindLabel }}的运行历史，点击行查看输出详情</div>
     </div>
     <div class="d-flex align-center flex-wrap ga-2">
       <RefreshIntervalSelect v-model="refreshSecs" />
@@ -12,10 +12,7 @@
     </div>
   </div>
 
-  <v-tabs class="mb-4" color="primary" aria-label="执行记录类型">
-    <v-tab to="/runs">任务记录</v-tab>
-    <v-tab to="/workflow-runs">工作流记录</v-tab>
-  </v-tabs>
+  <RunNavTabs />
 
   <v-alert
     v-if="error"
@@ -119,7 +116,7 @@
         </tr>
         <tr v-if="!loading && runs.length === 0" role="row">
           <td colspan="7" role="cell">
-            <div class="empty-hint">没有符合条件的执行记录。</div>
+            <div class="empty-hint">没有符合条件的{{ recordKindLabel }}记录。</div>
           </td>
         </tr>
       </tbody>
@@ -160,6 +157,7 @@ import { agentsApi, jobsApi, runsApi } from '@/api'
 import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
+import RunNavTabs from '@/components/RunNavTabs.vue'
 import StatusChip from '@/components/StatusChip.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import type { AgentOverview, JobRun, JobView, RunStatus } from '@/types'
@@ -180,6 +178,12 @@ const filterJob = ref('')
 const filterAgent = ref('')
 const route = useRoute()
 
+/// 常驻任务记录与定时任务记录共用本视图，只按任务类型区分数据。
+const isDaemonView = computed(() => route.name === 'daemon-runs')
+const recordKindLabel = computed(() => (isDaemonView.value ? '常驻任务' : '定时任务'))
+/// Matches the tab that is selected, and the route meta used by the app bar.
+const pageTitle = computed(() => `${recordKindLabel.value}记录`)
+
 const jobs = ref<JobView[]>([])
 const agents = ref<AgentOverview[]>([])
 
@@ -198,7 +202,10 @@ const statusOptions = [
 
 const jobOptions = computed(() => [
   { title: '全部任务', value: '' },
-  ...jobs.value.map((job) => ({ title: job.name, value: job.id })),
+  // 只列出与当前标签同类型的任务，避免选中后必然得到空列表。
+  ...jobs.value
+    .filter((job) => job.resident === isDaemonView.value)
+    .map((job) => ({ title: job.name, value: job.id })),
 ])
 const agentOptions = computed(() => {
   const options = [
@@ -227,6 +234,7 @@ async function load() {
       jobId: filterJob.value || undefined,
       agentId: filterAgent.value || undefined,
       status: filterStatus.value as RunStatus | '',
+      resident: isDaemonView.value,
       limit,
       offset: offset.value,
     })
@@ -263,6 +271,16 @@ function openRun(run: JobRun) {
 watch([filterJob, filterAgent, filterStatus], () => {
   offset.value = 0
   void load()
+})
+
+// 两类记录共用同一个组件实例，切换标签不会重新挂载，因此这里重置分页与任务
+// 筛选（两类任务互不相交）并主动重新拉取，否则列表会停留在上一个标签的数据。
+watch(isDaemonView, () => {
+  offset.value = 0
+  runDialogOpen.value = false
+  const hadJobFilter = filterJob.value !== ''
+  filterJob.value = ''
+  if (!hadJobFilter) void load()
 })
 
 onMounted(loadJobs)

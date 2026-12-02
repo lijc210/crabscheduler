@@ -134,8 +134,9 @@ import { useDisplay } from 'vuetify'
 
 import { useAppTheme } from '@/composables/useTheme'
 import { initializeWorkspaces } from '@/api/client'
-import { consoleIdentity, isAdmin, logout } from '@/api/auth'
+import { consoleIdentity, logout } from '@/api/auth'
 import { isThemeMode } from '@/theme'
+import { resolvePageTitle } from '@/utils/pageTitle'
 
 const route = useRoute()
 const router = useRouter()
@@ -218,9 +219,7 @@ function handleThemeChange(value: unknown): void {
   if (isThemeMode(value)) setMode(value)
 }
 
-const currentTitle = computed(() =>
-  typeof route.meta.title === 'string' ? route.meta.title : 'Crabscheduler',
-)
+const currentTitle = computed(() => resolvePageTitle(route))
 
 const navItems = computed(() => [
   { title: '总览', icon: 'mdi-view-dashboard-outline', to: '/' },
@@ -228,8 +227,7 @@ const navItems = computed(() => [
   { title: '脚本管理', icon: 'mdi-file-code-outline', to: '/scripts' },
   { title: '执行记录', icon: 'mdi-history', to: '/runs' },
   { title: '执行节点', icon: 'mdi-server-network', to: '/agents' },
-  { title: '配置管理', icon: 'mdi-tune-variant', to: '/settings' },
-  ...(isAdmin.value ? [{ title: '用户管理', icon: 'mdi-account-cog-outline', to: '/users' }] : []),
+  { title: '管理节点', icon: 'mdi-cog-outline', to: '/settings' },
 ])
 
 /// 常驻任务与定时任务共用 /jobs 入口，侧边栏保持同一项高亮；其余入口沿用默认匹配。

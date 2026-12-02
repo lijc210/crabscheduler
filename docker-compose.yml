@@ -13,9 +13,17 @@
 #   Script release sync requires HTTPS (or loopback HTTP). The default
 #   container-name URL is plain HTTP, so published versions are not synced.
 #   Configure a TLS reverse proxy and an https URL to use released scripts.
+#
+# 镜像版本 / Image versions:
+#   默认使用 latest，可用 CS_SERVER_TAG / CS_AGENT_TAG 固定版本：
+#   CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
+#   这两个变量与 CS_HOST_PORT 一样是 Compose 插值，只在 shell 或项目根 .env 中读取，
+#   不要写进 .env.server / .env.agent（那是容器内环境文件）。
+#   They are Compose interpolation variables read from the shell or the
+#   project-root .env, not from env_file.
 services:
   crabscheduler-server:
-    image: ghcr.io/lijc210/crabscheduler-server:latest
+    image: ghcr.io/lijc210/crabscheduler-server:${CS_SERVER_TAG:-latest}
     container_name: crabscheduler-server
     build:
       context: .
@@ -52,7 +60,7 @@ services:
       start_period: 10s
 
   crabscheduler-agent:
-    image: ghcr.io/lijc210/crabscheduler-agent:latest
+    image: ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG:-latest}
     container_name: crabscheduler-agent
     build:
       context: .

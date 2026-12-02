@@ -86,23 +86,36 @@
           </v-col>
         </v-row>
 
-        <div class="detail-label mb-2">标准输出 (stdout)</div>
-        <v-progress-linear v-if="loading" indeterminate color="primary" aria-label="正在读取执行日志" />
-        <v-alert v-else-if="loadError" type="error" variant="tonal" role="alert">
-          无法读取执行日志：{{ loadError }}
-          <v-btn variant="text" @click="reloadKey++">重试</v-btn>
-        </v-alert>
-        <template v-else>
-          <pre class="code-block">{{ run.output || '（无输出）' }}</pre>
-          <template v-if="run.stderr">
-            <div class="d-flex align-center justify-space-between ga-2 mt-4">
-              <div class="detail-label">标准错误 (stderr)</div>
-              <v-btn icon="mdi-content-copy" variant="text" size="small" aria-label="复制标准错误"
-                @click="copyOutput(run.stderr)" />
-            </div>
-            <pre class="code-block">{{ run.stderr }}</pre>
-          </template>
-        </template>
+        <v-tabs v-model="tab" color="primary" density="compact" class="mb-3" aria-label="执行详情视图">
+          <v-tab value="output">输出</v-tab>
+          <v-tab value="live">实时</v-tab>
+        </v-tabs>
+
+        <v-window v-model="tab">
+          <v-window-item value="output">
+            <div class="detail-label mb-2">标准输出 (stdout)</div>
+            <v-progress-linear v-if="loading" indeterminate color="primary" aria-label="正在读取执行日志" />
+            <v-alert v-else-if="loadError" type="error" variant="tonal" role="alert">
+              无法读取执行日志：{{ loadError }}
+              <v-btn variant="text" @click="reloadKey++">重试</v-btn>
+            </v-alert>
+            <template v-else>
+              <pre class="code-block">{{ run.output || '（无输出）' }}</pre>
+              <template v-if="run.stderr">
+                <div class="d-flex align-center justify-space-between ga-2 mt-4">
+                  <div class="detail-label">标准错误 (stderr)</div>
+                  <v-btn icon="mdi-content-copy" variant="text" size="small" aria-label="复制标准错误"
+                    @click="copyOutput(run.stderr)" />
+                </div>
+                <pre class="code-block">{{ run.stderr }}</pre>
+              </template>
+            </template>
+          </v-window-item>
+
+          <v-window-item value="live">
+            <RunLiveLogs v-if="run" :run="run" :active="tab === 'live' && open" />
+          </v-window-item>
+        </v-window>
       </v-card-text>
 
       <v-card-actions class="px-6 pb-5">
@@ -125,6 +138,7 @@ import { runsApi } from '@/api'
 import type { JobRun } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'
 
+import RunLiveLogs from './RunLiveLogs.vue'
 import StatusChip from './StatusChip.vue'
 
 const { xs } = useDisplay()
@@ -139,6 +153,8 @@ const emit = defineEmits<{
 }>()
 
 const copied = ref(false)
+/// Running executions open on the live tab; finished ones on the archive.
+const tab = ref<'output' | 'live'>('output')
 const detail = ref<JobRun | null>(null)
 const run = computed(() => detail.value ?? props.run)
 const loading = ref(false)
@@ -151,6 +167,7 @@ const open = computed({
 })
 
 watch([open, () => props.run?.id, reloadKey], async ([visible, id], _previous, onCleanup) => {
+  tab.value = visible && props.run?.status === 'running' ? 'live' : 'output'
   detail.value = null
   loadError.value = ''
   loading.value = Boolean(visible && id)

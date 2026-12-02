@@ -395,6 +395,58 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
     )
     .await;
     assert_eq!(all_agents.as_array().unwrap().len(), 3);
+    // Server logs are administrator-only; the page is hidden for other roles.
+    let server_logs = json_body(
+        send(
+            &app,
+            "GET",
+            "/logs",
+            Value::Null,
+            &[("cookie", admin_cookie.as_str())],
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert!(server_logs["bind"].is_string());
+    assert!(server_logs["startedAt"].is_string());
+    assert!(server_logs["entries"].is_array());
+    send(&app, "GET", "/logs", Value::Null, &member, S::FORBIDDEN).await;
+
+    // The "server node" page describes this control-plane process.
+    let server_node = json_body(
+        send(
+            &app,
+            "GET",
+            "/server-node",
+            Value::Null,
+            &[("cookie", admin_cookie.as_str())],
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert!(server_node["name"].is_string());
+    assert!(server_node["bind"].is_string());
+    assert!(server_node["version"].is_string());
+    assert!(server_node["startedAt"].is_string());
+    assert!(server_node["uptimeSecs"].as_i64().unwrap() >= 0);
+    assert!(server_node["workspaceCount"].as_u64().unwrap() >= 1);
+    assert!(server_node["totalAgents"].as_i64().unwrap() >= 0);
+    assert!(
+        server_node["onlineAgents"].as_i64().unwrap()
+            <= server_node["totalAgents"].as_i64().unwrap()
+    );
+    send(
+        &app,
+        "GET",
+        "/server-node",
+        Value::Null,
+        &member,
+        S::FORBIDDEN,
+    )
+    .await;
+
     send(&app, "POST", "/jobs", json!({}), &member, S::FORBIDDEN).await;
     send(&app, "GET", "/users", Value::Null, &member, S::FORBIDDEN).await;
     send(
@@ -643,7 +695,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     .await;
     send(&app, "GET", "/users", Value::Null, &member, S::FORBIDDEN).await;
 
-    let registration = json!({"registration":{"name":"test-node","hostname":"test-host", "os":"linux","arch":"arm64","version":"test","capacity":1},"capacity":0,"workspaces":[{"workspaceId":"ops"}]});
+    let registration = json!({"registration":{"name":"test-node","hostname":"test-host", "os":"linux","arch":"arm64","version":"test","capacity":1},"protocolVersion":2,"capacity":0,"workspaces":[{"workspaceId":"ops"}]});
     let response = send(
         &app,
         "POST",

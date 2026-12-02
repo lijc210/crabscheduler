@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use cs_core::api::{
-    AgentContactRequest, AgentContactResponse, AgentRegisterRequest, AgentRegisterResponse,
-    AgentReleaseReport, HeartbeatRequest, HeartbeatResponse, PollRequest, PollResponse,
+    AgentContactRequest, AgentContactResponse, AgentLogPushRequest, AgentLogPushResponse,
+    AgentRegisterRequest, AgentRegisterResponse, AgentReleaseReport, AgentRunLogPushRequest,
+    AgentRunLogPushResponse, HeartbeatRequest, HeartbeatResponse, PollRequest, PollResponse,
     TaskResultRequest, AGENT_POLL_INTERVAL_HEADER, MAX_AGENT_POLL_INTERVAL_SECS,
 };
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
@@ -41,6 +42,34 @@ pub async fn contact(
 ) -> anyhow::Result<AgentContactResponse> {
     let response = client
         .post(endpoint(server_url, "/api/v1/agent/contact"))
+        .json(request)
+        .send()
+        .await?;
+    Ok(ensure_success(response).await?.json().await?)
+}
+
+/// Push one batch from the dedicated log stream that a console opened.
+pub async fn push_logs(
+    client: &Client,
+    server_url: &str,
+    request: &AgentLogPushRequest,
+) -> anyhow::Result<AgentLogPushResponse> {
+    let response = client
+        .post(endpoint(server_url, "/api/v1/agent/logs"))
+        .json(request)
+        .send()
+        .await?;
+    Ok(ensure_success(response).await?.json().await?)
+}
+
+/// Push the live output of one running execution.
+pub async fn push_run_logs(
+    client: &Client,
+    server_url: &str,
+    request: &AgentRunLogPushRequest,
+) -> anyhow::Result<AgentRunLogPushResponse> {
+    let response = client
+        .post(endpoint(server_url, "/api/v1/agent/run-logs"))
         .json(request)
         .send()
         .await?;

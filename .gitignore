@@ -24,3 +24,6 @@ web/coverage
 .idea
 .vscode/*
 !.vscode/extensions.json
+
+# Local agent workspace notes
+.workbuddy/

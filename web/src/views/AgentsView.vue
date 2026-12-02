@@ -23,6 +23,7 @@
       <div class="page-subtitle">预计下次上报按最近心跳和上报间隔估算。到点后页面会短时间加快刷新，等待节点确认版本就绪。</div>
       <div class="page-subtitle">停止接收新任务不影响节点心跳，已领取的任务仍会执行并回传结果。</div>
       <div class="page-subtitle">节点退役时，先在部署端停止 Agent，等节点显示离线后再到「更多操作」清理记录。</div>
+      <div class="page-subtitle">「查看日志」显示节点自身运行日志，仅在打开面板期间推送（约 1 秒一次），关闭后自动停止；仅保留最近 500 行，服务端重启后清空。</div>
       <template v-if="heartbeatPolicy">
         <div class="page-subtitle">
           Agent 上报间隔：{{ heartbeatPolicy.pollIntervalSecs }} 秒（服务端统一配置）
@@ -88,7 +89,11 @@
     <tbody role="rowgroup">
       <tr v-for="agent in filteredAgents" :key="agent.id" role="row">
         <td role="cell">
-          <span class="font-weight-medium">{{ agent.name }}</span>
+          <div class="d-flex align-center ga-1">
+            <span class="font-weight-medium">{{ agent.name }}</span>
+            <v-btn icon="mdi-console-line" variant="text" size="x-small"
+              :aria-label="`查看 ${agent.name} 的实时日志`" title="查看实时日志" @click="openLogs(agent)" />
+          </div>
         </td>
         <td role="cell" data-label="状态">
           <div class="d-flex align-center flex-wrap ga-1">
@@ -116,6 +121,12 @@
           <div v-if="nextReports.has(agent.id)" class="text-caption text-medium-emphasis">
             {{ nextReports.get(agent.id) }}
           </div>
+          <div v-if="releaseReport(agent)" class="text-caption"
+            :class="releaseReport(agent)?.stale ? 'text-warning' : 'text-medium-emphasis'"
+            :title="releaseReport(agent)?.hint">
+            <v-icon v-if="releaseReport(agent)?.stale" icon="mdi-alert-outline" size="x-small" class="mr-1" />
+            {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">（状态可能已过期）</template>
+          </div>
           <div v-if="agent.localScriptRelease" class="text-caption release-summary">
             {{ agent.localScriptRelease.summary || '—' }}
           </div>
@@ -132,7 +143,11 @@
           <router-link :to="{ name: 'runs', query: { agentId: agent.id, status: 'running' } }"
             :aria-label="`查看 ${agent.name} 的 ${agent.runningCount} 条运行中记录`">{{ agent.runningCount }}</router-link>
         </td>
-        <td role="cell" data-label="Agent 版本" class="mono">{{ agent.version }}</td>
+        <td role="cell" data-label="Agent 版本">
+          <span class="mono">{{ agent.version }}</span>
+          <v-chip v-if="agent.protocolOutdated" color="warning" size="x-small" variant="tonal" label class="ml-2"
+            title="该节点的 Agent 协议版本低于服务端要求，请升级 Agent 二进制">版本过旧</v-chip>
+        </td>
         <td role="cell" data-label="标签">
           <div v-if="displayAgentLabels(agent).length" class="d-flex flex-wrap justify-end ga-1">
             <v-chip v-for="label in displayAgentLabels(agent)" :key="label" size="x-small" variant="tonal">
@@ -176,6 +191,8 @@
               </div>
             </div>
             <AgentActionsMenu v-if="isAdmin" :agent="agent" @capacity="openCapacity(agent)" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
+            <v-btn icon="mdi-console-line" variant="text" size="small"
+              :aria-label="`查看 ${agent.name} 的实时日志`" title="查看实时日志" @click="openLogs(agent)" />
           </div>
 
           <v-divider class="my-4" />
@@ -193,6 +210,11 @@
               </div>
               <div v-if="nextReports.has(agent.id)" class="text-caption text-medium-emphasis">
                 {{ nextReports.get(agent.id) }}
+              </div>
+              <div v-if="releaseReport(agent)" class="text-caption text-end"
+                :class="releaseReport(agent)?.stale ? 'text-warning' : 'text-medium-emphasis'"
+                :title="releaseReport(agent)?.hint">
+                {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">（状态可能已过期）</template>
               </div>
             </div>
           </div>
@@ -217,7 +239,11 @@
           </div>
           <div class="agent-row">
             <span class="agent-label">Agent 版本</span>
-            <span class="mono">{{ agent.version }}</span>
+            <span>
+              <span class="mono">{{ agent.version }}</span>
+              <v-chip v-if="agent.protocolOutdated" color="warning" size="x-small" variant="tonal" label class="ml-2"
+                title="该节点的 Agent 协议版本低于服务端要求，请升级 Agent 二进制">版本过旧</v-chip>
+            </span>
           </div>
           <div class="agent-row">
             <span class="agent-label">最近心跳</span>
@@ -321,6 +347,8 @@
     </v-card>
   </v-dialog>
 
+  <AgentLogsDialog v-model="logsOpen" :agent="logTarget" />
+
   <v-snackbar
     v-model="snackbar.open"
     :color="snackbar.color"
@@ -337,6 +365,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { agentsApi } from '@/api'
 import { isAdmin } from '@/api/auth'
 import AgentActionsMenu from '@/components/AgentActionsMenu.vue'
+import AgentLogsDialog from '@/components/AgentLogsDialog.vue'
 import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
@@ -436,6 +465,22 @@ function resetFilters() {
   filterRelease.value = ''
 }
 
+const logsOpen = ref(false)
+const logTarget = ref<AgentOverview | null>(null)
+
+function openLogs(agent: AgentOverview) {
+  logTarget.value = agent
+  logsOpen.value = true
+}
+
+// Keep the open log dialog bound to the freshest snapshot of its node, so its
+// status chip and hostname follow the periodic list refresh.
+watch(agents, (list) => {
+  const current = logTarget.value
+  if (!current) return
+  logTarget.value = list.find(agent => agent.id === current.id) ?? current
+})
+
 const heartbeatPolicy = ref<AgentHeartbeatPolicy | null>(null)
 const loading = ref(false)
 const error = ref<string | null>(null)
@@ -480,6 +525,47 @@ const nextReports = computed(() => new Map(Array.from(pendingReports.value, ([id
   const seconds = Math.ceil((report.checkAfter - now.value) / 1000)
   return [id, seconds > 0 ? `预计 ${seconds} 秒后上报` : '等待节点确认版本']
 })))
+
+interface ReleaseReport {
+  text: string
+  stale: boolean
+  hint: string
+}
+
+// Keep relative timestamps (heartbeat, version report) fresh even when no
+// release confirmation is pending; the pending timer above only runs then.
+watch(() => agents.value.length > 0, (hasAgents, _, onCleanup) => {
+  if (!hasAgents) return
+  const timer = window.setInterval(() => { now.value = Date.now() }, 5_000)
+  onCleanup(() => window.clearInterval(timer))
+})
+
+// A node that stops reporting after an upgrade keeps its last known release
+// state forever, so surface how old that snapshot is.
+const staleReportAfterMs = computed(() => Math.max((heartbeatPolicy.value?.pollIntervalSecs ?? 5) * 3_000, 120_000))
+
+const releaseReports = computed(() => {
+  const reports = new Map<string, ReleaseReport>()
+  for (const agent of agents.value) {
+    const reportedAt = agent.scriptRelease?.reportedAt
+    if (!reportedAt) continue
+    const at = Date.parse(reportedAt)
+    if (!Number.isFinite(at)) continue
+    const stale = now.value - at > staleReportAfterMs.value
+    reports.set(agent.id, {
+      text: `版本状态上报于 ${formatRelative(reportedAt)}`,
+      stale,
+      hint: stale
+        ? '节点已长时间未上报版本状态，Agent 可能已停止工作或版本过旧'
+        : '节点最近一次上报脚本版本状态的时间',
+    })
+  }
+  return reports
+})
+
+function releaseReport(agent: AgentOverview) {
+  return releaseReports.value.get(agent.id)
+}
 
 const releaseStates: Record<AgentReleaseStatus, { label: string; color: string; hint: string }> = {
   ready: { label: '已就绪', color: 'success', hint: '节点已安装并校验当前发布版本' },

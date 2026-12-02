@@ -1,11 +1,14 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use cs_core::api::{
-    LogCapturePolicy, TaskAssignment, TaskResultRequest, MAX_AGENT_BATCH_RESULT_BYTES,
-    MAX_LOG_CAPTURE_LINES, MAX_LOG_STREAM_KIB,
+    LogCapturePolicy, RunLogEntry, RunLogStreamName, TaskAssignment, TaskResultRequest,
+    MAX_AGENT_BATCH_RESULT_BYTES, MAX_LOG_CAPTURE_LINES, MAX_LOG_STREAM_KIB,
+    MAX_RUN_LOG_LINE_CHARS, RUN_LOG_BUFFER_LINES,
 };
 use cs_core::model::RunStatus;
 use tokio::io::AsyncReadExt;
@@ -23,6 +26,7 @@ pub async fn execute(
     task: &TaskAssignment,
     release: Option<&Path>,
     log_capture: LogCapturePolicy,
+    tap: Option<Arc<RunLogTap>>,
 ) -> TaskResultRequest {
     let started = Instant::now();
     let timeout = Duration::from_secs(
@@ -112,8 +116,18 @@ pub async fn execute(
         }
     };
 
-    let stdout_task = tokio::spawn(read_stream(child.stdout.take(), log_capture));
-    let stderr_task = tokio::spawn(read_stream(child.stderr.take(), log_capture));
+    let stdout_task = tokio::spawn(read_stream(
+        child.stdout.take(),
+        log_capture,
+        tap.clone(),
+        RunLogStreamName::Stdout,
+    ));
+    let stderr_task = tokio::spawn(read_stream(
+        child.stderr.take(),
+        log_capture,
+        tap.clone(),
+        RunLogStreamName::Stderr,
+    ));
 
     let wait_result = if task.resident {
         Ok(child.wait().await)
@@ -145,6 +159,9 @@ pub async fn execute(
 
     let stdout = stdout_task.await.unwrap_or_default();
     let stderr = stderr_task.await.unwrap_or_default();
+    if let Some(tap) = &tap {
+        tap.close();
+    }
 
     let duration_ms = started.elapsed().as_millis() as i64;
     tracing::info!(
@@ -176,10 +193,11 @@ pub async fn execute_managed(
     task: &TaskAssignment,
     release: Option<&Path>,
     log_capture: LogCapturePolicy,
+    tap: Option<Arc<RunLogTap>>,
     mut stop: watch::Receiver<bool>,
 ) -> TaskResultRequest {
     if !task.resident {
-        return execute(agent_id, task, release, log_capture).await;
+        return execute(agent_id, task, release, log_capture, tap).await;
     }
 
     let started = Instant::now();
@@ -190,7 +208,7 @@ pub async fn execute_managed(
         }
 
         let result = tokio::select! {
-            result = execute(agent_id, task, release, log_capture) => result,
+            result = execute(agent_id, task, release, log_capture, tap.clone()) => result,
             _ = stop.changed() => return stopped_result(agent_id, task, started),
         };
 
@@ -248,7 +266,12 @@ fn build_command(script: &str) -> Command {
 ///
 /// Draining matters: if we stopped reading a full pipe the child would block
 /// and never hit its timeout.
-async fn read_stream<R>(reader: Option<R>, policy: LogCapturePolicy) -> String
+async fn read_stream<R>(
+    reader: Option<R>,
+    policy: LogCapturePolicy,
+    tap: Option<Arc<RunLogTap>>,
+    stream: RunLogStreamName,
+) -> String
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -267,8 +290,136 @@ where
             break;
         }
         capture.push(&chunk[..read]);
+        if let Some(tap) = &tap {
+            tap.feed(stream, &chunk[..read]);
+        }
+    }
+    if let Some(tap) = &tap {
+        tap.finish(stream);
     }
     capture.finish()
+}
+
+/// Collects the lines a running process produces so a console can follow them.
+///
+/// Every pipe read still goes through [`StreamCapture`] for the archived
+/// result; this second consumer keeps a bounded window of complete lines. It
+/// never blocks: when the window is full the oldest line is dropped and
+/// counted, because a chatty task must not slow the child process down.
+#[derive(Default)]
+pub struct RunLogTap {
+    inner: Mutex<TapState>,
+}
+
+#[derive(Default)]
+struct TapState {
+    entries: VecDeque<RunLogEntry>,
+    next_seq: u64,
+    stdout_partial: String,
+    stderr_partial: String,
+    dropped: u64,
+    closed: bool,
+}
+
+impl RunLogTap {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Feed raw pipe bytes; complete lines are queued, partials are kept.
+    pub fn feed(&self, stream: RunLogStreamName, bytes: &[u8]) {
+        let mut state = self.lock();
+        let mut buffer = match stream {
+            RunLogStreamName::Stdout => std::mem::take(&mut state.stdout_partial),
+            RunLogStreamName::Stderr => std::mem::take(&mut state.stderr_partial),
+        };
+        buffer.push_str(&String::from_utf8_lossy(bytes));
+        let mut lines = Vec::new();
+        while let Some(index) = buffer.find('\n') {
+            let line: String = buffer.drain(..=index).collect();
+            lines.push(line.trim_end_matches(['\n', '\r']).to_owned());
+        }
+        // A stream that never ends a line (progress bars) must not grow forever.
+        if buffer.chars().count() > MAX_RUN_LOG_LINE_CHARS {
+            lines.push(std::mem::take(&mut buffer));
+        }
+        match stream {
+            RunLogStreamName::Stdout => state.stdout_partial = buffer,
+            RunLogStreamName::Stderr => state.stderr_partial = buffer,
+        }
+        for line in lines {
+            state.push(stream, line);
+        }
+    }
+
+    /// Flush a trailing partial line once the pipe closes.
+    pub fn finish(&self, stream: RunLogStreamName) {
+        let mut state = self.lock();
+        let rest = match stream {
+            RunLogStreamName::Stdout => std::mem::take(&mut state.stdout_partial),
+            RunLogStreamName::Stderr => std::mem::take(&mut state.stderr_partial),
+        };
+        if !rest.is_empty() {
+            state.push(stream, rest);
+        }
+    }
+
+    /// The process ended; the stream task sends what is left and stops.
+    pub fn close(&self) {
+        self.lock().closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Lines the window had to drop because nobody drained them in time.
+    pub fn dropped(&self) -> u64 {
+        self.lock().dropped
+    }
+
+    /// Lines with a sequence above `after`, oldest first.
+    pub fn pending(&self, after: u64, limit: usize) -> Vec<RunLogEntry> {
+        let state = self.lock();
+        state
+            .entries
+            .iter()
+            .filter(|entry| entry.seq > after)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TapState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl TapState {
+    fn push(&mut self, stream: RunLogStreamName, text: String) {
+        self.next_seq += 1;
+        self.entries.push_back(RunLogEntry {
+            seq: self.next_seq,
+            at: Utc::now(),
+            stream,
+            text: clamp_line(text),
+        });
+        while self.entries.len() > RUN_LOG_BUFFER_LINES {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+    }
+}
+
+fn clamp_line(text: String) -> String {
+    if text.chars().count() <= MAX_RUN_LOG_LINE_CHARS {
+        return text;
+    }
+    let mut out: String = text.chars().take(MAX_RUN_LOG_LINE_CHARS).collect();
+    out.push('…');
+    out
 }
 
 struct StreamCapture {
@@ -495,6 +646,7 @@ mod tests {
             &task,
             None,
             LogCapturePolicy::default(),
+            None,
             stop_rx,
         )
         .await;
@@ -515,6 +667,7 @@ mod tests {
                 &task,
                 None,
                 LogCapturePolicy::default(),
+                None,
                 stop_rx,
             )
             .await
@@ -523,6 +676,56 @@ mod tests {
         stop_tx.send(true).unwrap();
         let result = execution.await.unwrap();
         assert_eq!(result.status, RunStatus::Canceled);
+    }
+
+    #[test]
+    fn tap_splits_lines_across_reads_and_flushes_the_tail() {
+        let tap = RunLogTap::new();
+        tap.feed(RunLogStreamName::Stdout, b"first\nsec");
+        tap.feed(RunLogStreamName::Stdout, b"ond\n");
+        tap.feed(RunLogStreamName::Stderr, b"oops");
+        tap.finish(RunLogStreamName::Stderr);
+
+        let lines = tap.pending(0, 10);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "first");
+        assert_eq!(lines[1].text, "second");
+        assert_eq!(lines[2].stream, RunLogStreamName::Stderr);
+        assert_eq!(lines[2].text, "oops");
+        assert_eq!(lines[2].seq, 3);
+    }
+
+    #[test]
+    fn tap_keeps_a_bounded_window_and_counts_drops() {
+        let tap = RunLogTap::new();
+        for _ in 0..RUN_LOG_BUFFER_LINES + 3 {
+            tap.feed(RunLogStreamName::Stdout, b"line\n");
+        }
+        let lines = tap.pending(0, RUN_LOG_BUFFER_LINES + 10);
+        assert_eq!(lines.len(), RUN_LOG_BUFFER_LINES);
+        assert_eq!(tap.dropped(), 3);
+        assert_eq!(lines.last().unwrap().seq, RUN_LOG_BUFFER_LINES as u64 + 3);
+    }
+
+    #[test]
+    fn tap_breaks_a_line_that_never_ends() {
+        let tap = RunLogTap::new();
+        let huge = vec![b'x'; MAX_RUN_LOG_LINE_CHARS + 10];
+        tap.feed(RunLogStreamName::Stdout, &huge);
+        let lines = tap.pending(0, 10);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.ends_with('…'));
+    }
+
+    #[test]
+    fn tap_pending_starts_after_the_cursor_and_reports_close() {
+        let tap = RunLogTap::new();
+        tap.feed(RunLogStreamName::Stdout, b"a\nb\nc\n");
+        assert!(tap.pending(2, 10).iter().all(|entry| entry.seq > 2));
+        assert_eq!(tap.pending(2, 10).len(), 1);
+        assert!(!tap.is_closed());
+        tap.close();
+        assert!(tap.is_closed());
     }
 
     #[test]
@@ -588,7 +791,8 @@ mod tests {
             tail_lines: 0,
             ..LogCapturePolicy::default()
         };
-        let output = read_stream(Some(log.as_bytes()), policy).await;
+        let output =
+            read_stream(Some(log.as_bytes()), policy, None, RunLogStreamName::Stdout).await;
         assert_eq!(output.lines().next().unwrap().len(), 256 * 1024);
         let full = read_stream(
             Some(log.as_bytes()),
@@ -596,6 +800,8 @@ mod tests {
                 max_stream_kib: 10240,
                 ..policy
             },
+            None,
+            RunLogStreamName::Stdout,
         )
         .await;
         assert_eq!(full.lines().next().unwrap().len(), max_bytes);
@@ -616,7 +822,8 @@ mod tests {
             tail_lines: 1,
             max_stream_kib: MAX_LOG_STREAM_KIB,
         };
-        let output = read_stream(Some(log.as_bytes()), policy).await;
+        let output =
+            read_stream(Some(log.as_bytes()), policy, None, RunLogStreamName::Stdout).await;
         assert!(output.starts_with("head"));
         assert!(output.contains("end\n… [达到回传大小上限"));
         let data = serde_json::to_vec(&[&output, &output]).unwrap();
@@ -633,8 +840,18 @@ mod tests {
         let (stdout, stderr) = (source("out"), source("err"));
         let policy = LogCapturePolicy::default();
         let (out, err) = tokio::join!(
-            read_stream(Some(stdout.as_bytes()), policy),
-            read_stream(Some(stderr.as_bytes()), policy)
+            read_stream(
+                Some(stdout.as_bytes()),
+                policy,
+                None,
+                RunLogStreamName::Stdout
+            ),
+            read_stream(
+                Some(stderr.as_bytes()),
+                policy,
+                None,
+                RunLogStreamName::Stderr
+            )
         );
         for (text, stream) in [(out, "out"), (err, "err")] {
             let lines = text.lines().collect::<Vec<_>>();
@@ -671,6 +888,7 @@ mod tests {
                 tail_lines: 1,
                 ..LogCapturePolicy::default()
             },
+            None,
         )
         .await;
         assert_eq!(result.output.as_deref(), Some("a1\n… [省略 1 行]\na3\n"));
@@ -723,12 +941,12 @@ mod tests {
         };
         let agent = Uuid::new_v4();
         let policy = LogCapturePolicy::default();
-        let success = execute(agent, &task, Some(root.path()), policy).await;
+        let success = execute(agent, &task, Some(root.path()), policy, None).await;
         assert_eq!(success.status, RunStatus::Succeeded);
         assert_eq!(success.output.as_deref(), Some("job|yes|literal value; $?"));
 
         task.runtime.as_mut().unwrap().program = root.path().join("missing").display().to_string();
-        let failed = execute(agent, &task, Some(root.path()), policy).await;
+        let failed = execute(agent, &task, Some(root.path()), policy, None).await;
         assert_eq!(failed.status, RunStatus::Failed);
         assert!(failed
             .error
@@ -736,7 +954,7 @@ mod tests {
             .contains("failed to start runtime `Test Runtime`"));
 
         task.runtime = None;
-        let failed = execute(agent, &task, Some(root.path()), policy).await;
+        let failed = execute(agent, &task, Some(root.path()), policy, None).await;
         assert_eq!(failed.status, RunStatus::Failed);
         assert!(failed.error.unwrap().contains("no longer configured"));
     }

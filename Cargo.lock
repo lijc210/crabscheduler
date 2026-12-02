@@ -501,6 +501,7 @@ name = "cs-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "cs-core",
  "dotenvy",
@@ -544,6 +545,7 @@ dependencies = [
  "cs-core",
  "dotenvy",
  "git2",
+ "hostname",
  "libc",
  "reqwest",
  "serde",

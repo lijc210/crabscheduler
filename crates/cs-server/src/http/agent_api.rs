@@ -1,16 +1,20 @@
 use std::time::Duration;
 use std::{collections::HashSet, sync::Arc};
 
+use crate::run_log_streams::Ingest;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cs_core::api::WorkspaceContact;
 use cs_core::api::{
-    AgentContactRequest, AgentContactResponse, AgentRegisterRequest, AgentRegisterResponse,
-    AgentReleaseReport, HeartbeatRequest, HeartbeatResponse, PollRequest, PollResponse,
-    ResultReceipt, TaskResultRequest, WorkspaceContactResponse, AGENT_POLL_INTERVAL_HEADER,
-    MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_WORKSPACES,
+    AgentContactRequest, AgentContactResponse, AgentLogPushRequest, AgentLogPushResponse,
+    AgentLogStream, AgentRegisterRequest, AgentRegisterResponse, AgentReleaseReport,
+    AgentRunLogPushRequest, AgentRunLogPushResponse, HeartbeatRequest, HeartbeatResponse,
+    PollRequest, PollResponse, ResultReceipt, RunLogStream, TaskResultRequest,
+    WorkspaceContactResponse, AGENT_LOG_STREAM_INTERVAL_MS, AGENT_POLL_INTERVAL_HEADER,
+    AGENT_PROTOCOL_VERSION, MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS, MAX_AGENT_LOG_ENTRIES,
+    MAX_AGENT_WORKSPACES, MAX_RUN_LOG_ENTRIES, RUN_LOG_STREAM_INTERVAL_MS,
 };
 use cs_core::model::RunStatus;
 use tokio::time::Instant;
@@ -262,6 +266,7 @@ pub async fn contact(
     Json(request): Json<AgentContactRequest>,
 ) -> Result<Json<AgentContactResponse>, ApiError> {
     validate_contact(&batch, &request)?;
+    ensure_supported_protocol(&batch, &request).await?;
     if !request.long_poll || request.capacity == 0 {
         return contact_once(&batch, request).await.map(Json);
     }
@@ -295,6 +300,126 @@ pub async fn contact(
     }
 }
 
+/// Receive lines from an agent's dedicated log stream.
+///
+/// The stream exists only while a console watches the node; lines are cached in
+/// memory and never persisted. Replayed batches are de-duplicated by sequence.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/logs",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = AgentLogPushRequest,
+    responses((status = 200, description = "Lines stored", body = AgentLogPushResponse), (status = 400, description = "Invalid log batch"))
+)]
+pub async fn push_logs(
+    State(batch): State<BatchState>,
+    Json(request): Json<AgentLogPushRequest>,
+) -> Result<Json<AgentLogPushResponse>, ApiError> {
+    if request.entries.len() > MAX_AGENT_LOG_ENTRIES {
+        return Err(ApiError::bad_request(
+            "invalid agent log batch: too many lines",
+        ));
+    }
+    let state = &batch.states[&batch.default_id];
+    let agent = state.primary_store.get_agent(request.agent_id).await?;
+    state
+        .agent_logs
+        .ingest(agent.id, request.session, &request.entries)
+        .await;
+    let (_, latest_seq) = state.agent_logs.cursor(agent.id).await;
+    Ok(Json(AgentLogPushResponse { latest_seq }))
+}
+
+/// Accept a batch of live output for one running execution.
+///
+/// Buffers only exist while a console watches the run, so an unknown or already
+/// finished run answers with `stop` and the agent closes the stream.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agent/run-logs",
+    tag = "Agents",
+    security(("AgentToken" = [])),
+    request_body = AgentRunLogPushRequest,
+    responses((status = 200, description = "Lines stored", body = AgentRunLogPushResponse), (status = 400, description = "Invalid log batch"))
+)]
+pub async fn push_run_logs(
+    State(batch): State<BatchState>,
+    Json(request): Json<AgentRunLogPushRequest>,
+) -> Result<Json<AgentRunLogPushResponse>, ApiError> {
+    if request.entries.len() > MAX_RUN_LOG_ENTRIES {
+        return Err(ApiError::bad_request(
+            "invalid run log batch: too many lines",
+        ));
+    }
+    let state = &batch.states[&batch.default_id];
+    let agent = state.primary_store.get_agent(request.agent_id).await?;
+    let streams = &state.run_log_streams;
+    let ingest = streams.ingest(
+        agent.id,
+        request.run_id,
+        request.session,
+        &request.entries,
+        request.dropped,
+    );
+    let (latest_seq, stop) = match ingest {
+        Ingest::Accepted { latest_seq } => (latest_seq, false),
+        Ingest::Stop => (0, true),
+    };
+    // The run ended: drop the buffer right away, as agreed for live logs.
+    if request.closed {
+        streams.close(request.run_id);
+        return Ok(Json(AgentRunLogPushResponse {
+            latest_seq,
+            stop: true,
+        }));
+    }
+    Ok(Json(AgentRunLogPushResponse { latest_seq, stop }))
+}
+
+/// Refuse agents whose protocol the server can no longer serve.
+///
+/// Older builds silently dropped workspace replies after the response shape
+/// changed, which stranded every leased run. Rejecting them keeps the failure
+/// visible: the agent logs the error on each retry and the console flags the
+/// node, instead of the node looking healthy while doing nothing.
+async fn ensure_supported_protocol(
+    batch: &BatchState,
+    request: &AgentContactRequest,
+) -> Result<(), ApiError> {
+    if request.protocol_version >= AGENT_PROTOCOL_VERSION {
+        return Ok(());
+    }
+    let store = &batch.states[&batch.default_id].primary_store;
+    let registered = match request.agent_id {
+        Some(id) => store.get_agent(id).await.ok(),
+        None => {
+            store
+                .find_agent_by_identity(
+                    request.registration.name.trim(),
+                    request.registration.hostname.trim(),
+                )
+                .await?
+        }
+    };
+    if let Some(agent) = registered {
+        store
+            .record_agent_protocol(agent.id, request.protocol_version)
+            .await?;
+        tracing::warn!(
+            agent = %agent.name,
+            hostname = %agent.hostname,
+            protocol = request.protocol_version,
+            required = AGENT_PROTOCOL_VERSION,
+            "agent protocol is no longer supported; upgrade the agent"
+        );
+    }
+    Err(ApiError::conflict(format!(
+        "agent protocol {} is no longer supported: this server requires {} or newer, upgrade the agent",
+        request.protocol_version, AGENT_PROTOCOL_VERSION
+    )))
+}
+
 fn validate_contact(batch: &BatchState, request: &AgentContactRequest) -> Result<(), ApiError> {
     if !(1..=MAX_AGENT_WORKSPACES).contains(&request.workspaces.len())
         || request
@@ -305,6 +430,11 @@ fn validate_contact(batch: &BatchState, request: &AgentContactRequest) -> Result
             > MAX_AGENT_BATCH_RESULTS
     {
         return Err(ApiError::bad_request("invalid agent batch size"));
+    }
+    if request.logs.len() > MAX_AGENT_LOG_ENTRIES {
+        return Err(ApiError::bad_request(
+            "invalid agent log batch: too many lines",
+        ));
     }
     let mut seen = HashSet::new();
     if request
@@ -381,6 +511,22 @@ async fn contact_once(
         .primary_store
         .update_agent_registration(agent_id, &request.registration)
         .await?;
+    // The request-level field is authoritative; the embedded registration is
+    // only used for the node's descriptive metadata.
+    if registered.protocol_version != request.protocol_version {
+        batch.states[&batch.default_id]
+            .primary_store
+            .record_agent_protocol(agent_id, request.protocol_version)
+            .await?;
+    }
+    // Node logs are global, so they are cached once per batch rather than per
+    // workspace. Replayed long-poll iterations are de-duplicated by sequence.
+    if !request.logs.is_empty() {
+        batch.states[&batch.default_id]
+            .agent_logs
+            .ingest(agent_id, request.log_session, &request.logs)
+            .await;
+    }
     let agent = ContactAgent { id: agent_id };
     let base_capacity = request
         .registration
@@ -446,12 +592,44 @@ async fn contact_once(
         replies.push(reply);
     }
     let settings = batch.states[&batch.default_id].runtime_config.get();
+    // Logs ride a dedicated stream that only exists while somebody is looking
+    // at the node's log panel; the directive below opens and closes it.
+    let log_stream = if batch.states[&batch.default_id]
+        .log_watches
+        .is_active(agent_id)
+    {
+        let (session, after_seq) = batch.states[&batch.default_id]
+            .agent_logs
+            .cursor(agent_id)
+            .await;
+        Some(AgentLogStream {
+            interval_ms: AGENT_LOG_STREAM_INTERVAL_MS,
+            session,
+            after_seq,
+        })
+    } else {
+        None
+    };
+    // Live run output is only pushed for runs whose panel is open somewhere.
+    let run_log_streams = batch.states[&batch.default_id]
+        .run_log_streams
+        .watched_by(agent_id)
+        .into_iter()
+        .map(|(run_id, session, after_seq)| RunLogStream {
+            run_id,
+            session,
+            after_seq,
+            interval_ms: RUN_LOG_STREAM_INTERVAL_MS,
+        })
+        .collect();
     Ok(AgentContactResponse {
         agent_id,
         poll_interval_secs: settings.agent_heartbeat.poll_interval_secs,
         log_capture: settings.log_capture,
         release_retention_count: settings.retention.agent_release_retention_count,
         effective_capacity,
+        log_stream,
+        run_log_streams,
         workspaces: replies,
     })
 }
@@ -487,6 +665,10 @@ async fn contact_workspace(
         } else {
             Err(ApiError::conflict("result belongs to a different node"))
         };
+        if receipt.is_ok() {
+            // The run is archived now; live lines are not kept.
+            state.run_log_streams.close(result.run_id);
+        }
         reply.results.push(match receipt {
             Ok(()) => ResultReceipt {
                 run_id: result.run_id,
@@ -538,6 +720,7 @@ pub async fn submit_result(
     }
 
     state.store.finish_run(&request).await?;
+    state.run_log_streams.close(request.run_id);
     tracing::info!(
         run = %request.run_id,
         agent = %request.agent_id,

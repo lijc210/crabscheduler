@@ -45,6 +45,11 @@
         density="compact" variant="outlined" hide-details class="job-list-filter" />
       <v-switch v-if="groups.length" v-model="groupByGroup" color="primary" label="按分组显示" density="compact" hide-details
         class="job-group-switch" />
+      <v-btn v-if="showGroupHeaders" variant="text" size="small"
+        :prepend-icon="allCollapsed ? 'mdi-unfold-more-horizontal' : 'mdi-unfold-less-horizontal'"
+        @click="toggleAllGroups">
+        {{ allCollapsed ? '全部展开' : '全部收起' }}
+      </v-btn>
       <span v-if="!loading && !error" class="text-caption text-medium-emphasis">显示 {{ filteredJobs.length }} / {{ tabJobs.length }} 个任务</span>
       <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">清除筛选</v-btn>
     </v-card-text>
@@ -52,6 +57,7 @@
       <thead>
         <tr>
           <th class="text-left">任务</th>
+          <th class="text-left">描述</th>
           <th class="text-left">调度</th>
           <th class="text-left">启用</th>
           <th class="text-left">下次运行</th>
@@ -61,49 +67,48 @@
       </thead>
       <tbody v-for="section in displaySections" :key="section.key" role="rowgroup">
         <tr v-if="showGroupHeaders" class="job-group-row" role="row">
-          <td colspan="6" role="cell">
+          <td colspan="7" role="cell">
             <button
               type="button"
               class="job-group-toggle"
               :aria-expanded="!collapsedGroups.has(section.key)"
               @click="toggleGroup(section.key)"
             >
-              <v-icon :icon="collapsedGroups.has(section.key) ? 'mdi-chevron-right' : 'mdi-chevron-down'" size="small" />
               <v-icon icon="mdi-folder-outline" size="small" />
               <span class="font-weight-medium">{{ section.name }}</span>
               <v-chip size="x-small" variant="tonal">{{ section.count }}</v-chip>
+              <v-icon
+                :icon="collapsedGroups.has(section.key) ? 'mdi-chevron-right' : 'mdi-chevron-down'" size="small" />
             </button>
           </td>
         </tr>
-        <tr v-for="job in section.jobs" :key="job.id" role="row">
+        <tr v-for="job in section.jobs" :key="job.id" role="row"
+          :class="['job-row', { 'job-row--nested': showGroupHeaders }]">
           <td role="cell" class="job-name-cell">
-            <router-link
-              :to="`/jobs/${job.id}`"
-              class="text-decoration-none font-weight-medium"
-            >
-              {{ job.name }}
-            </router-link>
-            <div class="text-caption text-medium-emphasis mono text-truncate">
-              {{ job.scriptPath || scriptLabel(job.command) }}
+            <div class="job-name-line">
+              <v-icon v-if="showGroupHeaders" icon="mdi-file-code-outline" size="18" class="job-tree"
+                aria-hidden="true" />
+              <router-link
+                :to="`/jobs/${job.id}`"
+                class="text-decoration-none font-weight-medium"
+                :title="job.scriptPath || scriptLabel(job.command)"
+              >
+                {{ job.name }}
+              </router-link>
             </div>
-            <div v-if="job.description" class="text-caption text-medium-emphasis">
-              {{ job.description }}
-            </div>
-            <v-chip v-if="job.groupName && !showGroupHeaders" size="x-small" variant="tonal" color="primary" class="mt-1 mr-1">
-              {{ job.groupName }}
-            </v-chip>
-            <v-chip v-if="filterAgent" size="x-small" variant="tonal" class="mt-1">
-              {{ job.agentIds.length ? '指定节点' : Object.keys(job.labels).length ? '按标签匹配' : '不限节点' }}
-            </v-chip>
+          </td>
+          <td role="cell" data-label="描述" class="job-desc-cell">
+            <span v-if="job.description" :title="job.description">{{ job.description }}</span>
+            <span v-else class="text-medium-emphasis">—</span>
           </td>
           <td role="cell" data-label="调度">
-            <div>
+            <div class="job-inline-meta">
               <v-chip size="small" variant="tonal" color="secondary" label>
                 {{ job.resident ? '常驻任务' : scheduleLabel(job.scheduleKind) }}
               </v-chip>
-              <div class="text-caption text-medium-emphasis mt-1 mono">
+              <span class="text-caption text-medium-emphasis mono">
                 {{ job.resident ? '异常退出自动重启' : job.scheduleExpr || '—' }}
-              </div>
+              </span>
             </div>
           </td>
           <td role="cell" data-label="启用">
@@ -118,73 +123,60 @@
             />
           </td>
           <td role="cell" data-label="下次运行" class="text-medium-emphasis">
-            <div v-if="job.enabled">
-              <div>{{ formatDateTime(job.nextRunAt) }}</div>
-              <div class="text-caption">{{ formatRelative(job.nextRunAt) }}</div>
+            <div v-if="job.enabled" class="job-inline-meta">
+              <span>{{ formatDateTime(job.nextRunAt) }}</span>
+              <span class="text-caption">· {{ formatRelative(job.nextRunAt) }}</span>
             </div>
             <span v-else>已暂停</span>
           </td>
-          <td role="cell" data-label="并发 / 超时" class="text-medium-emphasis">
+          <td role="cell" data-label="并发 / 超时" class="text-medium-emphasis job-num-cell">
             {{ job.maxConcurrency }} / {{ job.resident ? '不限时' : `${job.timeoutSecs}s` }}
           </td>
-          <td role="cell" class="text-right">
-            <v-tooltip text="查看任务计划" location="top">
-              <template #activator="{ props: tooltipProps }">
+          <td role="cell" class="text-right job-actions-cell">
+            <v-menu location="bottom end">
+              <template #activator="{ props: menuProps }">
                 <v-btn
-                  v-bind="tooltipProps"
-                  icon="mdi-calendar-clock-outline"
+                  v-bind="menuProps"
+                  icon="mdi-dots-vertical"
                   variant="text"
                   size="small"
-                  aria-label="查看任务计划"
+                  :aria-label="`${job.name} 的操作`"
+                />
+              </template>
+              <v-list density="compact">
+                <v-list-item
+                  prepend-icon="mdi-calendar-clock-outline"
+                  title="查看任务计划"
                   @click="previewTarget = job"
                 />
-              </template>
-            </v-tooltip>
-            <v-tooltip v-if="canWriteWorkspace" text="立即运行" location="top">
-              <template #activator="{ props: tooltipProps }">
-                <v-btn
-                  v-bind="tooltipProps"
-                  icon="mdi-play-circle-outline"
-                  variant="text"
-                  size="small"
-                  color="primary"
-                  aria-label="立即运行"
-                  :loading="pendingId === job.id"
+                <v-list-item
+                  v-if="canWriteWorkspace"
+                  prepend-icon="mdi-play-circle-outline"
+                  title="立即运行"
+                  :disabled="pendingId === job.id"
                   @click="trigger(job)"
                 />
-              </template>
-            </v-tooltip>
-            <v-tooltip v-if="canWriteWorkspace" text="编辑" location="top">
-              <template #activator="{ props: tooltipProps }">
-                <v-btn
-                  v-bind="tooltipProps"
-                  icon="mdi-pencil-outline"
-                  variant="text"
-                  size="small"
-                  aria-label="编辑任务"
+                <v-list-item
+                  v-if="canWriteWorkspace"
+                  prepend-icon="mdi-pencil-outline"
+                  title="编辑"
                   @click="openEdit(job)"
                 />
-              </template>
-            </v-tooltip>
-            <v-tooltip v-if="canWriteWorkspace" text="删除" location="top">
-              <template #activator="{ props: tooltipProps }">
-                <v-btn
-                  v-bind="tooltipProps"
-                  icon="mdi-delete-outline"
-                  variant="text"
-                  size="small"
-                  color="error"
-                  aria-label="删除任务"
+                <v-list-item
+                  v-if="canWriteWorkspace"
+                  prepend-icon="mdi-delete-outline"
+                  title="删除"
+                  base-color="error"
                   @click="deleteTarget = job"
                 />
-              </template>
-            </v-tooltip>
+              </v-list>
+            </v-menu>
           </td>
         </tr>
       </tbody>
       <tbody v-if="!loading && filteredJobs.length === 0" role="rowgroup">
         <tr role="row">
-          <td colspan="6" role="cell">
+          <td colspan="7" role="cell">
             <div class="empty-hint">
               <v-icon :icon="isResidentView ? 'mdi-restart' : 'mdi-calendar-plus'" size="40" class="mb-3" />
               <div class="text-subtitle-1 mb-1">
@@ -411,6 +403,20 @@ function toggleGroup(key: string) {
   collapsedGroups.value = next
 }
 
+/// 仅当前可见的分组参与判断，避免被筛选隐藏的分组影响按钮文案。
+const allCollapsed = computed(() => (
+  showGroupHeaders.value
+  && groupSections.value.length > 0
+  && groupSections.value.every((section) => collapsedGroups.value.has(section.key))
+))
+
+/// 有任一分组展开时全部收起；已全部收起时改为全部展开。
+function toggleAllGroups() {
+  collapsedGroups.value = allCollapsed.value
+    ? new Set()
+    : new Set(groupSections.value.map((section) => section.key))
+}
+
 // Deleting a group must not leave the list filtered on a missing id.
 watch(groups, (list) => {
   if (
@@ -600,6 +606,64 @@ onMounted(async () => {
   max-width: 420px;
 }
 
+/* 调度、下次运行等列的信息排成一行，避免单元格内换行。 */
+.job-inline-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* 操作列固定不换行，否则按钮会被挤成竖排把行高撑大。 */
+.job-actions-cell,
+.job-num-cell {
+  white-space: nowrap;
+}
+
+thead th {
+  white-space: nowrap;
+}
+
+/* 分组下的任务缩进一级，用树形连接符表示挂在组标题之下。 */
+.job-row--nested > .job-name-cell {
+  padding-left: 46px;
+}
+
+.job-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.job-name-line > a {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 描述独立成列：桌面端单行省略，移动端交给全局响应式规则换行。 */
+@media (min-width: 960px) {
+  .job-desc-cell {
+    max-width: 280px;
+  }
+
+  .job-desc-cell > span {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.job-tree {
+  flex: 0 0 auto;
+  margin-left: -26px;
+  color: var(--app-muted);
+}
+
 .job-group-switch {
   flex: 0 0 auto;
 }
@@ -631,6 +695,49 @@ onMounted(async () => {
 @media (max-width: 959.98px) {
   .job-name-cell .text-truncate {
     overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .job-row--nested > .job-name-cell {
+    padding-left: 0;
+  }
+
+  /* 移动端卡片布局里把操作菜单挪到卡片右上角，避免单独占一行。 */
+  .job-row {
+    position: relative;
+  }
+
+  .job-row > .job-name-cell {
+    padding-right: 44px;
+  }
+
+  .job-actions-cell {
+    position: absolute !important;
+    top: 4px;
+    right: 0;
+  }
+
+  .job-tree {
+    display: none;
+  }
+
+  .job-name-line > a {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .job-name-line {
+    flex-wrap: wrap;
+  }
+
+  .job-desc-cell {
+    max-width: none;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .job-inline-meta {
+    flex-wrap: wrap;
     white-space: normal;
   }
 }

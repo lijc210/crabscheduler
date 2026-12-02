@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 import { clearSession, consoleIdentity, initializeSession } from '@/api/auth'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
+import { resolvePageTitle } from '@/utils/pageTitle'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -57,13 +58,21 @@ const router = createRouter({
           path: 'runs',
           name: 'runs',
           component: () => import('@/views/RunsView.vue'),
-          meta: { title: '执行记录' },
+          // The page is one of three record tabs; name it after the tab, like
+          // `/jobs` and `/daemons` do.
+          meta: { title: '定时任务记录' },
+        },
+        {
+          path: 'daemon-runs',
+          name: 'daemon-runs',
+          component: () => import('@/views/RunsView.vue'),
+          meta: { title: '常驻任务记录' },
         },
         {
           path: 'workflow-runs',
           name: 'workflow-runs',
           component: () => import('@/views/WorkflowRunsView.vue'),
-          meta: { title: '工作流记录' },
+          meta: { title: '工作流任务记录' },
         },
         {
           path: 'agents',
@@ -75,14 +84,10 @@ const router = createRouter({
           path: 'settings',
           name: 'settings',
           component: () => import('@/views/SettingsView.vue'),
-          meta: { title: '配置管理', global: true },
+          meta: { title: '管理节点', global: true },
         },
-        {
-          path: 'users',
-          name: 'users',
-          component: () => import('@/views/UsersView.vue'),
-          meta: { title: '用户管理', global: true, adminOnly: true },
-        },
+        // User management now lives in a tab of the settings page.
+        { path: 'users', redirect: { name: 'settings', query: { tab: 'users' } } },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/' },
@@ -109,8 +114,8 @@ window.addEventListener('cs-session-expired', () => {
 })
 
 router.afterEach((to) => {
-  const title = typeof to.meta.title === 'string' ? to.meta.title : ''
-  document.title = title ? `${title} · Crabscheduler` : 'Crabscheduler'
+  // Sub-tabs rename the page, so the document follows the resolved title.
+  document.title = `${resolvePageTitle(to)} · Crabscheduler`
 })
 
 export default router

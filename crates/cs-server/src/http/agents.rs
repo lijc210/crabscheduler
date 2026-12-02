@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use cs_core::api::{
-    AgentHeartbeatPolicy, AgentOverview, UpdateAgentRequest, MAX_AGENT_ACTIVE_RUNS,
+    AgentHeartbeatPolicy, AgentLogPage, AgentLogQuery, AgentOverview, UpdateAgentRequest,
+    MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_LOG_ENTRIES, MAX_AGENT_LOG_PAGE,
 };
 use uuid::Uuid;
 
@@ -101,6 +102,8 @@ pub(super) async fn retire(
         workspace.store.delete_workspace_agent_release(id).await?;
     }
     state.primary_store.delete_retired_agent(id).await?;
+    state.agent_logs.forget(id).await;
+    state.log_watches.forget(id);
     state.queue_notify.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -129,6 +132,72 @@ pub(super) async fn update_capacity(
         .primary_store
         .set_agent_capacity_override(&agent, capacity)
         .await?;
+    state.queue_notify.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/agents/{id}/logs",
+    tag = "Agents",
+    security(("ConsoleSession" = [])),
+    params(
+        ("id" = String, Path, description = "Agent UUID"),
+        ("after" = Option<u64>, Query, description = "Only return lines with a higher sequence"),
+        ("limit" = Option<usize>, Query, description = "Maximum lines to return (1-500)")
+    ),
+    responses((status = 200, description = "Buffered runtime log lines reported by the node", body = AgentLogPage), (status = 404, description = "Agent not found"))
+)]
+pub(super) async fn logs(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Query(query): Query<AgentLogQuery>,
+) -> Result<Json<AgentLogPage>, ApiError> {
+    let id = parse_id(&id)?;
+    let agent = state.primary_store.get_agent(id).await?;
+    if !access.allows_agent(&agent) {
+        // Same response as an unknown node so restricted users cannot probe IDs.
+        return Err(ApiError::not_found(format!(
+            "agent `{id}` is not registered"
+        )));
+    }
+    let limit = query
+        .limit
+        .unwrap_or(MAX_AGENT_LOG_ENTRIES)
+        .clamp(1, MAX_AGENT_LOG_PAGE);
+    // Reading the log panel is what opens the node's log stream; closing the
+    // panel lets this subscription lapse. Nothing is written to the database.
+    if state.log_watches.watch(id) {
+        // Wake idle long polls so the agent learns about the stream right away
+        // instead of after its current poll expires.
+        state.queue_notify.notify_waiters();
+    }
+    Ok(Json(state.agent_logs.page(id, query.after, limit).await))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/agents/{id}/logs/watch",
+    tag = "Agents",
+    security(("ConsoleSession" = [])),
+    params(("id" = String, Path, description = "Agent UUID")),
+    responses((status = 204, description = "Log stream subscription dropped"), (status = 404, description = "Agent not found"))
+)]
+pub(super) async fn unwatch_logs(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = parse_id(&id)?;
+    let agent = state.primary_store.get_agent(id).await?;
+    if !access.allows_agent(&agent) {
+        return Err(ApiError::not_found(format!(
+            "agent `{id}` is not registered"
+        )));
+    }
+    state.log_watches.forget(id);
+    // Let the node learn right away instead of on its next scheduled poll.
     state.queue_notify.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }

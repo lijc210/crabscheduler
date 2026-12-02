@@ -8,7 +8,9 @@ use cs_core::CsResult;
 use tokio::sync::{Mutex, Notify, RwLock};
 use uuid::Uuid;
 
+use crate::agent_logs::{AgentLogs, LogWatches};
 use crate::config::Config;
+use crate::run_log_streams::RunLogStreams;
 use crate::runtime_settings::RuntimeConfig;
 use crate::scripts::ScriptStore;
 use crate::store::Store;
@@ -22,6 +24,16 @@ pub struct AppState {
     pub runtime_config: RuntimeConfig,
     pub scripts: ScriptStore,
     pub started_at: DateTime<Utc>,
+    /// Workspaces this process serves; the console shows it on the server
+    /// node page.
+    pub workspace_count: usize,
+    /// Runtime log lines recently reported by every node. Shared across
+    /// workspaces because agent identity is global.
+    pub agent_logs: AgentLogs,
+    /// Nodes whose log panel is open right now, also global and never persisted.
+    pub log_watches: LogWatches,
+    /// Live output of running executions, only while a console watches them.
+    pub run_log_streams: RunLogStreams,
     pub(crate) script_source: ScriptVersionSource,
     pub(crate) snapshot_scan: Arc<Mutex<()>>,
     pub(crate) release_files: Arc<RwLock<()>>,
@@ -53,6 +65,10 @@ impl AppState {
             runtime_config,
             scripts,
             started_at: Utc::now(),
+            workspace_count: 1,
+            agent_logs: AgentLogs::new(),
+            log_watches: LogWatches::default(),
+            run_log_streams: RunLogStreams::default(),
             script_source,
             snapshot_scan: Arc::default(),
             release_files: Arc::default(),

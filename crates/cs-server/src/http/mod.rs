@@ -6,6 +6,7 @@ pub mod dashboard;
 pub(crate) mod execution_runtimes;
 pub mod job_groups;
 pub mod jobs;
+pub mod logs;
 mod openapi;
 pub mod runs;
 pub(crate) mod script_releases;
@@ -126,6 +127,7 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         .route("/workflow-runs/{id}", get(workflows::get_run))
         .route("/runs", get(runs::list))
         .route("/runs/{id}", get(runs::get_one))
+        .route("/runs/{id}/logs", get(runs::logs))
         .route("/scripts", get(scripts::list).post(scripts::create))
         .route("/script-directories", post(scripts::create_directory))
         .route(
@@ -134,6 +136,11 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         )
         .route("/agents", get(agents::list))
         .route("/agents/heartbeat-policy", get(agents::heartbeat_policy))
+        .route("/agents/{id}/logs", get(agents::logs))
+        .route(
+            "/agents/{id}/logs/watch",
+            axum::routing::delete(agents::unwatch_logs),
+        )
         .route(
             "/agents/{id}/capacity",
             put(agents::update_capacity)
@@ -260,6 +267,18 @@ pub fn workspace_router(
         )
         .route("/workspaces", get(console::workspaces))
         .route(
+            "/logs",
+            get(logs::list)
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(default.clone()),
+        )
+        .route(
+            "/server-node",
+            get(logs::node)
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(default.clone()),
+        )
+        .route(
             "/user-agent-options",
             get(console::agent_access_options).layer(middleware::from_fn(console::require_admin)),
         )
@@ -300,6 +319,14 @@ pub fn workspace_router(
             .route(
                 "/agent/contact",
                 post(agent_api::contact).layer(DefaultBodyLimit::max(MAX_AGENT_BATCH_BYTES)),
+            )
+            .route(
+                "/agent/logs",
+                post(agent_api::push_logs).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+            )
+            .route(
+                "/agent/run-logs",
+                post(agent_api::push_run_logs).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
             )
             .route_layer(middleware::from_fn_with_state(
                 default.clone(),

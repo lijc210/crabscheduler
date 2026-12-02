@@ -102,6 +102,7 @@ async fn register(store: &Store, name: &str) -> Uuid {
             labels: BTreeMap::new(),
             label: String::new(),
             capacity: 1,
+            protocol_version: 0,
         })
         .await
         .unwrap()
@@ -562,6 +563,7 @@ async fn failed_workflow_step_skips_downstream_steps() {
             agent_id: None,
             status: None,
             queued_after: None,
+            resident: None,
             limit: 50,
             offset: 0,
         })
@@ -724,6 +726,7 @@ async fn lease_expired_runs_explain_themselves_in_lists() {
             agent_id: None,
             status: Some(RunStatus::Failed),
             queued_after: None,
+            resident: None,
             limit: 50,
             offset: 0,
         })
@@ -888,6 +891,7 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
             labels: labels.clone(),
             label: String::new(),
             capacity: 2,
+            protocol_version: 0,
         })
         .await
         .unwrap();
@@ -1049,6 +1053,7 @@ async fn job_run_lifecycle() {
             labels: BTreeMap::new(),
             label: String::new(),
             capacity: 1,
+            protocol_version: 0,
         })
         .await
         .expect("agent registered");
@@ -1136,6 +1141,7 @@ async fn job_run_lifecycle() {
             job_id: Some(job.id),
             status: None,
             queued_after: None,
+            resident: None,
             limit: 10,
             offset: 0,
         })
@@ -1427,6 +1433,7 @@ async fn failed_runs_retry_until_attempts_are_exhausted() {
             job_id: Some(job.id),
             status: None,
             queued_after: None,
+            resident: None,
             limit: 10,
             offset: 0,
         })
@@ -1674,4 +1681,47 @@ async fn job_groups_organise_jobs_and_survive_renames() {
     store.delete_job_group(group.id, true).await.unwrap();
     assert!(store.get_job(job.id).await.unwrap().group_id.is_none());
     assert!(store.list_job_groups().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn list_runs_separates_resident_and_scheduled_jobs() {
+    let (url, _temp) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let _ = register(&store, "kind-filter").await;
+
+    let scheduled = sample_job();
+    store.insert_job(&scheduled).await.unwrap();
+    let mut daemon = sample_job();
+    daemon.name = "daemon-job".to_owned();
+    daemon.resident = true;
+    store.insert_job(&daemon).await.unwrap();
+
+    create_run(&store, scheduled.id)
+        .await
+        .unwrap()
+        .expect("scheduled run queued");
+    create_run(&store, daemon.id)
+        .await
+        .unwrap()
+        .expect("daemon run queued");
+
+    let only = |resident: Option<bool>| RunFilter {
+        job_id: None,
+        agent_id: None,
+        status: None,
+        queued_after: None,
+        resident,
+        limit: 50,
+        offset: 0,
+    };
+
+    let daemons = store.list_runs(&only(Some(true))).await.unwrap();
+    assert_eq!(daemons.total, 1);
+    assert_eq!(daemons.items[0].job_id, daemon.id);
+
+    let scheduled_runs = store.list_runs(&only(Some(false))).await.unwrap();
+    assert_eq!(scheduled_runs.total, 1);
+    assert_eq!(scheduled_runs.items[0].job_id, scheduled.id);
+
+    assert_eq!(store.list_runs(&only(None)).await.unwrap().total, 2);
 }

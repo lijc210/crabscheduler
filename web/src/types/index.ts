@@ -185,6 +185,25 @@ export interface JobRun {
   leaseExpiresAt: string | null
 }
 
+/** One live output line of a running execution. */
+export interface RunLogEntry {
+  seq: number
+  at: string
+  stream: 'stdout' | 'stderr'
+  text: string
+}
+
+export interface RunLogPage {
+  entries: RunLogEntry[]
+  latestSeq: number
+  /** Lowest retained sequence; a larger cursor means lines were overwritten. */
+  oldestSeq: number
+  /** False once the run ended, when the server discards the buffer. */
+  running: boolean
+  /** Lines the executor dropped because nobody read them in time. */
+  dropped: number
+}
+
 export interface ConsoleIdentity {
   username: string
   isAdmin: boolean
@@ -218,6 +237,7 @@ export interface Agent {
   os: string
   arch: string
   version: string
+  protocolVersion: number
   labels: Labels
   label: string
   capacity: number
@@ -233,14 +253,63 @@ export type AgentReleaseStatus = 'ready' | 'not_ready' | 'failed'
 export interface AgentOverview extends Agent {
   runningCount: number
   capacityOverride: number | null
-  scriptRelease: { versionId: string; status: AgentReleaseStatus } | null
+  scriptRelease: { versionId: string; status: AgentReleaseStatus; reportedAt: string | null } | null
   localScriptRelease: { versionId: string; publishedAt: string; summary: string } | null
+  /** 节点上报的 Agent 协议版本低于服务端要求，需要升级。 */
+  protocolOutdated: boolean
 }
 
 export interface AgentHeartbeatPolicy {
   pollIntervalSecs: number
   checkIntervalSecs: number
   offlineAfterSecs: number
+}
+
+export type AgentLogLevel = 'error' | 'warn' | 'info' | 'debug' | 'trace'
+
+/** One line from the node's own runtime log, as reported by the agent. */
+export interface AgentLogEntry {
+  seq: number
+  at: string
+  level: AgentLogLevel
+  target: string
+  message: string
+}
+
+export interface AgentLogPage {
+  entries: AgentLogEntry[]
+  /** Highest sequence the server holds; resets when the agent restarts. */
+  latestSeq: number
+  /** Oldest retained sequence, used to detect lines that were overwritten. */
+  oldestSeq: number
+  /** When the server last received logs from this node. */
+  receivedAt: string | null
+}
+
+/** A window of the control plane's own runtime log. */
+/** This control-plane instance, listed the way execution nodes are. */
+export interface ServerNodeOverview {
+  name: string
+  bind: string
+  version: string
+  startedAt: string
+  /** Seconds since the process started, as measured by the server. */
+  uptimeSecs: number
+  workspaceCount: number
+  onlineAgents: number
+  totalAgents: number
+  runningRuns: number
+  queuedRuns: number
+}
+
+export interface ServerLogPage {
+  entries: AgentLogEntry[]
+  latestSeq: number
+  oldestSeq: number
+  /** When this server process started. */
+  startedAt: string
+  /** Listener address, shown so mixed-up instances are obvious. */
+  bind: string
 }
 
 export interface RuntimeSettings {

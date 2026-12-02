@@ -1,7 +1,6 @@
 use anyhow::Context;
 use clap::Parser;
-use cs_server::{http, scheduler::Scheduler, workspaces, Config};
-use tracing_subscriber::EnvFilter;
+use cs_server::{http, scheduler::Scheduler, server_logs, workspaces, Config};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
                 .context("CS_AUTH_COOKIE_SECURE must be true or false")?,
         ))
     };
-    init_tracing(&config.log);
+    server_logs::install(&config.log);
     let listener = tokio::net::TcpListener::bind(&config.bind)
         .await
         .map_err(|err| anyhow::anyhow!("failed to bind {}: {err}", config.bind))?;
@@ -73,14 +72,6 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("server stopped");
     Ok(())
-}
-
-fn init_tracing(level: &str) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
 }
 
 async fn shutdown_signal() {

@@ -1,9 +1,9 @@
 use std::str::FromStr;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::Json;
 use chrono::{DateTime, Utc};
-use cs_core::api::Page;
+use cs_core::api::{Page, RunLogPage, RunLogQuery, MAX_RUN_LOG_ENTRIES};
 use cs_core::model::{JobRun, RunStatus};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -13,6 +13,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::RunFilter;
 
+use super::console::Access;
 use super::{resolve_pagination, PaginationQuery};
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
@@ -23,6 +24,8 @@ pub struct RunsQuery {
     pub agent_id: Option<Uuid>,
     pub status: Option<String>,
     pub queued_after: Option<String>,
+    /// Filter by job kind: `true` for resident (daemon) jobs, `false` for scheduled jobs.
+    pub resident: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -76,6 +79,7 @@ pub async fn list(
             agent_id: query.agent_id,
             status,
             queued_after,
+            resident: query.resident,
             limit,
             offset,
         })
@@ -97,4 +101,58 @@ pub async fn get_one(
     let id =
         Uuid::parse_str(&id).map_err(|_| ApiError::bad_request(format!("invalid id `{id}`")))?;
     Ok(Json(state.store.get_run(id).await?))
+}
+
+/// Live output of a running execution.
+///
+/// Reading this endpoint is what opens the run's stream: the node is told to
+/// push lines on its next contact, and every poll renews the subscription.
+/// Nothing is stored anywhere, so a finished run answers with `running: false`
+/// and no lines — its archived output is on the run detail instead.
+#[utoipa::path(
+    get,
+    path = "/api/v1/runs/{id}/logs",
+    tag = "Jobs",
+    params(
+        ("id" = String, Path, description = "Run UUID"),
+        ("after" = Option<u64>, Query, description = "Only return lines with a higher sequence"),
+        ("limit" = Option<usize>, Query, description = "Maximum lines to return (1-500)")
+    ),
+    responses((status = 200, description = "Live output of the run", body = RunLogPage), (status = 404, description = "Run not found"))
+)]
+pub(super) async fn logs(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Query(query): Query<RunLogQuery>,
+) -> Result<Json<RunLogPage>, ApiError> {
+    let id =
+        Uuid::parse_str(&id).map_err(|_| ApiError::bad_request(format!("invalid id `{id}`")))?;
+    let run = state.store.get_run(id).await?;
+    let limit = query
+        .limit
+        .unwrap_or(MAX_RUN_LOG_ENTRIES)
+        .clamp(1, MAX_RUN_LOG_ENTRIES);
+    if run.status != RunStatus::Running {
+        return Ok(Json(RunLogPage {
+            entries: Vec::new(),
+            latest_seq: 0,
+            oldest_seq: 0,
+            running: false,
+            dropped: 0,
+        }));
+    }
+    // Log output can name paths, hosts and tokens, so only users who can see
+    // the executing node may follow a run. Unknown and forbidden look alike.
+    if let Some(agent_id) = run.agent_id {
+        let agent = state.primary_store.get_agent(agent_id).await?;
+        if !access.allows_agent(&agent) {
+            return Err(ApiError::not_found(format!("run `{id}` is not found")));
+        }
+    }
+    if state.run_log_streams.subscribe(id, run.agent_id) {
+        // Wake idle long polls so the node starts pushing right away.
+        state.queue_notify.notify_waiters();
+    }
+    Ok(Json(state.run_log_streams.page(id, query.after, limit)))
 }

@@ -383,6 +383,7 @@ pub async fn runs(
             job_id: Some(job_id),
             status: None,
             queued_after: None,
+            resident: None,
             limit,
             offset,
         })

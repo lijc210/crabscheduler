@@ -8,8 +8,8 @@ use cs_core::api::{
     AgentHeartbeatPolicy, AgentLocalScriptRelease, AgentOverview, AgentRegisterRequest,
     AgentReleaseStatus, AgentScriptRelease, DashboardSlowTask, DashboardSummary, ExecutionRuntime,
     JobGroupView, LogCapturePolicy, Page, RetentionPolicy, RuntimeSettings, ScriptChange,
-    ScriptChangeKind, ScriptFilters, TaskAssignment, TaskResultRequest, DEFAULT_RETENTION_POLICY,
-    MAX_TASK_TIMEOUT_SECS,
+    ScriptChangeKind, ScriptFilters, TaskAssignment, TaskResultRequest, AGENT_PROTOCOL_VERSION,
+    DEFAULT_RETENTION_POLICY, MAX_TASK_TIMEOUT_SECS,
 };
 use cs_core::model::{
     Agent, AgentStatus, Job, JobExecutionMode, JobGroup, JobRetryPolicy, JobRun, Labels, RunStatus,
@@ -40,8 +40,8 @@ const RUN_COLUMNS: &str =
      r.finished_at, r.lease_expires_at, r.script_commit";
 
 const AGENT_COLUMNS: &str =
-    "id, name, hostname, os, arch, version, labels, label, capacity, status, accepts_tasks, \
-     last_heartbeat_at, online_since, registered_at";
+    "id, name, hostname, os, arch, version, protocol_version, labels, label, capacity, status, \
+     accepts_tasks, last_heartbeat_at, online_since, registered_at";
 
 /// Filters accepted by [`Store::list_runs`].
 #[derive(Debug, Clone)]
@@ -50,6 +50,8 @@ pub struct RunFilter {
     pub agent_id: Option<Uuid>,
     pub status: Option<RunStatus>,
     pub queued_after: Option<DateTime<Utc>>,
+    /// Restrict to runs of resident (`true`) or scheduled (`false`) jobs.
+    pub resident: Option<bool>,
     pub limit: i64,
     pub offset: i64,
 }
@@ -60,6 +62,14 @@ pub struct LeaseOptions<'a> {
     pub reports_runs: bool,
     pub ready_releases: &'a [String],
     pub supports_execution_options: bool,
+}
+
+/// Aggregate counters behind the "server node" page.
+pub struct ServerNodeCounts {
+    pub total_agents: i64,
+    pub online_agents: i64,
+    pub running_runs: i64,
+    pub queued_runs: i64,
 }
 
 /// SQLite-backed persistence layer.
@@ -237,6 +247,8 @@ impl Store {
             .run(&pool)
             .await
             .map_err(|err| CsError::internal(format!("failed to run migrations: {err}")))?;
+
+        ensure_agent_columns(&pool).await?;
 
         if !has_schema {
             sqlx::query(
@@ -1212,6 +1224,26 @@ impl Store {
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)
+    }
+
+    /// Counters for the "server node" page: total and online agents plus the
+    /// runs currently occupying the queue.
+    pub async fn server_node_counts(&self) -> CsResult<ServerNodeCounts> {
+        let row = sqlx::query(
+            "SELECT (SELECT COUNT(*) FROM agents) AS total_agents,
+                    (SELECT COUNT(*) FROM agents WHERE status = 'online') AS online_agents,
+                    (SELECT COUNT(*) FROM job_runs WHERE status = 'running') AS running_runs,
+                    (SELECT COUNT(*) FROM job_runs WHERE status = 'queued') AS queued_runs",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(ServerNodeCounts {
+            total_agents: row.try_get("total_agents").map_err(db_err)?,
+            online_agents: row.try_get("online_agents").map_err(db_err)?,
+            running_runs: row.try_get("running_runs").map_err(db_err)?,
+            queued_runs: row.try_get("queued_runs").map_err(db_err)?,
+        })
     }
 
     // ── Runs ────────────────────────────────────────────────────────────────
@@ -2338,12 +2370,14 @@ impl Store {
         if let Some(raw_id) = existing {
             let id = parse_uuid(&raw_id)?;
             sqlx::query(
-                "UPDATE agents SET os = ?, arch = ?, version = ?, labels = ?, label = ?, capacity = ?, \
-                 status = 'online', last_heartbeat_at = ?, online_since = ?, ready_releases = NULL WHERE id = ?",
+                "UPDATE agents SET os = ?, arch = ?, version = ?, protocol_version = ?, labels = ?, \
+                 label = ?, capacity = ?, status = 'online', last_heartbeat_at = ?, online_since = ?, \
+                 ready_releases = NULL WHERE id = ?",
             )
             .bind(&request.os)
             .bind(&request.arch)
             .bind(&request.version)
+            .bind(request.protocol_version as i64)
             .bind(labels)
             .bind(&request.label)
             .bind(request.capacity.max(1))
@@ -2365,9 +2399,9 @@ impl Store {
 
         let id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO agents (id, name, hostname, os, arch, version, labels, label, capacity, \
-             status, last_heartbeat_at, online_since, registered_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?)",
+            "INSERT INTO agents (id, name, hostname, os, arch, version, protocol_version, labels, \
+             label, capacity, status, last_heartbeat_at, online_since, registered_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(&request.name)
@@ -2375,6 +2409,7 @@ impl Store {
         .bind(&request.os)
         .bind(&request.arch)
         .bind(&request.version)
+        .bind(request.protocol_version as i64)
         .bind(labels)
         .bind(&request.label)
         .bind(request.capacity.max(1))
@@ -2425,6 +2460,7 @@ impl Store {
                             labels: legacy.labels.clone(),
                             label: legacy.label.clone(),
                             capacity: legacy.capacity,
+                            protocol_version: legacy.protocol_version,
                         })
                         .await?;
                     global
@@ -2576,6 +2612,18 @@ impl Store {
         Ok(())
     }
 
+    /// Record the protocol a node reported, even when the request is rejected,
+    /// so the console can flag agents that need an upgrade.
+    pub async fn record_agent_protocol(&self, id: Uuid, protocol_version: u32) -> CsResult<()> {
+        sqlx::query("UPDATE agents SET protocol_version = ? WHERE id = ?")
+            .bind(protocol_version as i64)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn record_workspace_agent_contact(
         &self,
         id: Uuid,
@@ -2587,19 +2635,23 @@ impl Store {
                 .transpose()
                 .map_err(CsError::internal)
         };
+        let reported_at = to_ts(Utc::now());
         sqlx::query(
-            "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release)
-             VALUES (?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
+            "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release, reported_at)
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
                 ready_releases = CASE WHEN ? THEN excluded.ready_releases ELSE workspace_agent_releases.ready_releases END,
                 failed_releases = CASE WHEN ? THEN excluded.failed_releases ELSE workspace_agent_releases.failed_releases END,
-                local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release)",
+                local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release),
+                reported_at = CASE WHEN ? THEN excluded.reported_at ELSE workspace_agent_releases.reported_at END",
         )
         .bind(id.to_string())
         .bind(json(ready)?)
         .bind(json(failed)?)
         .bind(ready.and_then(|ids| ids.first()))
+        .bind(&reported_at)
         .bind(ready.is_some())
         .bind(failed.is_some())
+        .bind(ready.is_some())
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -2657,6 +2709,7 @@ impl Store {
              SELECT {AGENT_COLUMNS}, active.commit_id AS release_id, wr.local_release AS local_id,
                     EXISTS (SELECT 1 FROM json_each(wr.ready_releases) WHERE value = active.commit_id) AS is_ready,
                     EXISTS (SELECT 1 FROM json_each(wr.failed_releases) WHERE value = active.commit_id) AS failed,
+                    wr.reported_at AS reported_at,
                     local.manifest ->> '$.version.summary' AS local_summary,
                     (SELECT COUNT(*) FROM job_runs r WHERE r.agent_id = agents.id AND r.status = 'running') AS running_count,
                     (SELECT published_at FROM script_publications WHERE commit_id = local.commit_id
@@ -2677,6 +2730,7 @@ impl Store {
                 let version_id: Option<String> = row.try_get("release_id").map_err(db_err)?;
                 let failed: bool = row.try_get("failed").map_err(db_err)?;
                 let ready: bool = row.try_get("is_ready").map_err(db_err)?;
+                let reported_at = parse_optional_ts(row.try_get("reported_at").map_err(db_err)?)?;
                 let script_release = version_id.map(|version_id| AgentScriptRelease {
                     version_id,
                     status: if ready {
@@ -2686,6 +2740,7 @@ impl Store {
                     } else {
                         AgentReleaseStatus::NotReady
                     },
+                    reported_at,
                 });
                 let local_id: Option<String> = row.try_get("local_id").map_err(db_err)?;
                 let published_at: Option<String> =
@@ -2699,6 +2754,7 @@ impl Store {
                     _ => None,
                 };
                 Ok(AgentOverview {
+                    protocol_outdated: agent.protocol_version < AGENT_PROTOCOL_VERSION,
                     agent,
                     running_count: row.try_get("running_count").map_err(db_err)?,
                     capacity_override: None,
@@ -2718,6 +2774,7 @@ impl Store {
              SELECT wr.agent_id, active.commit_id AS release_id, wr.local_release AS local_id,
                     EXISTS (SELECT 1 FROM json_each(wr.ready_releases) WHERE value = active.commit_id) AS is_ready,
                     EXISTS (SELECT 1 FROM json_each(wr.failed_releases) WHERE value = active.commit_id) AS failed,
+                    wr.reported_at AS reported_at,
                     local.manifest ->> '$.version.summary' AS local_summary,
                     (SELECT published_at FROM script_publications WHERE commit_id = local.commit_id ORDER BY id LIMIT 1) AS local_published_at
              FROM workspace_agent_releases wr LEFT JOIN active ON 1 = 1
@@ -2733,6 +2790,7 @@ impl Store {
                 let release_id: Option<String> = row.try_get("release_id").map_err(db_err)?;
                 let failed: bool = row.try_get("failed").map_err(db_err)?;
                 let ready: bool = row.try_get("is_ready").map_err(db_err)?;
+                let reported_at = parse_optional_ts(row.try_get("reported_at").map_err(db_err)?)?;
                 let script_release = release_id.map(|version_id| AgentScriptRelease {
                     version_id,
                     status: if ready {
@@ -2742,6 +2800,7 @@ impl Store {
                     } else {
                         AgentReleaseStatus::NotReady
                     },
+                    reported_at,
                 });
                 let local_id: Option<String> = row.try_get("local_id").map_err(db_err)?;
                 let published_at: Option<String> =
@@ -3087,6 +3146,12 @@ fn push_run_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &RunFilter) {
         qb.push(" AND r.status = ")
             .push_bind(status.as_str().to_owned());
     }
+    if let Some(resident) = filter.resident {
+        // Subquery keeps the count query join-free while still filtering by job kind.
+        qb.push(" AND r.job_id IN (SELECT id FROM jobs WHERE resident = ")
+            .push_bind(i64::from(resident))
+            .push(")");
+    }
 }
 
 fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
@@ -3199,6 +3264,10 @@ fn row_to_agent(row: &SqliteRow) -> CsResult<Agent> {
         os: row.try_get("os").map_err(db_err)?,
         arch: row.try_get("arch").map_err(db_err)?,
         version: row.try_get("version").map_err(db_err)?,
+        protocol_version: row
+            .try_get::<i64, _>("protocol_version")
+            .map(|value| value.max(0) as u32)
+            .map_err(db_err)?,
         labels: parse_labels(&row.try_get::<String, _>("labels").map_err(db_err)?)?,
         label: row.try_get("label").map_err(db_err)?,
         capacity: row.try_get("capacity").map_err(db_err)?,
@@ -3211,6 +3280,37 @@ fn row_to_agent(row: &SqliteRow) -> CsResult<Agent> {
         online_since: parse_ts(&row.try_get::<String, _>("online_since").map_err(db_err)?)?,
         registered_at: parse_ts(&row.try_get::<String, _>("registered_at").map_err(db_err)?)?,
     })
+}
+
+/// Bring the `agents` table up to date on databases that still have it.
+///
+/// Only the control-plane database keeps `agents`; workspace databases drop it
+/// during the one-time identity migration, so any change to this table would
+/// break `sqlx` migrations for workspaces. The column is added idempotently
+/// here instead of from the shared migration set.
+async fn ensure_agent_columns(pool: &SqlitePool) -> CsResult<()> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !present {
+        return Ok(());
+    }
+    let has_column: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('agents') WHERE name = 'protocol_version')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !has_column {
+        sqlx::query("ALTER TABLE agents ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
 }
 
 fn to_ts(value: DateTime<Utc>) -> String {

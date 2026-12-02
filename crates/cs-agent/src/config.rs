@@ -1,12 +1,17 @@
 use std::collections::BTreeMap;
 use std::env::{self, VarError};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
 use cs_core::api::MAX_AGENT_ACTIVE_RUNS;
 use cs_core::model::Labels;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
+
+use crate::logs::{CaptureLayer, LogBuffer};
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -100,12 +105,17 @@ pub fn parse_labels(raw: &str) -> anyhow::Result<Labels> {
     Ok(labels)
 }
 
-pub fn init_tracing(level: &str) {
+/// Install the console + stdout subscriber and return the buffer that mirrors
+/// every captured line for the control console.
+pub fn init_tracing(level: &str) -> Arc<LogBuffer> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
+    let buffer = Arc::new(LogBuffer::new());
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(CaptureLayer::new(Arc::clone(&buffer)))
         .init();
+    buffer
 }
 
 #[cfg(test)]

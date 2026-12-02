@@ -1,7 +1,7 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">工作流记录</h1>
+      <h1 class="page-title">工作流任务记录</h1>
       <div class="page-subtitle">每条记录代表一次完整工作流运行；打开记录查看每个步骤的状态和执行日志</div>
     </div>
     <div class="d-flex align-center flex-wrap ga-2">
@@ -12,10 +12,7 @@
     </div>
   </div>
 
-  <v-tabs class="mb-4" color="primary" aria-label="执行记录类型">
-    <v-tab to="/runs">任务记录</v-tab>
-    <v-tab to="/workflow-runs">工作流记录</v-tab>
-  </v-tabs>
+  <RunNavTabs />
 
   <v-alert v-if="error" type="error" variant="tonal" class="mb-5" closable @click:close="error = ''">
     {{ error }}
@@ -118,6 +115,7 @@ import { workflowsApi } from '@/api'
 import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
+import RunNavTabs from '@/components/RunNavTabs.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import type { JobRun, WorkflowRun, WorkflowRunStatus } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'

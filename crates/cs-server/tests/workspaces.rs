@@ -39,6 +39,7 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
             labels: BTreeMap::new(),
             label: String::new(),
             capacity: 1,
+            protocol_version: 0,
         })
         .await
         .unwrap();
@@ -172,7 +173,7 @@ async fn post(app: &Router, path: &str, body: Value, status: StatusCode) -> Valu
 
 fn batch(capacity: usize, workspaces: Value) -> Value {
     json!({"registration":{"name":"shared","hostname":"test","os":"unix","arch":"test","version":"test","capacity":1},
-        "capacity":capacity,"workspaces":workspaces})
+        "protocolVersion":2,"capacity":capacity,"workspaces":workspaces})
 }
 
 #[tokio::test]
@@ -1509,4 +1510,219 @@ async fn task_restore_reuses_groups_by_name() {
     let job = get(&app, "/jobs/11111111-1111-4111-8111-111111111111").await;
     assert_eq!(job["groupId"], existing_id.as_str());
     assert_eq!(job["groupName"], "Ops");
+}
+
+#[tokio::test]
+async fn outdated_agent_protocol_is_rejected_and_flagged() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let scripts = base.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states).await;
+
+    let registered = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    assert!(registered["agentId"].is_string());
+    assert_eq!(get(&app, "/agents").await[0]["protocolOutdated"], false);
+
+    // Builds that predate the protocol field send no version at all; rejecting
+    // them keeps the failure visible instead of stranding leased runs.
+    let mut legacy = batch(1, json!([{}]));
+    legacy.as_object_mut().unwrap().remove("protocolVersion");
+    let rejected = post(&app, "/agent/contact", legacy, S::CONFLICT).await;
+    assert!(
+        rejected.to_string().contains("protocol"),
+        "expected a protocol error, got {rejected}"
+    );
+
+    let nodes = get(&app, "/agents").await;
+    assert_eq!(nodes[0]["protocolVersion"], 0);
+    assert_eq!(nodes[0]["protocolOutdated"], true);
+
+    // A current agent clears the flag again.
+    post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    let nodes = get(&app, "/agents").await;
+    assert_eq!(nodes[0]["protocolVersion"], 2);
+    assert_eq!(nodes[0]["protocolOutdated"], false);
+}
+
+#[tokio::test]
+async fn agent_logs_are_buffered_and_paged() {
+    use uuid::Uuid;
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let scripts = base.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states).await;
+
+    // No console is watching yet, so the node is not asked to stream anything.
+    let registered = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    assert!(registered["logStream"].is_null());
+    let id = registered["agentId"].as_str().unwrap().to_owned();
+
+    // Reading the log panel subscribes the console to this node.
+    let page = get(&app, &format!("/agents/{id}/logs")).await;
+    assert!(page["entries"].as_array().unwrap().is_empty());
+
+    let reply = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    let directive = &reply["logStream"];
+    assert_eq!(directive["intervalMs"], 1000);
+    assert_eq!(directive["afterSeq"], 0);
+    assert!(directive["session"].is_null());
+
+    // Lines arrive on the dedicated stream, not on the contact payload.
+    let session = "6f1f0b3c-9f1b-4c3f-9a39-1a8e1b7c2d11";
+    let push = json!({"agentId": id, "session": session, "entries": [
+        {"seq":1,"at":"2026-12-02T03:00:00Z","level":"info","target":"cs_agent","message":"starting"},
+        {"seq":2,"at":"2026-12-02T03:00:05Z","level":"warn","target":"cs_agent::releases","message":"sync failed"},
+    ]});
+    let stored = post(&app, "/agent/logs", push.clone(), S::OK).await;
+    assert_eq!(stored["latestSeq"], 2);
+
+    let page = get(&app, &format!("/agents/{id}/logs")).await;
+    assert_eq!(page["latestSeq"], 2);
+    assert_eq!(page["oldestSeq"], 1);
+    assert_eq!(page["entries"][0]["level"], "info");
+    assert_eq!(page["entries"][1]["target"], "cs_agent::releases");
+    assert!(page["receivedAt"].is_string());
+
+    // The cursor is exclusive, as the console relies on it for incremental polls.
+    let page = get(&app, &format!("/agents/{id}/logs?after=1")).await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["entries"][0]["message"], "sync failed");
+
+    // A retried push replays the same batch; stored lines must not double up.
+    post(&app, "/agent/logs", push, S::OK).await;
+    let page = get(&app, &format!("/agents/{id}/logs")).await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+
+    // The agent restarting starts a new session at sequence 1.
+    let restarted = json!({"agentId": id, "session": "0b6f2a51-2c7d-4a1e-8f2b-6d0c9a4e7f33",
+        "entries": [{"seq":1,"at":"2026-12-02T04:00:00Z","level":"error","target":"cs_agent","message":"restarted"}]});
+    post(&app, "/agent/logs", restarted, S::OK).await;
+    let page = get(&app, &format!("/agents/{id}/logs")).await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["entries"][0]["message"], "restarted");
+    assert_eq!(page["latestSeq"], 1);
+
+    // The directive now resumes from the new session and its cursor.
+    let reply = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    assert_eq!(
+        reply["logStream"]["session"],
+        "0b6f2a51-2c7d-4a1e-8f2b-6d0c9a4e7f33"
+    );
+    assert_eq!(reply["logStream"]["afterSeq"], 1);
+
+    // Limit is honoured and clamped.
+    let page = get(&app, &format!("/agents/{id}/logs?limit=0")).await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+
+    // Unknown nodes are a plain 404 rather than an empty buffer.
+    call(
+        &app,
+        "GET",
+        &format!("/agents/{}/logs", Uuid::new_v4()),
+        Value::Null,
+        S::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_run_logs_follow_the_run_lifecycle() {
+    use uuid::Uuid;
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let scripts = base.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states).await;
+
+    let job = post(
+        &app,
+        "/jobs",
+        json!({"name":"live","command":"echo hi","scheduleKind":"manual"}),
+        S::CREATED,
+    )
+    .await;
+    let run_id = post(
+        &app,
+        &format!("/jobs/{}/trigger", job["id"].as_str().unwrap()),
+        Value::Null,
+        S::OK,
+    )
+    .await["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A queued run has no output yet and opens nothing.
+    assert_eq!(
+        get(&app, &format!("/runs/{run_id}/logs")).await["running"],
+        false
+    );
+
+    // Leasing it starts execution; the panel then subscribes.
+    let reply = post(&app, "/agent/contact", batch(1, json!([{}])), S::OK).await;
+    let agent_id = reply["agentId"].as_str().unwrap().to_owned();
+    assert_eq!(reply["workspaces"][0]["tasks"][0]["runId"], run_id);
+
+    let live = get(&app, &format!("/runs/{run_id}/logs")).await;
+    assert_eq!(live["running"], true);
+    assert_eq!(live["entries"], json!([]));
+
+    // Reading is what asks the node to stream.
+    let contact = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    assert_eq!(contact["runLogStreams"][0]["runId"], run_id);
+
+    let session = Uuid::new_v4().to_string();
+    let push = json!({"agentId":agent_id,"runId":run_id,"session":session,
+    "entries":[
+        {"seq":1,"at":"2026-12-02T03:00:00Z","stream":"stdout","text":"hello"},
+        {"seq":2,"at":"2026-12-02T03:00:01Z","stream":"stderr","text":"oops"}
+    ]});
+    let stored = post(&app, "/agent/run-logs", push, S::OK).await;
+    assert_eq!(stored["latestSeq"], 2);
+    assert_eq!(stored["stop"], false);
+
+    let page = get(&app, &format!("/runs/{run_id}/logs?after=1")).await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["entries"][0]["text"], "oops");
+    assert_eq!(page["entries"][0]["stream"], "stderr");
+
+    // Closing the process drops the buffer at once and tells the node to stop.
+    let close =
+        json!({"agentId":agent_id,"runId":run_id,"session":session,"entries":[],"closed":true});
+    let ack = post(&app, "/agent/run-logs", close, S::OK).await;
+    assert_eq!(ack["stop"], true);
+
+    let page = get(&app, &format!("/runs/{run_id}/logs")).await;
+    assert_eq!(page["running"], false);
+    assert_eq!(page["entries"], json!([]));
+    // Polling again must not reopen the stream for a finished run.
+    let after_close = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
+    assert!(after_close["runLogStreams"].is_null(), "{after_close}");
+
+    // Unknown runs are a plain 404.
+    call(
+        &app,
+        "GET",
+        &format!("/runs/{}/logs", Uuid::new_v4()),
+        Value::Null,
+        S::NOT_FOUND,
+    )
+    .await;
 }

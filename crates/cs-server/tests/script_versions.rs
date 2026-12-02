@@ -194,10 +194,9 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
         files: vec![],
     };
     let first = state.store.publish(&manifest).await.unwrap();
-    assert_eq!(
-        get(&app, "/agents").await[0]["scriptRelease"],
-        json!({"versionId":first.commit,"status":"not_ready"})
-    );
+    let release = get(&app, "/agents").await[0]["scriptRelease"].clone();
+    assert_eq!(release["versionId"], first.commit);
+    assert_eq!(release["status"], "not_ready");
     call(
         &app,
         "POST",
@@ -206,10 +205,9 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(
-        get(&app, "/agents").await[0]["scriptRelease"],
-        json!({"versionId":first.commit,"status":"not_ready"})
-    );
+    let release = get(&app, "/agents").await[0]["scriptRelease"].clone();
+    assert_eq!(release["versionId"], first.commit);
+    assert_eq!(release["status"], "not_ready");
     call(
         &app,
         "POST",
@@ -228,10 +226,8 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
     )
     .await;
     let nodes = get(&app, "/agents").await;
-    assert_eq!(
-        nodes[0]["scriptRelease"],
-        json!({"versionId":first.commit,"status":"ready"})
-    );
+    assert_eq!(nodes[0]["scriptRelease"]["versionId"], first.commit);
+    assert_eq!(nodes[0]["scriptRelease"]["status"], "ready");
     assert_eq!(nodes[0]["localScriptRelease"]["versionId"], first.commit);
     assert_eq!(nodes[0]["localScriptRelease"]["summary"], "first");
     let published_at = nodes[0]["localScriptRelease"]["publishedAt"]
@@ -246,10 +242,9 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
     manifest.version.id = "b".repeat(40);
     manifest.version.summary = "second".into();
     state.store.publish(&manifest).await.unwrap();
-    assert_eq!(
-        get(&app, "/agents").await[0]["scriptRelease"],
-        json!({"versionId":manifest.version.id,"status":"not_ready"})
-    );
+    let release = get(&app, "/agents").await[0]["scriptRelease"].clone();
+    assert_eq!(release["versionId"], manifest.version.id);
+    assert_eq!(release["status"], "not_ready");
     let compatibility = call(
         &app,
         "POST",
@@ -288,10 +283,9 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
         StatusCode::NO_CONTENT,
     )
     .await;
-    assert_eq!(
-        get(&app, "/agents").await[0]["scriptRelease"]["status"],
-        "ready"
-    );
+    let release = get(&app, "/agents").await[0]["scriptRelease"].clone();
+    assert_eq!(release["status"], "ready");
+    assert!(release["reportedAt"].is_string(), "{release}");
     assert_eq!(
         get(&app, "/agents").await[0]["localScriptRelease"]["summary"],
         "second"

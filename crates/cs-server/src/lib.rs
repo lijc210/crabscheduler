@@ -1,9 +1,11 @@
 //! Crabscheduler control plane.
 
+pub mod agent_logs;
 pub mod backups;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod run_log_streams;
 mod run_logs;
 pub mod runtime_settings;
 pub mod scheduler;
@@ -11,6 +13,7 @@ pub mod script_filters;
 mod script_releases;
 mod script_snapshots;
 pub mod scripts;
+pub mod server_logs;
 pub mod state;
 pub mod store;
 pub mod webhooks;

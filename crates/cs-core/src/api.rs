@@ -452,6 +452,13 @@ pub struct AgentAccessOptions {
 
 // ── Agent protocol ─────────────────────────────────────────────────────────
 
+/// Agent-side protocol implemented by this build.
+///
+/// Bumped whenever the agent-facing contract changes in a way that older agent
+/// builds cannot serve correctly. The server rejects lower versions instead of
+/// letting them silently drop responses and strand leased runs.
+pub const AGENT_PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegisterRequest {
@@ -465,12 +472,274 @@ pub struct AgentRegisterRequest {
     #[serde(default)]
     pub label: String,
     pub capacity: i64,
+    /// Protocol implemented by the agent build; absent on older agents.
+    #[serde(default)]
+    pub protocol_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegisterResponse {
     pub agent_id: Uuid,
+}
+
+/// Severity of a line in the agent's own runtime log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentLogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl AgentLogLevel {
+    /// Numeric severity so consumers can filter by "this level or worse".
+    pub fn severity(self) -> u8 {
+        match self {
+            AgentLogLevel::Trace => 0,
+            AgentLogLevel::Debug => 1,
+            AgentLogLevel::Info => 2,
+            AgentLogLevel::Warn => 3,
+            AgentLogLevel::Error => 4,
+        }
+    }
+}
+
+/// One line the node reported from its own runtime log.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLogEntry {
+    /// Monotonic sequence within a single agent process; resets on restart.
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub level: AgentLogLevel,
+    /// Module or component that emitted the line.
+    pub target: String,
+    pub message: String,
+}
+
+/// A window of an agent's buffered log lines.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLogPage {
+    pub entries: Vec<AgentLogEntry>,
+    /// Highest sequence the server has stored for this node.
+    pub latest_seq: u64,
+    /// Lowest sequence still retained; anything older was overwritten.
+    pub oldest_seq: u64,
+    /// When the server last received log lines from this node.
+    pub received_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLogQuery {
+    /// Only return lines with a sequence greater than this value.
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Lines a single contact batch may carry; keeps the poll payload bounded.
+pub const MAX_AGENT_LOG_ENTRIES: usize = 200;
+
+/// Lines a console page may read at once. The server retains
+/// [`AGENT_LOG_BUFFER_LINES`] per node, so one request can show all of them.
+pub const MAX_AGENT_LOG_PAGE: usize = 500;
+
+/// Characters kept per line before truncation, on both ends of the wire.
+pub const MAX_AGENT_LOG_MESSAGE_CHARS: usize = 4096;
+
+/// Lines retained per node by the server and by the agent's own buffer.
+pub const AGENT_LOG_BUFFER_LINES: usize = 500;
+
+/// How often the agent pushes lines while a console is watching the node.
+pub const AGENT_LOG_STREAM_INTERVAL_MS: u64 = 1_000;
+
+/// Lines the server keeps from its own runtime log.
+pub const SERVER_LOG_BUFFER_LINES: usize = 2_000;
+
+/// Lines a console may read from the server log in one request.
+pub const MAX_SERVER_LOG_PAGE: usize = 1_000;
+
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLogQuery {
+    /// Only return lines with a sequence greater than this value.
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// A window of the control plane's own runtime log.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLogPage {
+    pub entries: Vec<AgentLogEntry>,
+    pub latest_seq: u64,
+    pub oldest_seq: u64,
+    /// When this server process started, so the console can show its uptime.
+    pub started_at: DateTime<Utc>,
+    /// Listener address; several servers may be deployed, so name the instance.
+    pub bind: String,
+}
+
+/// The control-plane process itself, described the way the console lists
+/// execution nodes so both pages read the same way.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerNodeOverview {
+    /// Host name of the machine running this process.
+    pub name: String,
+    /// Listener address, which is how several instances are told apart.
+    pub bind: String,
+    pub version: String,
+    pub started_at: DateTime<Utc>,
+    /// Seconds since the process started.
+    pub uptime_secs: i64,
+    /// Workspaces this process serves.
+    pub workspace_count: usize,
+    pub online_agents: i64,
+    pub total_agents: i64,
+    pub running_runs: i64,
+    pub queued_runs: i64,
+}
+
+/// Tells the agent to keep a dedicated log stream open for one node.
+///
+/// The server only sends this while a console is looking at the node's log
+/// panel; the console reading the cache renews the subscription, so closing the
+/// panel stops the stream without touching any persisted setting.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLogStream {
+    /// Milliseconds between pushes; the agent keeps its own buffering.
+    pub interval_ms: u64,
+    /// Session of the lines the server already holds. A different value means
+    /// the agent restarted and should resend its whole buffer.
+    #[serde(default)]
+    pub session: Option<Uuid>,
+    /// Highest sequence already stored; the agent resumes after it.
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLogPushRequest {
+    pub agent_id: Uuid,
+    #[serde(default)]
+    pub session: Option<Uuid>,
+    #[serde(default)]
+    pub entries: Vec<AgentLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLogPushResponse {
+    /// Highest sequence stored after this push; the agent resumes after it.
+    pub latest_seq: u64,
+}
+
+// ── Live run logs ──────────────────────────────────────────────────────────
+//
+// A run's stdout/stderr normally reach the server once, with the result. While
+// somebody watches a running run, the agent also streams the lines it is
+// reading; the server keeps them in memory only and drops them as soon as the
+// run ends. Nothing here replaces the result payload.
+
+/// Lines retained per run on both ends.
+pub const RUN_LOG_BUFFER_LINES: usize = 2_000;
+
+/// Lines a single push or console read may carry.
+pub const MAX_RUN_LOG_ENTRIES: usize = 500;
+
+/// Characters kept per line before truncation.
+pub const MAX_RUN_LOG_LINE_CHARS: usize = 4_096;
+
+/// How often the agent pushes lines while somebody watches the run.
+pub const RUN_LOG_STREAM_INTERVAL_MS: u64 = 1_000;
+
+/// Which pipe a line came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RunLogStreamName {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogEntry {
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub stream: RunLogStreamName,
+    pub text: String,
+}
+
+/// Tells the agent to stream one running run's output.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogStream {
+    pub run_id: Uuid,
+    /// Agent-process session that produced the buffered lines, once known.
+    #[serde(default)]
+    pub session: Option<Uuid>,
+    /// Highest sequence the server already holds.
+    #[serde(default)]
+    pub after_seq: u64,
+    pub interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunLogPushRequest {
+    pub agent_id: Uuid,
+    pub run_id: Uuid,
+    pub session: Uuid,
+    #[serde(default)]
+    pub entries: Vec<RunLogEntry>,
+    /// Lines dropped locally because the executor outran the stream.
+    #[serde(default)]
+    pub dropped: u64,
+    /// The process ended; nothing more will follow.
+    #[serde(default)]
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunLogPushResponse {
+    pub latest_seq: u64,
+    /// Set when the server no longer wants this stream, e.g. the run finished.
+    pub stop: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogQuery {
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunLogPage {
+    pub entries: Vec<RunLogEntry>,
+    pub latest_seq: u64,
+    /// Lowest retained sequence; a larger `after` means lines were dropped.
+    pub oldest_seq: u64,
+    /// False once the run ended, when the buffer is discarded.
+    pub running: bool,
+    /// Lines the executor had to drop because nobody read them fast enough.
+    #[serde(default)]
+    pub dropped: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -486,6 +755,9 @@ pub enum AgentReleaseStatus {
 pub struct AgentScriptRelease {
     pub version_id: String,
     pub status: AgentReleaseStatus,
+    /// When the node last reported its release state; absent on legacy rows.
+    #[serde(default)]
+    pub reported_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -498,6 +770,9 @@ pub struct AgentOverview {
     pub capacity_override: Option<u32>,
     pub script_release: Option<AgentScriptRelease>,
     pub local_script_release: Option<AgentLocalScriptRelease>,
+    /// The node reports an agent protocol older than this server supports.
+    #[serde(default)]
+    pub protocol_outdated: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -711,6 +986,9 @@ pub const MAX_AGENT_BATCH_RESULT_BYTES: usize = MAX_AGENT_BATCH_BYTES - 1024 * 1
 #[serde(rename_all = "camelCase")]
 pub struct AgentContactRequest {
     pub registration: AgentRegisterRequest,
+    /// Protocol implemented by the agent build; absent on older agents.
+    #[serde(default)]
+    pub protocol_version: u32,
     /// The single global node identity shared by every workspace contact.
     /// Optional for older clients that registered implicitly while contacting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -724,6 +1002,13 @@ pub struct AgentContactRequest {
     /// Runs executing or awaiting a result receipt, across all workspaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occupied_slots: Option<usize>,
+    /// Identifies one agent process; a new value tells the server to drop the
+    /// previously buffered lines because sequence numbers restarted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_session: Option<Uuid>,
+    /// Runtime log lines the server has not stored yet, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<AgentLogEntry>,
     pub workspaces: Vec<WorkspaceContact>,
 }
 
@@ -755,6 +1040,12 @@ pub struct AgentContactResponse {
     /// Effective node capacity for agents that report occupied slots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_capacity: Option<usize>,
+    /// Present only while a console is watching this node's log panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_stream: Option<AgentLogStream>,
+    /// Runs whose live log panel is open; usually empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_log_streams: Vec<RunLogStream>,
     /// Replies appear in the same order as the submitted workspaces.
     pub workspaces: Vec<WorkspaceContactResponse>,
 }

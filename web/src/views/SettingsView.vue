@@ -2,16 +2,28 @@
   <div class="settings-page">
     <div class="page-header">
       <div>
-        <h1 class="page-title">配置管理</h1>
-        <div class="page-subtitle">管理全局与工作空间参数，以及 YAML 备份和恢复</div>
+        <h1 class="page-title">{{ settingsTabTitles[tab] }}</h1>
+        <div class="page-subtitle">{{ tabSubtitles[tab] }}</div>
       </div>
     </div>
 
-    <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
-    <v-progress-linear v-if="loading" color="primary" indeterminate />
-    <v-btn v-else-if="!current" @click="load">重试</v-btn>
+    <v-tabs v-model="tab" color="primary" density="compact" class="mb-4 settings-tabs" show-arrows>
+      <v-tab v-if="isAdmin" value="users">用户管理</v-tab>
+      <v-tab value="general">参数配置</v-tab>
+      <v-tab v-if="isAdmin" value="nodes">服务端节点</v-tab>
+    </v-tabs>
 
-    <v-row v-if="current" class="settings-grid">
+    <v-window v-model="tab">
+      <v-window-item v-if="isAdmin" value="users">
+        <UsersPanel />
+      </v-window-item>
+
+      <v-window-item value="general">
+        <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
+        <v-progress-linear v-if="loading" color="primary" indeterminate />
+        <v-btn v-else-if="!current" @click="load">重试</v-btn>
+
+        <v-row v-if="current" class="settings-grid">
       <v-col cols="12" md="6">
         <v-card class="surface-card settings-card h-100">
           <v-card-title class="settings-card-title">
@@ -135,7 +147,13 @@
         </v-card>
       </v-col>
 
-    </v-row>
+        </v-row>
+      </v-window-item>
+
+      <v-window-item v-if="isAdmin" value="nodes">
+        <ServerNodesPanel />
+      </v-window-item>
+    </v-window>
 
     <v-snackbar v-model="notificationOpen" color="success" timeout="3000" location="bottom right">
       {{ notificationMessage }}
@@ -144,14 +162,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import { settingsApi } from '@/api/settings'
 import { isAdmin } from '@/api/auth'
 import ExecutionRuntimesCard from '@/components/ExecutionRuntimesCard.vue'
+import ServerNodesPanel from '@/components/ServerNodesPanel.vue'
+import UsersPanel from '@/components/UsersPanel.vue'
 import WebhooksCard from '@/components/WebhooksCard.vue'
 import BackupManagementCard from '@/components/BackupManagementCard.vue'
 import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings } from '@/types'
+import { settingsTabFromQuery, settingsTabTitles, type SettingsTab } from '@/utils/pageTitle'
 
 const maxSeconds = 2147483647
 const fields = [
@@ -175,6 +197,30 @@ const retentionFields = [
 const draft = reactive({ pollIntervalSecs: '', checkIntervalSecs: '', offlineAfterSecs: '' })
 const logDraft = reactive({ headLines: '', tailLines: '', maxStreamKiB: '' })
 const retentionDraft = reactive({ runRetentionDays: '', scriptReleaseRetentionCount: '', agentReleaseRetentionCount: '' })
+const route = useRoute()
+const router = useRouter()
+const tab = ref<SettingsTab>(settingsTabFromQuery(route.query.tab))
+
+/// Each tab is its own page, so the heading carries its own summary.
+const tabSubtitles: Record<SettingsTab, string> = {
+  users: '控制台账号、角色与密码管理',
+  general: 'Agent 上报、日志回传、数据保留、运行时与备份恢复',
+  nodes: '控制平面进程本身的状态与运行日志',
+}
+
+// Keep the active tab in the URL so links like /settings?tab=users keep working.
+watch(tab, (value) => {
+  const query = { ...route.query }
+  if (value === 'general') delete query.tab
+  else query.tab = value
+  if (route.query.tab !== query.tab) void router.replace({ query })
+})
+
+// Users and server logs are administrator-only; fall back if the role changes.
+watch(isAdmin, (admin) => {
+  if (!admin && tab.value !== 'general') tab.value = 'general'
+}, { immediate: true })
+
 const current = ref<RuntimeSettings | null>(null)
 const loading = ref(true)
 const saving = ref(false)

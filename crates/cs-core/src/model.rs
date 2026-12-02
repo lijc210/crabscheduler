@@ -510,6 +510,9 @@ pub struct Agent {
     pub os: String,
     pub arch: String,
     pub version: String,
+    /// Highest agent protocol this node has reported; 0 for builds that never sent one.
+    #[serde(default)]
+    pub protocol_version: u32,
     pub labels: Labels,
     #[serde(default)]
     pub label: String,

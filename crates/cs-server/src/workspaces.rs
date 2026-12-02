@@ -213,6 +213,9 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     let mut states = Workspaces::new();
     let release_files = std::sync::Arc::default();
     let queue_notify = std::sync::Arc::default();
+    let agent_logs = crate::agent_logs::AgentLogs::new();
+    let log_watches = crate::agent_logs::LogWatches::default();
+    let run_log_streams = crate::run_log_streams::RunLogStreams::default();
     for (id, root) in &roots {
         let store = if id == &default_id {
             primary.clone()
@@ -234,6 +237,10 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         state.primary_store = primary.clone();
         state.release_files = std::sync::Arc::clone(&release_files);
         state.queue_notify = std::sync::Arc::clone(&queue_notify);
+        state.agent_logs = agent_logs.clone();
+        state.log_watches = log_watches.clone();
+        state.run_log_streams = run_log_streams.clone();
+        state.workspace_count = roots.len();
         states.insert(id.clone(), state);
     }
     Ok((catalog(default_id, &states), states))
