@@ -2,7 +2,6 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use axum::response::Response;
 use axum::Router;
-use clap::Parser;
 use cs_server::{http, workspaces, Config};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -74,7 +73,7 @@ async fn development_console_accepts_local_requests_without_a_session() {
     use StatusCode as S;
 
     let dir = tempfile::tempdir().unwrap();
-    let config = Config::parse_from([
+    let config = Config::from_argv([
         "cs-server".into(),
         "--scripts-dir".into(),
         json!({"default": dir.path().join("scripts")}).to_string(),
@@ -185,7 +184,7 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
     use StatusCode as S;
 
     let dir = tempfile::tempdir().unwrap();
-    let config = Config::parse_from([
+    let config = Config::from_argv([
         "cs-server".into(),
         "--scripts-dir".into(),
         json!({"default": dir.path().join("scripts")}).to_string(),
@@ -561,7 +560,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     let ops = dir.path().join("ops");
     std::fs::create_dir(&default).unwrap();
     std::fs::create_dir(&ops).unwrap();
-    let config = Config::parse_from([
+    let config = Config::from_argv([
         "cs-server".into(),
         "--scripts-dir".into(),
         json!({"default":default,"ops":ops}).to_string(),
@@ -1038,7 +1037,7 @@ async fn job_groups_create_assign_and_delete() {
     use StatusCode as S;
 
     let dir = tempfile::tempdir().unwrap();
-    let config = Config::parse_from([
+    let config = Config::from_argv([
         "cs-server".into(),
         "--scripts-dir".into(),
         json!({"default": dir.path().join("scripts")}).to_string(),
@@ -1134,7 +1133,7 @@ async fn job_groups_validate_names_and_filter_jobs() {
     use StatusCode as S;
 
     let dir = tempfile::tempdir().unwrap();
-    let config = Config::parse_from([
+    let config = Config::from_argv([
         "cs-server".into(),
         "--scripts-dir".into(),
         json!({"default": dir.path().join("scripts")}).to_string(),

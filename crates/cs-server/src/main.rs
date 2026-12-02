@@ -1,29 +1,23 @@
 use anyhow::Context;
-use clap::Parser;
 use cs_server::{http, scheduler::Scheduler, server_logs, workspaces, Config};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if let Err(error) = dotenvy::from_filename(".env.server") {
-        anyhow::ensure!(
-            error.not_found(),
-            "unable to load .env.server; check its permissions and format"
-        );
-    }
-    let config = Config::parse();
-    let dev = std::env::var("ENV").as_deref() == Ok("dev");
+    let config = Config::load()?;
+    let dev = config.dev;
     let console_credentials = if dev {
         None
     } else {
         Some((
-            std::env::var("CS_ADMIN_USERNAME")
-                .context("set CS_ADMIN_USERNAME before starting cs-server")?,
-            std::env::var("CS_ADMIN_PASSWORD")
-                .context("set CS_ADMIN_PASSWORD before starting cs-server")?,
-            std::env::var("CS_AUTH_COOKIE_SECURE")
-                .unwrap_or_else(|_| "false".into())
-                .parse::<bool>()
-                .context("CS_AUTH_COOKIE_SECURE must be true or false")?,
+            config
+                .admin_username
+                .clone()
+                .context("set `admin_username` in cs-server.toml (or CS_ADMIN_USERNAME)")?,
+            config
+                .admin_password
+                .clone()
+                .context("set `admin_password` in cs-server.toml (or CS_ADMIN_PASSWORD)")?,
+            config.cookie_secure,
         ))
     };
     server_logs::install(&config.log);
@@ -40,7 +34,10 @@ async fn main() -> anyhow::Result<()> {
     let auth = if let Some((admin, password, secure_cookie)) = console_credentials {
         http::ConsoleAuth::new(store, &admin, password, secure_cookie).await?
     } else {
-        let admin = std::env::var("CS_ADMIN_USERNAME").unwrap_or_else(|_| "admin".into());
+        let admin = config
+            .admin_username
+            .clone()
+            .unwrap_or_else(|| "admin".into());
         tracing::warn!("ENV=dev: console authentication disabled on the loopback listener");
         http::ConsoleAuth::local_development(store, &admin)?
     };

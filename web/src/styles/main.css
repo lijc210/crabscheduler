@@ -95,6 +95,14 @@ body {
   outline-offset: -2px;
 }
 
+/* A `v-window` clips at its own top edge, while an outlined field's label
+   floats about 12px above the field once it has a value. Without headroom the
+   first field in a tab loses the top half of its label, which reads as if the
+   label were colliding with the tab strip above. */
+.tabbed-window {
+  padding-top: 16px;
+}
+
 .code-block {
   margin: 0;
   padding: 14px 16px;

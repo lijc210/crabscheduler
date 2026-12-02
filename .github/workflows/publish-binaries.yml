@@ -160,8 +160,8 @@ jobs:
                   raise FileNotFoundError(f"expected built web assets: {web_dir}")
               shutil.copytree(web_dir, root / "web" / "dist")
               for filename in (
-                  ".env.server.example",
-                  ".env.agent.example",
+                  "cs-server.toml.example",
+                  "cs-agent.toml.example",
                   "README.md",
                   "README.en.md",
                   "LICENSE",

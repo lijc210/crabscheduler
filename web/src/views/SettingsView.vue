@@ -47,7 +47,7 @@
                 />
               </div>
               <p class="text-body-2 text-medium-emphasis">
-                离线超时必须大于 Agent 心跳间隔，且不小于离线检查间隔。建议为网络抖动和节点接收新配置留出余量。
+                离线超时必须大于 Agent 上报间隔，且不小于离线检查间隔。建议为网络抖动和节点接收新配置留出余量。
               </p>
               <p v-if="dirty && validation" class="text-error text-body-2 mt-2" role="status">{{ validation }}</p>
             </v-card-text>
@@ -177,9 +177,9 @@ import { settingsTabFromQuery, settingsTabTitles, type SettingsTab } from '@/uti
 
 const maxSeconds = 2147483647
 const fields = [
-  { key: 'pollIntervalSecs', label: 'Agent 心跳间隔', defaultValue: 30, hint: '有空闲容量时用于设置长轮询最长等待时间（最多 25 秒）；容量已满时，Agent 按此间隔上报心跳并续租。' },
-  { key: 'checkIntervalSecs', label: '离线检查间隔', defaultValue: 1, hint: '服务端检查各节点最近一次上报的频率。' },
-  { key: 'offlineAfterSecs', label: '离线超时', defaultValue: 90, hint: '节点超过此时长未上报将标记为离线；未持续上报的运行也会标记为失败。' },
+  { key: 'pollIntervalSecs', label: 'Agent 上报间隔', defaultValue: 30, hint: '有空闲容量时用于设置长轮询最长等待时间（最多 25 秒）；容量已满时，Agent 按此间隔上报心跳并续租。' },
+  { key: 'checkIntervalSecs', label: '离线检查间隔', defaultValue: 5, hint: '服务端扫描各节点最近一次上报的频率。' },
+  { key: 'offlineAfterSecs', label: '离线超时', defaultValue: 60, hint: '节点超过此时长未上报将标记为离线；未持续上报的运行也会标记为失败。' },
 ] as const
 const maxLines = 10_000
 const logFields = [
@@ -245,7 +245,7 @@ const validation = computed(() => {
     return '请输入有效的整数秒数。'
   }
   const { pollIntervalSecs, checkIntervalSecs, offlineAfterSecs } = policy.value
-  if (offlineAfterSecs <= pollIntervalSecs) return '离线超时必须大于 Agent 心跳间隔。'
+  if (offlineAfterSecs <= pollIntervalSecs) return '离线超时必须大于 Agent 上报间隔。'
   if (offlineAfterSecs < checkIntervalSecs) return '离线超时不能小于离线检查间隔。'
   return ''
 })

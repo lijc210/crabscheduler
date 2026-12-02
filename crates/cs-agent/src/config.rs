@@ -1,77 +1,196 @@
 use std::collections::BTreeMap;
-use std::env::{self, VarError};
-use std::path::PathBuf;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
 use cs_core::api::MAX_AGENT_ACTIVE_RUNS;
 use cs_core::model::Labels;
+use serde::Deserialize;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::logs::{CaptureLayer, LogBuffer};
 
-#[derive(Debug, Clone, Parser)]
-#[command(
-    name = "crabscheduler-agent",
-    version,
-    about = "Crabscheduler executor node"
-)]
+/// Default configuration file, looked up in the working directory.
+pub const CONFIG_FILE: &str = "cs-agent.toml";
+
+/// Concurrency used when neither the file, the environment nor a flag sets it.
+pub const DEFAULT_CAPACITY: usize = 8;
+
+/// Everything the executor needs before it can register.
+///
+/// Values come from, in order of precedence: command-line flags, `CS_*`
+/// environment variables, the TOML configuration file, then built-in defaults.
+/// Environment variables stay supported so container images and service units
+/// can override individual settings without editing the file.
+#[derive(Debug, Clone)]
 pub struct Config {
     /// Base URL of the control plane.
-    #[arg(long, env = "CS_SERVER_URL", default_value = "http://127.0.0.1:8080")]
     pub server_url: String,
 
     /// Root directory for persistent agent data, including the release cache.
-    #[arg(long, env = "CS_AGENT_DATA_DIR", default_value = "data/agent")]
     pub data_dir: PathBuf,
 
     /// Shared secret configured on the server.
-    #[arg(
-        long,
-        env = "CS_AGENT_TOKEN",
-        default_value = "dev-agent-token-change-me"
-    )]
     pub token: String,
 
     /// Stable name for this node. Defaults to the hostname.
-    #[arg(long, env = "CS_AGENT_NAME", default_value_t = default_agent_name())]
     pub name: String,
 
-    /// JSON array of scheduling labels, e.g. `["env=dev","zone=local"]`.
-    #[arg(
-        long,
-        env = "CS_AGENT_LABELS",
-        default_value = r#"["env=dev","zone=local"]"#
-    )]
-    pub labels: String,
+    /// Scheduling labels, e.g. `["env=dev", "zone=local"]`.
+    pub labels: Labels,
+
+    /// Concurrency this node starts with; the server may adjust it later.
+    pub capacity: usize,
 
     /// Tracing filter, e.g. `info` or `debug`.
-    #[arg(long, env = "CS_LOG", default_value = "info")]
     pub log: String,
 }
 
 impl Config {
+    /// Resolve the configuration from the process arguments and environment,
+    /// then overlay the TOML file they point at.
+    pub fn load() -> anyhow::Result<Self> {
+        Self::resolve(Args::parse())
+    }
+
+    /// Same as [`Config::load`], from an explicit argument list.
+    ///
+    /// Tests and embedders use this to stay independent of the process
+    /// environment; it panics on invalid input, like `clap` does.
+    pub fn from_argv<I, T>(args: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        Self::resolve(Args::parse_from(args)).expect("invalid configuration")
+    }
+
+    fn resolve(args: Args) -> anyhow::Result<Self> {
+        let explicit = args.config.is_some();
+        let path = args.config.unwrap_or_else(|| PathBuf::from(CONFIG_FILE));
+        let file = FileConfig::read(&path, explicit)?;
+
+        // A JSON array from the environment wins over the TOML list, so images
+        // and service units can keep setting CS_AGENT_LABELS.
+        let labels = match args.labels {
+            Some(raw) => parse_labels(&raw)?,
+            None => match file.labels {
+                Some(labels) => labels_from_list(labels)?,
+                None => labels_from_list(default_labels())?,
+            },
+        };
+        let capacity = args
+            .capacity
+            .or(file.capacity)
+            .unwrap_or(DEFAULT_CAPACITY)
+            .clamp(1, MAX_AGENT_ACTIVE_RUNS);
+
+        Ok(Self {
+            server_url: args
+                .server_url
+                .or(file.server_url)
+                .unwrap_or_else(|| "http://127.0.0.1:8080".into()),
+            data_dir: args
+                .data_dir
+                .or(file.data_dir)
+                .unwrap_or_else(|| PathBuf::from("data/agent")),
+            token: args
+                .token
+                .or(file.token)
+                .unwrap_or_else(|| "dev-agent-token-change-me".into()),
+            name: args.name.or(file.name).unwrap_or_else(default_agent_name),
+            labels,
+            capacity,
+            log: args.log.or(file.log).unwrap_or_else(|| "info".into()),
+        })
+    }
+
     /// Persistent local cache for managed script releases.
     pub fn release_dir(&self) -> PathBuf {
         self.data_dir.join("script-releases")
     }
 }
 
-pub fn capacity() -> anyhow::Result<usize> {
-    Ok(unsigned_env("CS_AGENT_CAPACITY", 4)?.clamp(1, MAX_AGENT_ACTIVE_RUNS))
+#[derive(Debug, Parser)]
+#[command(
+    name = "crabscheduler-agent",
+    version,
+    about = "Crabscheduler executor node"
+)]
+struct Args {
+    /// Path to the TOML configuration file.
+    #[arg(long, env = "CS_AGENT_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Base URL of the control plane.
+    #[arg(long, env = "CS_SERVER_URL")]
+    server_url: Option<String>,
+
+    /// Root directory for persistent agent data.
+    #[arg(long, env = "CS_AGENT_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Shared secret configured on the server.
+    #[arg(long, env = "CS_AGENT_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+
+    /// Stable name for this node.
+    #[arg(long, env = "CS_AGENT_NAME")]
+    name: Option<String>,
+
+    /// JSON array of scheduling labels.
+    #[arg(long, env = "CS_AGENT_LABELS", hide_env_values = true)]
+    labels: Option<String>,
+
+    /// Concurrency capacity, 1–256.
+    #[arg(long, env = "CS_AGENT_CAPACITY")]
+    capacity: Option<usize>,
+
+    /// Tracing filter.
+    #[arg(long, env = "CS_LOG")]
+    log: Option<String>,
 }
 
-fn unsigned_env(name: &str, default: usize) -> anyhow::Result<usize> {
-    match env::var(name) {
-        Ok(raw) => raw
-            .parse()
-            .with_context(|| format!("{name} must be an unsigned integer")),
-        Err(VarError::NotPresent) => Ok(default),
-        Err(error) => Err(error).with_context(|| format!("could not read {name}")),
+/// Shape of `cs-agent.toml`. Every key is optional so the file can carry only
+/// what differs from the defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    server_url: Option<String>,
+    data_dir: Option<PathBuf>,
+    token: Option<String>,
+    name: Option<String>,
+    labels: Option<Vec<String>>,
+    capacity: Option<usize>,
+    log: Option<String>,
+}
+
+impl FileConfig {
+    /// Read the file; a missing default is fine, a missing explicit path is not.
+    fn read(path: &Path, explicit: bool) -> anyhow::Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound && !explicit => {
+                return Ok(Self::default())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                anyhow::bail!("configuration file {} not found", path.display())
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", path.display()));
+            }
+        };
+        toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))
     }
+}
+
+fn default_labels() -> Vec<String> {
+    vec!["env=dev".to_owned(), "zone=local".to_owned()]
 }
 
 fn default_agent_name() -> String {
@@ -90,6 +209,11 @@ pub fn parse_labels(raw: &str) -> anyhow::Result<Labels> {
     let entries: Vec<String> = serde_json::from_str(raw).context(
         "CS_AGENT_LABELS must be a JSON array of strings, e.g. [\"env=dev\",\"zone=local\"]",
     )?;
+    labels_from_list(entries)
+}
+
+/// Turn `["env=dev", "zone=local"]` into a label map.
+pub fn labels_from_list(entries: Vec<String>) -> anyhow::Result<Labels> {
     let mut labels = BTreeMap::new();
     for pair in entries {
         let pair = pair.trim();
@@ -120,7 +244,21 @@ pub fn init_tracing(level: &str) -> Arc<LogBuffer> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_labels;
+    use super::*;
+
+    fn argv(dir: &Path, body: &str) -> Vec<String> {
+        let path = dir.join("cs-agent.toml");
+        fs::write(&path, body).unwrap();
+        vec![
+            "cs-agent".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]
+    }
+
+    fn resolve(values: Vec<String>) -> anyhow::Result<Config> {
+        Config::resolve(Args::parse_from(values))
+    }
 
     #[test]
     fn parses_json_label_array() {
@@ -132,5 +270,78 @@ mod tests {
     #[test]
     fn rejects_non_json_label_format() {
         assert!(parse_labels("env=dev,zone=local").is_err());
+    }
+
+    #[test]
+    fn toml_supplies_values_and_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = resolve(argv(
+            dir.path(),
+            r#"
+server_url = "https://scheduler.example.com"
+token = "from-file-token"
+name = "node-a"
+capacity = 8
+log = "debug"
+labels = ["env=prod", "zone=cn-north"]
+"#,
+        ))
+        .unwrap();
+        assert_eq!(config.server_url, "https://scheduler.example.com");
+        assert_eq!(config.token, "from-file-token");
+        assert_eq!(config.name, "node-a");
+        assert_eq!(config.capacity, 8);
+        assert_eq!(config.log, "debug");
+        assert_eq!(config.labels.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(
+            config.labels.get("zone").map(String::as_str),
+            Some("cn-north")
+        );
+    }
+
+    #[test]
+    fn flags_win_over_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = argv(dir.path(), "token = \"file\"\ncapacity = 8\n");
+        values.extend(["--capacity".into(), "2".into()]);
+        let config = resolve(values).unwrap();
+        assert_eq!(config.capacity, 2);
+        assert_eq!(config.token, "file");
+    }
+
+    #[test]
+    fn capacity_defaults_to_eight() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve(argv(dir.path(), "")).unwrap().capacity,
+            DEFAULT_CAPACITY
+        );
+    }
+
+    #[test]
+    fn capacity_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = argv(dir.path(), "");
+        values.extend(["--capacity".into(), "9999".into()]);
+        assert_eq!(resolve(values).unwrap().capacity, MAX_AGENT_ACTIVE_RUNS);
+    }
+
+    #[test]
+    fn missing_default_file_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        assert!(FileConfig::read(&missing, false).unwrap().token.is_none());
+        let error = FileConfig::read(&missing, true).unwrap_err().to_string();
+        assert!(error.contains("not found"), "{error}");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = format!(
+            "{:#}",
+            resolve(argv(dir.path(), "tokn = \"typo\"\n")).unwrap_err()
+        );
+        assert!(error.contains("tokn"), "{error}");
     }
 }

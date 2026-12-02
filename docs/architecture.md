@@ -42,7 +42,7 @@ Agent 不维持长连接，而是周期调用：
 POST /api/v1/agent/poll
 Authorization: Bearer <token>
 
-{ "agentId": "...", "capacity": 4 }
+{ "agentId": "...", "capacity": 8 }
 ```
 
 服务端处理：

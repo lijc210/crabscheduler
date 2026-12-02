@@ -61,12 +61,12 @@ for work, execute it locally and report results. See
 Requires Docker and Docker Compose v2. Prepare the configuration first:
 
 ```bash
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
+cp cs-server.toml.example cs-server.toml
+cp cs-agent.toml.example cs-agent.toml
 ```
 
-Set `CS_ADMIN_USERNAME` and `CS_ADMIN_PASSWORD` in `.env.server`, and put the **same random**
-`CS_AGENT_TOKEN` in both files (generate each secret with `openssl rand -hex 32`). Then run:
+Set `admin_username` and `admin_password` in `cs-server.toml`, and put the **same random**
+`agent_token` in both files (generate the secret with `openssl rand -hex 32`). Then run:
 
 ```bash
 docker compose up -d --build
@@ -86,12 +86,12 @@ Images use `latest` by default. Pin the server and agent versions with `CS_SERVE
 CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 ```
 
-These are Compose interpolation variables and are not read from `.env.server` /
-`.env.agent`.
+These are Compose interpolation variables and are not read from `cs-server.toml` /
+`cs-agent.toml`.
 
 The console only binds to the host loopback address by default. For remote access, terminate HTTPS in
-a reverse proxy, preserve the browser's `Host` header, and set `CS_AUTH_COOKIE_SECURE=true` in
-`.env.server`.
+a reverse proxy, preserve the browser's `Host` header, and set `cookie_secure = true` in
+`cs-server.toml`.
 
 Container deployments always run in production mode: `ENV=dev` requires a loopback listener and
 cannot be combined with published ports. In the split deployment the agent reaches the server over
@@ -105,16 +105,16 @@ Windows (x86_64). Packages contain the `crabscheduler-server` and `crabscheduler
 web assets, and example configuration files. After extracting a package:
 
 ```bash
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
-# Configure the admin account and set the same CS_AGENT_TOKEN in both files
+cp cs-server.toml.example cs-server.toml
+cp cs-agent.toml.example cs-agent.toml
+# Configure the admin account and set the same agent_token in both files
 ./crabscheduler-server   # terminal 1: control plane
 ./crabscheduler-agent    # terminal 2: execution agent
 ```
 
 The two programs start the control plane and the execution agent separately. On Windows, use the
-corresponding `.exe` files. The server and agent load `.env.server` and `.env.agent` from the current
-working directory.
+corresponding `.exe` files. The server and agent load `cs-server.toml` and `cs-agent.toml` from the
+current working directory.
 
 Server and agent must be upgraded together: an agent with an outdated protocol is rejected by the
 server (the console flags it next to the agent version) instead of silently going quiet.
@@ -125,8 +125,8 @@ Requires Rust stable and Node.js ≥ 20.
 
 ```bash
 # 1. Prepare configuration
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
+cp cs-server.toml.example cs-server.toml
+cp cs-agent.toml.example cs-agent.toml
 
 # 2. Start the control plane (terminal 1)
 cargo run -p cs-server
@@ -146,40 +146,74 @@ make web-build
 cargo run -p cs-server --release   # http://127.0.0.1:8080
 ```
 
-The server serves `CS_WEB_DIR` (default `web/dist`) and falls back to `index.html` for unmatched
+The server serves `web_dir` (default `web/dist`) and falls back to `index.html` for unmatched
 paths, so Vue Router history mode works as-is.
 
 ## Configuration
 
-`cs-server` reads `.env.server` and `cs-agent` reads `.env.agent`; process environment variables take
-precedence over the files. See [`AGENTS.md`](AGENTS.md#运行时行为) for the complete reference.
+`cs-server` reads `cs-server.toml` from the working directory and `cs-agent` reads `cs-agent.toml`
+(the templates are `*.toml.example`; copy one and drop the suffix). Use `--config <path>` to point at
+another file. Precedence is **command-line flags, then `CS_*` environment variables, then the TOML
+file, then built-in defaults**, so container images and service units can still override a single
+setting without editing the file.
 
-| Variable                                  | Component | Default                    | Description                                             |
-| ----------------------------------------- | --------- | -------------------------- | ------------------------------------------------------- |
-| `CS_BIND`                                 | server    | `127.0.0.1:8080`           | HTTP listen address                                     |
-| `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD` | server    | —                          | Built-in admin; required outside dev mode               |
-| `CS_AUTH_COOKIE_SECURE`                   | server    | `false`                    | Set to `true` when serving over HTTPS                   |
-| `CS_AGENT_TOKEN`                          | both      | —                          | Random token shared by server and agents                |
-| `CS_SCRIPTS_DIR`                          | server    | `{"default":"scripts"}`    | JSON object mapping workspace IDs to script directories |
-| `CS_SERVER_DATA_DIR`                      | server    | `data`                     | Data root: database, published files, backups           |
-| `CS_BACKUP_DIR`                           | server    | `data/backups`             | YAML configuration backup directory                     |
-| `CS_WEB_DIR`                              | server    | `web/dist`                 | Built frontend assets                                   |
-| `CS_SERVER_URL`                           | agent     | `http://127.0.0.1:8080`    | Control plane URL                                       |
-| `CS_AGENT_DATA_DIR`                       | agent     | `data/agent`               | Agent data root; script release cache lives here        |
-| `CS_AGENT_NAME`                           | agent     | hostname                   | Agent name                                              |
-| `CS_AGENT_CAPACITY`                       | agent     | `4`                        | Startup concurrency capacity (1–256)                    |
-| `CS_AGENT_LABELS`                         | agent     | `["env=dev","zone=local"]` | Task matching labels (JSON string array)                |
-| `CS_LOG`                                  | both      | `info`                     | tracing filter                                          |
-| `ENV`                                     | server    | —                          | Set to `dev` to disable login; loopback only            |
+```toml
+# cs-server.toml
+bind = "127.0.0.1:8080"
+agent_token = "same random token as cs-agent.toml"
+admin_username = "admin"
+admin_password = "random password, at least 12 bytes"
+log = "info"
 
-Generate independent secrets for the admin password and the agent token with `openssl rand -hex 32`.
+[workspaces]            # keep last: every key after a table header belongs to it
+default = "scripts"
+```
+
+```toml
+# cs-agent.toml
+server_url = "http://127.0.0.1:8080"
+token = "same random token as cs-server.toml"
+capacity = 8
+labels = ["env=dev", "zone=local"]
+```
+
+Both files hold credentials and are listed in `.gitignore`. `[workspaces]` and `labels` use native
+TOML, so no JSON strings are needed. Unknown keys are rejected, which makes a typo a startup error
+instead of a silently ignored line. The old `.env.server` / `.env.agent` files are no longer read:
+move their values into the TOML files, or keep supplying them as environment variables. Compose's
+`CS_HOST_PORT`, `CS_SERVER_TAG` and `CS_AGENT_TAG` are host-side interpolation variables read from
+the shell or the project-root `.env`. See [`AGENTS.md`](AGENTS.md#运行时行为) for the complete
+reference.
+
+| TOML key / environment variable | Component | Default | Description |
+| --- | --- | --- | --- |
+| `bind` / `CS_BIND` | server | `127.0.0.1:8080` | HTTP listen address |
+| `agent_token` / `CS_AGENT_TOKEN` | both | — | Random token shared by server and agents |
+| `admin_username` `admin_password` / `CS_ADMIN_USERNAME` `CS_ADMIN_PASSWORD` | server | — | Built-in admin; required outside dev mode |
+| `cookie_secure` / `CS_AUTH_COOKIE_SECURE` | server | `false` | Set to `true` when serving over HTTPS |
+| `dev` / `ENV=dev` | server | `false` | Disable login; loopback only |
+| `log` / `CS_LOG` | both | `info` | tracing filter |
+| `web_dir` / `CS_WEB_DIR` | server | `web/dist` | Built frontend assets |
+| `[workspaces]` / `CS_SCRIPTS_DIR` | server | `default = "scripts"` | Workspace ID → script directory |
+| `data_dir` / `CS_SERVER_DATA_DIR` | server | `data` | Data root: database, published files, backups |
+| `backup_dir` / `CS_BACKUP_DIR` | server | `data/backups` | YAML configuration backup directory |
+| `server_url` / `CS_SERVER_URL` | agent | `http://127.0.0.1:8080` | Control plane URL |
+| `data_dir` / `CS_AGENT_DATA_DIR` | agent | `data/agent` | Agent data root; script release cache lives here |
+| `name` / `CS_AGENT_NAME` | agent | hostname | Agent name |
+| `capacity` / `CS_AGENT_CAPACITY` | agent | `8` | Startup concurrency capacity (1–256) |
+| `labels` / `CS_AGENT_LABELS` | agent | `["env=dev","zone=local"]` | Task matching labels |
+
+The environment form keeps the old shapes (`CS_AGENT_LABELS='["env=dev"]'`,
+`CS_SCRIPTS_DIR='{"default":"scripts"}'`) for containers and existing deployments; day to day, write
+the TOML file. Generate independent secrets for the admin password and the agent token with
+`openssl rand -hex 32`.
 
 ## Features in detail
 
-- **Console accounts**: the built-in administrator comes from environment variables. Admins can
+- **Console accounts**: the built-in administrator comes from the configuration file. Admins can
   create users and grant read-only or read-write access plus workspace, agent and label scopes.
   Workspace and agent scoping filters visibility; it is not an execution sandbox.
-- **Multiple workspaces**: `CS_SCRIPTS_DIR` maps IDs to directories. Jobs, scripts and runs are isolated
+- **Multiple workspaces**: the `[workspaces]` table maps IDs to directories. Jobs, scripts and runs are isolated
   per workspace; an agent registers one global node identity and discovers every workspace.
 - **Script versions and releases**: works with Git worktrees or plain directories. Commit a version,
   publish it, and agents sync incrementally in the background. Queued runs keep their pinned version;

@@ -2,25 +2,27 @@
 # Split deployment: the server and the agent run in separate containers.
 #
 # 用法 / Usage:
-#   cp .env.server.example .env.server
-#   cp .env.agent.example .env.agent
+#   cp cs-server.toml.example cs-server.toml
+#   cp cs-agent.toml.example cs-agent.toml
 #   docker compose up -d
+#
+#   两个 TOML 文件只读挂载进容器，提供账号、令牌、日志级别等配置；容器内的
+#   监听地址与数据路径由下面的 environment 固定，会覆盖文件里的同名值。
+#   The two TOML files are mounted read-only and carry credentials and log
+#   settings; container paths and addresses are pinned by `environment` below
+#   and therefore override the same keys in the files.
 #
 # 说明 / Note:
 #   脚本版本同步只允许 HTTPS 或回环地址的明文 HTTP。这里默认通过容器名走明文
 #   HTTP，因此不会同步已发布版本；如需使用发布脚本，请在 Server 前配置 TLS
-#   反向代理，并把 Agent 的 CS_SERVER_URL 改为对应的 https 地址。
+#   反向代理，并把 cs-agent.toml 的 server_url 改为对应的 https 地址。
 #   Script release sync requires HTTPS (or loopback HTTP). The default
 #   container-name URL is plain HTTP, so published versions are not synced.
-#   Configure a TLS reverse proxy and an https URL to use released scripts.
+#   Configure a TLS reverse proxy and use that https URL in cs-agent.toml.
 #
 # 镜像版本 / Image versions:
 #   默认使用 latest，可用 CS_SERVER_TAG / CS_AGENT_TAG 固定版本：
 #   CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
-#   这两个变量与 CS_HOST_PORT 一样是 Compose 插值，只在 shell 或项目根 .env 中读取，
-#   不要写进 .env.server / .env.agent（那是容器内环境文件）。
-#   They are Compose interpolation variables read from the shell or the
-#   project-root .env, not from env_file.
 services:
   crabscheduler-server:
     image: ghcr.io/lijc210/crabscheduler-server:${CS_SERVER_TAG:-latest}
@@ -29,14 +31,6 @@ services:
       context: .
       target: server
     restart: unless-stopped
-    env_file: .env.server
-    # environment 优先于 env_file：下面固定容器内部地址和路径，避免 .env.* 里
-    # 面向宿主机的值进入容器。${...} 的默认值已经是容器内值；需要覆盖时请在
-    # shell 或项目根 .env 中设置，Compose 插值不会读取 env_file 指定的文件。
-    # env_file 仍提供账号、Agent 令牌、日志级别等变量。
-    # `environment` overrides `env_file`: these entries pin container-internal
-    # paths/addresses. Override them from the shell or the project-root .env;
-    # Compose interpolation does not read files listed under `env_file`.
     environment:
       # dev 模式要求监听回环地址，无法配合端口映射，容器内固定使用生产模式。
       # Dev mode requires a loopback listener and cannot be used with published ports.
@@ -50,6 +44,7 @@ services:
     ports:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
     volumes:
+      - ./cs-server.toml:/app/cs-server.toml:ro
       - crabscheduler-server-data:/app/data
       - crabscheduler-scripts:/app/scripts
     healthcheck:
@@ -67,7 +62,6 @@ services:
       target: agent
     init: true
     restart: unless-stopped
-    env_file: .env.agent
     environment:
       # 容器间通过服务名访问 Server；TLS 部署时改为反向代理的 https 地址。
       # Reach the server by service name; switch to the https proxy URL with TLS.
@@ -76,6 +70,7 @@ services:
       # Must match the /app/agent-data volume in the agent image.
       CS_AGENT_DATA_DIR: ${CS_AGENT_DATA_DIR:-/app/agent-data}
     volumes:
+      - ./cs-agent.toml:/app/cs-agent.toml:ro
       - crabscheduler-agent-data:/app/agent-data
 
 volumes:

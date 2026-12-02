@@ -5,7 +5,6 @@ use axum::{
     http::{Request, StatusCode},
     Router,
 };
-use clap::Parser;
 use cs_server::{http, workspaces, Config, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -121,7 +120,7 @@ async fn console_app(
 const TOKEN: &str = "workspace-integration-test-token";
 
 fn config(base: &Path, roots: &Value) -> Config {
-    Config::parse_from([
+    Config::from_argv([
         "cs-server".into(),
         "--scripts-dir".into(),
         roots.to_string(),
@@ -859,7 +858,7 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     let initial = get(&app, SETTINGS).await;
     assert_eq!(
         initial,
-        json!({"agentHeartbeat":{"pollIntervalSecs":30,"checkIntervalSecs":1,"offlineAfterSecs":90},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":30,"scriptReleaseRetentionCount":10,"agentReleaseRetentionCount":5},"updatedAt":null})
+        json!({"agentHeartbeat":{"pollIntervalSecs":30,"checkIntervalSecs":5,"offlineAfterSecs":60},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":30,"scriptReleaseRetentionCount":10,"agentReleaseRetentionCount":5},"updatedAt":null})
     );
     call(
         &app,

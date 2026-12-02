@@ -26,7 +26,9 @@
           <v-tab value="notifications">回调通知</v-tab>
         </v-tabs>
 
-        <v-window v-model="activeTab" :touch="false">
+        <!-- `tabbed-window` keeps the first field's floating label clear of the
+             window's top clip; see main.css. -->
+        <v-window v-model="activeTab" :touch="false" class="tabbed-window">
           <v-window-item value="basic">
             <v-row dense>
               <v-col cols="12">

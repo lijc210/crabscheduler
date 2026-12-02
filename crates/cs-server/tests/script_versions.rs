@@ -20,15 +20,22 @@ async fn console_app(state: AppState) -> Router {
 const TOKEN: &str = "isolated-script-version-test";
 
 async fn application(store: &Store, root: &Path, data: &Path) -> AppState {
-    let config = Config {
-        bind: "127.0.0.1:0".into(),
-        agent_token: TOKEN.into(),
-        web_dir: data.join("no-web"),
-        scripts_dir: root.canonicalize().unwrap(),
-        data_dir: data.into(),
-        backup_dir: data.parent().unwrap().join("backups"),
-        log: "info".into(),
-    };
+    // The workspace loader is bypassed here, so the script directory is a plain
+    // path rather than the JSON object used at startup.
+    let mut config = Config::from_argv([
+        "cs-server".to_string(),
+        "--agent-token".to_string(),
+        TOKEN.to_string(),
+        "--web-dir".to_string(),
+        data.join("no-web").display().to_string(),
+        "--scripts-dir".to_string(),
+        root.canonicalize().unwrap().display().to_string(),
+        "--data-dir".to_string(),
+        data.display().to_string(),
+        "--backup-dir".to_string(),
+        data.parent().unwrap().join("backups").display().to_string(),
+    ]);
+    config.scripts_dir = root.canonicalize().unwrap();
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
         .await
         .unwrap();
@@ -160,7 +167,7 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
     let app = console_app(state.clone()).await;
     assert_eq!(
         get(&app, "/agents/heartbeat-policy").await,
-        json!({"pollIntervalSecs":30, "checkIntervalSecs":1, "offlineAfterSecs":90})
+        json!({"pollIntervalSecs":30, "checkIntervalSecs":5, "offlineAfterSecs":60})
     );
     let registration = json!({"name":"node", "hostname":"test", "os":"unix", "arch":"test",
         "version":"test", "capacity":1});

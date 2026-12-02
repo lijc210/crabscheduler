@@ -1,0 +1,50 @@
+# ── 控制端 / Control plane (cs-server) ────────────────────────────────────
+# 复制为同级目录下的 cs-server.toml。 / Copy to cs-server.toml next to this file.
+# 相对路径以启动时的工作目录为准；也可用 --config 指定其他文件。
+# Relative paths resolve from the working directory; pass --config to use
+# another file. CS_* environment variables still override every key below.
+#
+# 值按「命令行 > 环境变量 > 本文件 > 内置默认」的顺序生效。
+# Precedence: command-line flags, then CS_* environment variables, then this
+# file, then the built-in defaults.
+
+# HTTP 服务监听地址。 / HTTP listen address.
+bind = "127.0.0.1:8080"
+
+# 与 cs-agent.toml 填写同一个至少 16 字符的随机令牌，可用 `openssl rand -hex 32` 生成。
+# Set the same random token (at least 16 characters) in cs-agent.toml.
+agent_token = ""
+
+# 内置管理员；非 dev 模式启动前须填写随机密码（12–256 字节）。
+# Server-only built-in administrator; set a random password before starting.
+admin_username = "admin"
+admin_password = ""
+
+# 使用 HTTPS 对外服务时设为 true。 / Set to true when serving over HTTPS.
+cookie_secure = false
+
+# 日志级别或过滤规则，例如 info、debug、cs_server=debug,tower_http=debug。
+# Log level or filter, e.g. info or cs_server=debug,tower_http=debug.
+log = "info"
+
+# 前端构建产物目录。 / Directory containing the built web UI.
+web_dir = "web/dist"
+
+# 服务端数据根目录，发布脚本存放在其 script-releases 子目录；请与脚本目录分开。
+# Server data root; published scripts live in its script-releases subdirectory.
+# Keep it outside the script directories.
+data_dir = "data"
+
+# 自动与手动 YAML 配置备份目录。 / Automatic and manual YAML backup directory.
+backup_dir = "data/backups"
+
+# 仅本机开发可设为 true，免控制台登录；不可通过代理或隧道对外暴露。
+# Loopback development only; never expose it through a proxy or tunnel.
+# dev = true
+
+# 可通过网页查看和编辑的脚本目录，只接受「工作空间 ID → 目录」。
+# 必须写在文件末尾：TOML 中 [workspaces] 之后的键都属于这张表。
+# Web-editable script directories keyed by workspace ID. Keep this table last:
+# every key after a table header belongs to that table in TOML.
+[workspaces]
+default = "scripts"

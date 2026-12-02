@@ -27,6 +27,8 @@ pub struct BackupService {
     auth: ConsoleAuth,
     directory: Arc<PathBuf>,
     lock: Arc<Mutex<()>>,
+    /// Built-in administrator, skipped when restoring users.
+    admin_name: Arc<str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,12 +127,21 @@ impl BackupService {
         auth: ConsoleAuth,
     ) -> Self {
         let primary = states[default_id].primary_store.clone();
+        // The built-in administrator comes from the configuration file now, so
+        // read it from the state instead of the environment.
+        let admin_name: Arc<str> = states[default_id]
+            .config
+            .admin_username
+            .clone()
+            .unwrap_or_else(|| "admin".to_owned())
+            .into();
         Self {
             states: Arc::new(states),
             primary,
             auth,
             directory: Arc::new(directory),
             lock: Arc::default(),
+            admin_name,
         }
     }
 
@@ -812,9 +823,7 @@ impl BackupService {
         if users.len() > 1_000 {
             return Err(CsError::validation("单个用户备份最多支持 1000 个账号"));
         }
-        let admin_name = std::env::var("CS_ADMIN_USERNAME")
-            .unwrap_or_else(|_| "admin".to_owned())
-            .to_ascii_lowercase();
+        let admin_name = self.admin_name.to_ascii_lowercase();
         let workspace_ids = self
             .states
             .keys()

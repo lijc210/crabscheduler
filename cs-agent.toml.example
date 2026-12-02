@@ -1,0 +1,34 @@
+# ── 执行端 / Executor (cs-agent) ──────────────────────────────────────────
+# 复制为同级目录下的 cs-agent.toml。 / Copy to cs-agent.toml next to this file.
+# 相对路径以启动时的工作目录为准；也可用 --config 指定其他文件。
+# Relative paths resolve from the working directory; pass --config to use
+# another file. CS_* environment variables still override every key below.
+#
+# 值按「命令行 > 环境变量 > 本文件 > 内置默认」的顺序生效。
+# Precedence: command-line flags, then CS_* environment variables, then this
+# file, then the built-in defaults.
+
+# 控制端地址。 / Control plane URL.
+server_url = "http://127.0.0.1:8080"
+
+# 与 cs-server.toml 填写同一个随机令牌。 / Match the token in cs-server.toml.
+token = "dev-agent-token-change-me"
+
+# Agent 数据根目录，发布脚本缓存存放在其下的 script-releases 子目录；
+# 每个 Agent 使用独立目录。
+# Agent data root; the release cache lives in its script-releases subdirectory.
+# Use a private directory per agent.
+data_dir = "data/agent"
+
+# 节点名称；省略时使用主机名。 / Agent name; defaults to the hostname.
+name = "agent-local"
+
+# 节点的并发容量，所有工作空间共享，取值 1–256。
+# Node concurrency shared across workspaces, 1–256.
+capacity = 8
+
+# 执行节点标签，用于任务匹配。 / Scheduling labels used for task matching.
+labels = ["env=dev", "zone=local"]
+
+# 日志级别或过滤规则。 / Log level or filter.
+log = "info"

@@ -15,6 +15,10 @@ web/dist
 web/.vite
 web/coverage
 
+# Local configuration: copy the checked-in templates
+cs-server.toml
+cs-agent.toml
+
 # Env / editor / OS
 .env
 .env.local

@@ -56,12 +56,12 @@ flowchart LR
 需要 Docker 与 Docker Compose v2。先准备配置：
 
 ```bash
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
+cp cs-server.toml.example cs-server.toml
+cp cs-agent.toml.example cs-agent.toml
 ```
 
-在 `.env.server` 中填写 `CS_ADMIN_USERNAME` 和 `CS_ADMIN_PASSWORD`，并在两个文件中填写
-**相同的随机** `CS_AGENT_TOKEN`（建议分别用 `openssl rand -hex 32` 生成）。然后运行：
+在 `cs-server.toml` 中填写 `admin_username` 和 `admin_password`，并在两个文件中填写
+**相同的随机** `agent_token`（建议用 `openssl rand -hex 32` 生成）。然后运行：
 
 ```bash
 docker compose up -d --build
@@ -81,10 +81,10 @@ CS_HOST_PORT=18080 docker compose up -d
 CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 ```
 
-这两个变量是 Compose 插值，不会从 `.env.server` / `.env.agent` 读取。
+这两个变量是 Compose 插值，不会从 `cs-server.toml` / `cs-agent.toml` 读取。
 
 控制台默认只绑定宿主机回环地址。远程访问请使用 HTTPS 反向代理，保留浏览器访问的
-`Host`，并在 `.env.server` 中设置 `CS_AUTH_COOKIE_SECURE=true`。
+`Host`，并在 `cs-server.toml` 中设置 `cookie_secure = true`。
 
 容器部署固定以生产模式运行：`ENV=dev` 要求监听回环地址，无法与端口映射共存。
 分体部署中 Agent 默认通过明文 HTTP 连接 Server，而脚本版本同步只允许 HTTPS 或回环
@@ -95,14 +95,14 @@ HTTP；需要使用发布脚本时，请在 Server 前配置 TLS 反向代理。
 每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件，以及前端静态文件和配置示例。解压后：
 
 ```bash
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
-# 配置管理员账号，并在两个文件中设置相同的 CS_AGENT_TOKEN
+cp cs-server.toml.example cs-server.toml
+cp cs-agent.toml.example cs-agent.toml
+# 配置管理员账号，并在两个文件中设置相同的 agent_token
 ./crabscheduler-server   # 终端 1：控制平面
 ./crabscheduler-agent    # 终端 2：执行节点
 ```
 
-两个程序分别启动控制平面和执行节点，Windows 使用对应的 `.exe` 文件。Server 和 Agent 会从当前工作目录读取各自的 `.env.server` / `.env.agent` 配置。
+两个程序分别启动控制平面和执行节点，Windows 使用对应的 `.exe` 文件。Server 和 Agent 会从当前工作目录读取各自的 `cs-server.toml` / `cs-agent.toml`。
 
 Server 与 Agent 需要同时升级：协议版本过旧的 Agent 会被服务端拒绝上报（控制台在「Agent 版本」处标出「版本过旧」），而不是静默失联。
 
@@ -112,8 +112,8 @@ Server 与 Agent 需要同时升级：协议版本过旧的 Agent 会被服务�
 
 ```bash
 # 1. 准备配置
-cp .env.server.example .env.server
-cp .env.agent.example .env.agent
+cp cs-server.toml.example cs-server.toml
+cp cs-agent.toml.example cs-agent.toml
 
 # 2. 启动控制平面（终端 1）
 cargo run -p cs-server
@@ -133,42 +133,69 @@ make web-build
 cargo run -p cs-server --release   # http://127.0.0.1:8080
 ```
 
-服务端会托管 `CS_WEB_DIR`（默认 `web/dist`），未匹配路径回退到 `index.html`，
+服务端会托管 `web_dir`（默认 `web/dist`），未匹配路径回退到 `index.html`，
 Vue Router 的 history 模式可直接工作。
 
 ## 配置
 
-`cs-server` 读取 `.env.server`，`cs-agent` 读取 `.env.agent`；已设置的进程环境变量优先于文件。
-旧版共用的 `.env` 不再作为应用配置读取；若曾通过 Compose 的 `.env` 设置 `CS_HOST_PORT`，请改为
-在启动时传入。Compose 的 `CS_HOST_PORT`、`CS_SERVER_TAG`、`CS_AGENT_TAG` 属于宿主机侧插值，
-也不会从这两个文件读取。不要把管理员凭据放进 `.env.agent`。完整配置与行为说明见
-[`AGENTS.md`](AGENTS.md#运行时行为)。
+`cs-server` 读取工作目录下的 `cs-server.toml`，`cs-agent` 读取 `cs-agent.toml`（模板为
+`*.toml.example`，复制后去掉后缀即可）。也可用 `--config <路径>` 指定其他文件。取值优先级为
+**命令行参数 > `CS_*` 环境变量 > TOML 文件 > 内置默认值**，因此容器镜像、systemd 单元仍可用
+环境变量覆盖单项，不必改文件。
 
-| 变量                                      | 归属   | 默认值                     | 说明                                 |
-| ----------------------------------------- | ------ | -------------------------- | ------------------------------------ |
-| `CS_BIND`                                 | server | `127.0.0.1:8080`           | HTTP 监听地址                        |
-| `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD` | server | —                          | 内置管理员，非 dev 模式必填          |
-| `CS_AUTH_COOKIE_SECURE`                   | server | `false`                    | HTTPS 部署时设为 `true`              |
-| `CS_AGENT_TOKEN`                          | 共用   | —                          | Server 与 Agent 相同的随机令牌       |
-| `CS_SCRIPTS_DIR`                          | server | `{"default":"scripts"}`    | 工作空间 ID → 脚本目录的 JSON 对象   |
-| `CS_SERVER_DATA_DIR`                      | server | `data`                     | 数据目录：数据库、发布文件、备份     |
-| `CS_BACKUP_DIR`                           | server | `data/backups`             | YAML 配置备份目录                    |
-| `CS_WEB_DIR`                              | server | `web/dist`                 | 前端构建产物目录                     |
-| `CS_SERVER_URL`                           | agent  | `http://127.0.0.1:8080`    | 控制平面地址                         |
-| `CS_AGENT_DATA_DIR`                       | agent  | `data/agent`               | Agent 数据目录，发布脚本缓存存放于此 |
-| `CS_AGENT_NAME`                           | agent  | 主机名                     | 节点名称                             |
-| `CS_AGENT_CAPACITY`                       | agent  | `4`                        | 启动并发容量（1–256）                |
-| `CS_AGENT_LABELS`                         | agent  | `["env=dev","zone=local"]` | 任务匹配标签（JSON 字符串数组）      |
-| `CS_LOG`                                  | 共用   | `info`                     | tracing 过滤规则                     |
-| `ENV`                                     | server | —                          | 设为 `dev` 时免登录，仅限回环地址    |
+```toml
+# cs-server.toml
+bind = "127.0.0.1:8080"
+agent_token = "与 cs-agent.toml 相同的随机令牌"
+admin_username = "admin"
+admin_password = "至少 12 字节的随机密码"
+log = "info"
 
-请用 `openssl rand -hex 32` 分别生成管理员密码与 Agent 令牌。
+[workspaces]            # 必须放在文件末尾，其后的键都属于这张表
+default = "scripts"
+```
+
+```toml
+# cs-agent.toml
+server_url = "http://127.0.0.1:8080"
+token = "与 cs-server.toml 相同的随机令牌"
+capacity = 8
+labels = ["env=dev", "zone=local"]
+```
+
+两个文件含凭据，已加入 `.gitignore`；`[workspaces]`、`labels` 用 TOML 原生写法，不再需要 JSON
+字符串。未知键会被拒绝（拼错字段会直接启动失败，而不是静默忽略）。旧的 `.env.server` /
+`.env.agent` 不再读取：把里面的值搬进对应 TOML，或用同名环境变量继续提供。
+Compose 的 `CS_HOST_PORT`、`CS_SERVER_TAG`、`CS_AGENT_TAG` 属于宿主机侧插值，只在 shell 或
+项目根 `.env` 中读取。完整配置与行为说明见 [`AGENTS.md`](AGENTS.md#运行时行为)。
+
+| TOML 键 / 环境变量 | 归属 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `bind` / `CS_BIND` | server | `127.0.0.1:8080` | HTTP 监听地址 |
+| `agent_token` / `CS_AGENT_TOKEN` | 共用 | — | Server 与 Agent 相同的随机令牌 |
+| `admin_username` `admin_password` / `CS_ADMIN_USERNAME` `CS_ADMIN_PASSWORD` | server | — | 内置管理员，非 dev 模式必填 |
+| `cookie_secure` / `CS_AUTH_COOKIE_SECURE` | server | `false` | HTTPS 部署时设为 `true` |
+| `dev` / `ENV=dev` | server | `false` | 免登录，仅限回环地址 |
+| `log` / `CS_LOG` | 共用 | `info` | tracing 过滤规则 |
+| `web_dir` / `CS_WEB_DIR` | server | `web/dist` | 前端构建产物目录 |
+| `[workspaces]` / `CS_SCRIPTS_DIR` | server | `default = "scripts"` | 工作空间 ID → 脚本目录 |
+| `data_dir` / `CS_SERVER_DATA_DIR` | server | `data` | 数据目录：数据库、发布文件、备份 |
+| `backup_dir` / `CS_BACKUP_DIR` | server | `data/backups` | YAML 配置备份目录 |
+| `server_url` / `CS_SERVER_URL` | agent | `http://127.0.0.1:8080` | 控制平面地址 |
+| `data_dir` / `CS_AGENT_DATA_DIR` | agent | `data/agent` | Agent 数据目录，发布脚本缓存存放于此 |
+| `name` / `CS_AGENT_NAME` | agent | 主机名 | 节点名称 |
+| `capacity` / `CS_AGENT_CAPACITY` | agent | `8` | 启动并发容量（1–256） |
+| `labels` / `CS_AGENT_LABELS` | agent | `["env=dev","zone=local"]` | 任务匹配标签 |
+
+环境变量形式为 JSON 字符串（`CS_AGENT_LABELS='["env=dev"]'`、`CS_SCRIPTS_DIR='{"default":"scripts"}'`），
+仅为兼容容器与旧部署保留；日常请写在 TOML 里。请用 `openssl rand -hex 32` 分别生成管理员密码与
+Agent 令牌。
 
 ## 功能说明
 
-- **控制台账号**：内置管理员来自环境变量；管理员可创建普通用户，授予只读/读写权限及空间、
+- **控制台账号**：内置管理员来自配置文件；管理员可创建普通用户，授予只读/读写权限及空间、
   节点、标签授权。空间与节点授权用于筛选可见数据，不构成 Agent 执行沙箱。
-- **多工作空间**：`CS_SCRIPTS_DIR` 配置多个「ID → 目录」，任务、脚本、运行记录按空间隔离；
+- **多工作空间**：`[workspaces]` 配置多个「ID → 目录」，任务、脚本、运行记录按空间隔离；
   Agent 只注册一个全局节点身份并自动发现所有空间。
 - **脚本版本与发布**：支持 Git 工作区或普通目录，提交版本后按版本发布，Agent 后台增量同步；
   已入队运行锁定版本，回滚只需重新发布旧版本。

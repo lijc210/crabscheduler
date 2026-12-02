@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clap::Parser;
 use cs_agent::{client, config, executor, logs, releases};
 use cs_core::api::{
     valid_workspace_id, AgentContactRequest, AgentLogPushRequest, AgentLogStream,
@@ -388,14 +387,8 @@ impl Workspace {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if let Err(error) = dotenvy::from_filename(".env.agent") {
-        anyhow::ensure!(
-            error.not_found(),
-            "unable to load .env.agent; check its permissions and format"
-        );
-    }
-    let config = config::Config::parse();
-    let base_capacity = config::capacity()?;
+    let config = config::Config::load()?;
+    let base_capacity = config.capacity;
     let mut capacity = base_capacity;
     let log_buffer = config::init_tracing(&config.log);
     // Identifies this process so the server drops the previous stream's lines
@@ -431,7 +424,7 @@ async fn main() -> anyhow::Result<()> {
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        labels: config::parse_labels(&config.labels)?,
+        labels: config.labels.clone(),
         label: String::new(),
         capacity: base_capacity as i64,
         protocol_version: AGENT_PROTOCOL_VERSION,

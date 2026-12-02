@@ -113,12 +113,12 @@ impl ConsoleAuth {
     ) -> anyhow::Result<Self> {
         let Some(admin) = username(admin) else {
             anyhow::bail!(
-                "CS_ADMIN_USERNAME must contain 1–64 letters, digits, dots, underscores or hyphens"
+                "the admin username must contain 1–64 letters, digits, dots, underscores or hyphens"
             );
         };
         anyhow::ensure!(
             valid_password(&password),
-            "CS_ADMIN_PASSWORD must be 12–256 bytes"
+            "the admin password must be 12–256 bytes"
         );
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM console_users WHERE username = ?)")
@@ -127,7 +127,7 @@ impl ConsoleAuth {
                 .await?;
         anyhow::ensure!(
             !exists,
-            "CS_ADMIN_USERNAME conflicts with an existing console user"
+            "the admin username conflicts with an existing console user"
         );
         let admin_hash = tokio::task::spawn_blocking(move || hash_password(&password))
             .await?
@@ -144,7 +144,7 @@ impl ConsoleAuth {
 
     /// Only construct this mode for a loopback listener.
     pub fn local_development(store: Store, admin: &str) -> anyhow::Result<Self> {
-        let admin = username(admin).ok_or_else(|| anyhow::anyhow!("invalid CS_ADMIN_USERNAME"))?;
+        let admin = username(admin).ok_or_else(|| anyhow::anyhow!("invalid admin username"))?;
         Ok(Self::with_admin(store, admin, None, false))
     }
 

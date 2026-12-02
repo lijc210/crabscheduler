@@ -97,16 +97,20 @@ Server，以及与 Server 相同的 `CS_AGENT_TOKEN`。
 
 ```bash
 docker run -d --name crabscheduler-agent-python \
-  --env-file .env.agent \
+  -v "$PWD/cs-agent.toml:/app/cs-agent.toml:ro" \
   -e CS_SERVER_URL=http://<server-host>:8080 \
   -v crabscheduler-agent-data:/app/agent-data \
   crabscheduler-agent-python:latest
 ```
 
-`.env.agent` 里面向宿主机的值需要在命令行覆盖：文件中的 `CS_SERVER_URL` 通常是
-`http://127.0.0.1:8080`，在容器内它指向容器自己。
+`cs-agent.toml` 提供令牌、节点名、并发容量与标签；`server_url` 在文件里通常写
+`http://127.0.0.1:8080`，容器内它指向容器自己，所以用 `-e CS_SERVER_URL=...` 覆盖——环境变量
+优先于文件。
 
 ### 环境变量
+
+环境变量优先于 `cs-agent.toml`，适合在 `docker run -e` 里覆盖单项；完整配置项见根目录
+`cs-agent.toml.example`。
 
 | 变量                | 说明                               | 默认值                              |
 | ------------------- | ---------------------------------- | ----------------------------------- |
@@ -114,7 +118,7 @@ docker run -d --name crabscheduler-agent-python \
 | `CS_AGENT_TOKEN`    | 与 Server 一致的随机令牌           | `dev-agent-token-change-me`（占位） |
 | `CS_AGENT_DATA_DIR` | Agent 数据根目录，发布缓存位于其下 | 镜像内为 `/app/agent-data`          |
 | `CS_AGENT_NAME`     | 节点名称，控制台按名称+主机名识别  | 容器主机名                          |
-| `CS_AGENT_CAPACITY` | 并发容量，取值 1–256               | `4`                                 |
+| `CS_AGENT_CAPACITY` | 并发容量，取值 1–256               | `8`                                 |
 | `CS_AGENT_LABELS`   | 调度标签，JSON 字符串数组          | `["env=dev","zone=local"]`          |
 | `CS_LOG`            | 日志级别或过滤规则                 | `info`                              |
 
