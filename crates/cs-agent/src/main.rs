@@ -265,6 +265,8 @@ struct Workspace {
     installing: Option<Install>,
     running: HashMap<Uuid, RunningRun>,
     pending_release: Option<String>,
+    /// Commit already reported as stuck because release sync is disabled.
+    unsupported_warned: Option<String>,
     results: VecDeque<TaskResultRequest>,
 }
 
@@ -308,6 +310,31 @@ impl Workspace {
         }
     }
 
+    /// Warn once per commit that this agent cannot install because release
+    /// sync is off for the configured server URL. Without it the console shows
+    /// "pending" forever and the log stays silent about the cause.
+    fn warn_unsupported_release(&mut self, reason: &'static str, reply: &WorkspaceContactResponse) {
+        let Some(commit) = reply
+            .poll
+            .pending_release
+            .iter()
+            .chain(&reply.poll.current_release)
+            .find(|commit| !self.ready.iter().any(|(id, _)| id == *commit))
+        else {
+            return;
+        };
+        if self.unsupported_warned.as_deref() == Some(commit.as_str()) {
+            return;
+        }
+        warn!(
+            workspace = ?self.id,
+            %commit,
+            reason,
+            "published script version will not be installed, see the matching startup warning"
+        );
+        self.unsupported_warned = Some(commit.clone());
+    }
+
     fn schedule_install(
         &mut self,
         http: &reqwest::Client,
@@ -315,7 +342,9 @@ impl Workspace {
         reply: &WorkspaceContactResponse,
         trim_blobs: bool,
     ) {
-        if self.installing.is_some() || !releases::supported(&config.server_url) {
+        if self.installing.is_some()
+            || !releases::supported(&config.server_url, &config.allow_plaintext_release_hosts)
+        {
             return;
         }
         let candidate = reply
@@ -440,7 +469,24 @@ async fn main() -> anyhow::Result<()> {
         protocol = AGENT_PROTOCOL_VERSION,
         "agent started"
     );
-    let supports_releases = releases::supported(&config.server_url);
+    let unsupported =
+        releases::unsupported_reason(&config.server_url, &config.allow_plaintext_release_hosts);
+    let supports_releases = unsupported.is_none();
+    if let Some(reason) = unsupported {
+        warn!(
+            server = %config.server_url,
+            reason,
+            "script release sync is disabled: this agent reports no release status, so the \
+             console keeps the published version at \"pending\" and never installs it"
+        );
+    } else if releases::trusted_plaintext(&config.server_url, &config.allow_plaintext_release_hosts)
+    {
+        info!(
+            server = %config.server_url,
+            "script release sync uses plaintext HTTP because this host is listed in \
+             allow_plaintext_release_hosts; make sure the network path to it is trusted"
+        );
+    }
     let (completed_tx, mut completed_rx) =
         mpsc::channel::<(usize, TaskResultRequest)>(MAX_AGENT_ACTIVE_RUNS);
     let mut running = 0usize;
@@ -451,6 +497,18 @@ async fn main() -> anyhow::Result<()> {
     let mut next_request = Instant::now();
     let mut flush_at: Option<Instant> = None;
     let mut shutdown: Option<Instant> = None;
+
+    // Ctrl+C is watched by a task that outlives the loop body. The handler used
+    // to be created inside the loop, so a signal arriving while a long-poll
+    // contact was in flight was dropped and Ctrl+C appeared to do nothing.
+    let (interrupt_tx, mut interrupts) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if interrupt_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
 
     loop {
         let pending: usize = workspaces
@@ -464,9 +522,10 @@ async fn main() -> anyhow::Result<()> {
             .map_or(next_poll, |flush| next_poll.min(flush))
             .max(next_request);
         tokio::select! {
-            _ = tokio::signal::ctrl_c(), if shutdown.is_none() => {
-                info!("shutdown requested, draining tasks and results");
-                shutdown = Some(Instant::now() + Duration::from_secs(30));
+            _ = interrupts.recv() => {
+                if begin_drain(&mut shutdown, running, pending) {
+                    break;
+                }
                 continue;
             }
             _ = tokio::time::sleep_until(shutdown.unwrap_or(due)), if shutdown.is_some() => {
@@ -550,7 +609,7 @@ async fn main() -> anyhow::Result<()> {
         // finishes meanwhile, drop the request and resend right away so the
         // result reaches the server promptly.
         let response = tokio::select! {
-            response = client::contact(&http, &config.server_url, &request) => response,
+            response = client::contact(&http, &config.server_url, &request) => Some(response),
             Some((index, result)) = completed_rx.recv() => {
                 running -= 1;
                 workspaces[index].running.remove(&result.run_id);
@@ -559,6 +618,21 @@ async fn main() -> anyhow::Result<()> {
                 flush_at = Some(Instant::now());
                 continue;
             }
+            _ = interrupts.recv() => None,
+            // The drain deadline has to be watched here too: a long-poll contact
+            // can hold the loop far past it.
+            _ = tokio::time::sleep_until(shutdown.unwrap_or(due)), if shutdown.is_some() => {
+                warn!(running, pending, "shutdown drain timed out");
+                break;
+            }
+        };
+        // Dropping an in-flight contact is safe: results stay queued until the
+        // server returns a final receipt, so the drain pass resends them.
+        let Some(response) = response else {
+            if begin_drain(&mut shutdown, running, pending) {
+                break;
+            }
+            continue;
         };
         let mut leased = 0;
         let mut transient = false;
@@ -700,6 +774,10 @@ async fn main() -> anyhow::Result<()> {
                             warn!(workspace = %reply.workspace_id, error = %err, "script cache cleanup failed");
                         }
                         ws.schedule_install(&http, &config, &reply, release_retention_count > 0);
+                    } else if let Some(reason) = unsupported {
+                        if reply.error.is_none() {
+                            ws.warn_unsupported_release(reason, &reply);
+                        }
                     }
                 }
                 if periodic {
@@ -747,4 +825,24 @@ async fn main() -> anyhow::Result<()> {
         let _ = stream.stop.send(true);
     }
     Ok(())
+}
+
+/// Handle Ctrl+C: the first interrupt starts a bounded drain so running tasks can
+/// finish and buffered results still reach the server; the second one exits at
+/// once. Returns `true` when the caller should stop immediately.
+fn begin_drain(shutdown: &mut Option<Instant>, running: usize, pending: usize) -> bool {
+    if shutdown.is_some() {
+        warn!(
+            running,
+            pending, "second interrupt, exiting without draining"
+        );
+        return true;
+    }
+    info!(
+        running,
+        pending,
+        "shutdown requested, draining tasks and results; press Ctrl+C again to exit immediately"
+    );
+    *shutdown = Some(Instant::now() + Duration::from_secs(30));
+    false
 }

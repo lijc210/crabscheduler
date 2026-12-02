@@ -395,10 +395,7 @@ async fn ensure_supported_protocol(
         Some(id) => store.get_agent(id).await.ok(),
         None => {
             store
-                .find_agent_by_identity(
-                    request.registration.name.trim(),
-                    request.registration.hostname.trim(),
-                )
+                .find_agent_by_name(request.registration.name.trim())
                 .await?
         }
     };
@@ -478,9 +475,9 @@ async fn contact_once(
 ) -> Result<AgentContactResponse, ApiError> {
     let registered = if let Some(id) = request.agent_id {
         let registered = batch.states[&batch.default_id].store.get_agent(id).await?;
-        if registered.name != request.registration.name.trim()
-            || registered.hostname != request.registration.hostname.trim()
-        {
+        // The hostname is descriptive: a recreated container reports a new one
+        // but is still the same node as long as the name matches.
+        if registered.name != request.registration.name.trim() {
             return Err(ApiError::conflict(
                 "agent ID does not match its registered identity",
             ));
@@ -489,10 +486,7 @@ async fn contact_once(
     } else {
         let store = &batch.states[&batch.default_id].store;
         match store
-            .find_agent_by_identity(
-                request.registration.name.trim(),
-                request.registration.hostname.trim(),
-            )
+            .find_agent_by_name(request.registration.name.trim())
             .await?
         {
             Some(agent) => agent,
@@ -535,10 +529,7 @@ async fn contact_once(
     let (available, effective_capacity) = if let Some(occupied) = request.occupied_slots {
         let capacity = batch.states[&batch.default_id]
             .primary_store
-            .agent_capacity_override(
-                request.registration.name.trim(),
-                request.registration.hostname.trim(),
-            )
+            .agent_capacity_override(request.registration.name.trim())
             .await?
             .map_or(base_capacity, |capacity| capacity as usize);
         (capacity.saturating_sub(occupied), Some(capacity))

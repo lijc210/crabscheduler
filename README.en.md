@@ -93,10 +93,17 @@ The console only binds to the host loopback address by default. For remote acces
 a reverse proxy, preserve the browser's `Host` header, and set `cookie_secure = true` in
 `cs-server.toml`.
 
-Container deployments always run in production mode: `ENV=dev` requires a loopback listener and
-cannot be combined with published ports. In the split deployment the agent reaches the server over
-plain HTTP by default, while script release sync only allows HTTPS or loopback HTTP; configure a TLS
-reverse proxy in front of the server if you need released scripts.
+Container deployments pin `ENV` to `production`. Setting it to `dev` (or `env = "dev"` in
+`cs-server.toml`) disables console login and no longer requires a loopback listener, but only
+`localhost` or literal IP `Host` headers are accepted (domain names are rejected to block DNS
+rebinding); bound off loopback, anyone who can reach the port has admin rights. In the split
+deployment the agent reaches the server over
+plain HTTP by default, while script release sync trusts HTTPS, loopback addresses and the host name
+`crabscheduler-server` (the Compose service name) out of the box; any other host must be listed in
+`allow_plaintext_release_hosts` in `cs-agent.toml` (the
+`CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` environment variable takes a JSON array such as
+`'["host.docker.internal"]'`) to accept that plaintext link, or put a TLS reverse proxy in front of
+the server.
 
 ### Standalone binary packages
 
@@ -175,37 +182,30 @@ server_url = "http://127.0.0.1:8080"
 token = "same random token as cs-server.toml"
 capacity = 8
 labels = ["env=dev", "zone=local"]
+allow_plaintext_release_hosts = ["crabscheduler-server"]
 ```
 
-Both files hold credentials and are listed in `.gitignore`. `[workspaces]` and `labels` use native
-TOML, so no JSON strings are needed. Unknown keys are rejected, which makes a typo a startup error
-instead of a silently ignored line. The old `.env.server` / `.env.agent` files are no longer read:
-move their values into the TOML files, or keep supplying them as environment variables. Compose's
-`CS_HOST_PORT`, `CS_SERVER_TAG` and `CS_AGENT_TAG` are host-side interpolation variables read from
-the shell or the project-root `.env`. See [`AGENTS.md`](AGENTS.md#运行时行为) for the complete
-reference.
+| TOML key | Environment variable | Component | Default | Description |
+| --- | --- | --- | --- | --- |
+| `bind` | `CS_BIND` | server | `127.0.0.1:8080` | HTTP listen address |
+| `agent_token` | `CS_AGENT_TOKEN` | both | — | Random token shared by server and agents |
+| `admin_username` | `CS_ADMIN_USERNAME` | server | — | Built-in admin user name |
+| `admin_password` | `CS_ADMIN_PASSWORD` | server | — | Built-in admin password; required when `env = "production"` |
+| `cookie_secure` | `CS_AUTH_COOKIE_SECURE` | server | `false` | Set to `true` when serving over HTTPS |
+| `env` | `ENV` | server | `production` | Runtime environment: `production` or `dev`; `dev` disables login |
+| `log` | `CS_LOG` | both | `info` | tracing filter |
+| `web_dir` | `CS_WEB_DIR` | server | `web/dist` | Built frontend assets |
+| `[workspaces]` | `CS_WORKSPACES` | server | `default = "scripts"` | Workspace ID → script directory; the variable takes a JSON object |
+| `data_dir` | `CS_SERVER_DATA_DIR` | server | `data` | Data root: database, published files, backups |
+| `backup_dir` | `CS_BACKUP_DIR` | server | `data/backups` | YAML configuration backup directory |
+| `server_url` | `CS_SERVER_URL` | agent | `http://127.0.0.1:8080` | Control plane URL |
+| `data_dir` | `CS_AGENT_DATA_DIR` | agent | `data/agent` | Agent data root; script release cache lives here |
+| `name` | `CS_AGENT_NAME` | agent | hostname | Agent name, and its identity: the same name is the same node |
+| `capacity` | `CS_AGENT_CAPACITY` | agent | `8` | Startup concurrency capacity (1–256) |
+| `allow_plaintext_release_hosts` | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | agent | `["crabscheduler-server"]` | Hosts allowed to serve release sync over plain HTTP; the variable takes a JSON array, `*` trusts any host |
+| `labels` | `CS_AGENT_LABELS` | agent | `["env=dev","zone=local"]` | Task matching labels; the variable takes a JSON array |
 
-| TOML key / environment variable | Component | Default | Description |
-| --- | --- | --- | --- |
-| `bind` / `CS_BIND` | server | `127.0.0.1:8080` | HTTP listen address |
-| `agent_token` / `CS_AGENT_TOKEN` | both | — | Random token shared by server and agents |
-| `admin_username` `admin_password` / `CS_ADMIN_USERNAME` `CS_ADMIN_PASSWORD` | server | — | Built-in admin; required outside dev mode |
-| `cookie_secure` / `CS_AUTH_COOKIE_SECURE` | server | `false` | Set to `true` when serving over HTTPS |
-| `dev` / `ENV=dev` | server | `false` | Disable login; loopback only |
-| `log` / `CS_LOG` | both | `info` | tracing filter |
-| `web_dir` / `CS_WEB_DIR` | server | `web/dist` | Built frontend assets |
-| `[workspaces]` / `CS_SCRIPTS_DIR` | server | `default = "scripts"` | Workspace ID → script directory |
-| `data_dir` / `CS_SERVER_DATA_DIR` | server | `data` | Data root: database, published files, backups |
-| `backup_dir` / `CS_BACKUP_DIR` | server | `data/backups` | YAML configuration backup directory |
-| `server_url` / `CS_SERVER_URL` | agent | `http://127.0.0.1:8080` | Control plane URL |
-| `data_dir` / `CS_AGENT_DATA_DIR` | agent | `data/agent` | Agent data root; script release cache lives here |
-| `name` / `CS_AGENT_NAME` | agent | hostname | Agent name |
-| `capacity` / `CS_AGENT_CAPACITY` | agent | `8` | Startup concurrency capacity (1–256) |
-| `labels` / `CS_AGENT_LABELS` | agent | `["env=dev","zone=local"]` | Task matching labels |
-
-The environment form keeps the old shapes (`CS_AGENT_LABELS='["env=dev"]'`,
-`CS_SCRIPTS_DIR='{"default":"scripts"}'`) for containers and existing deployments; day to day, write
-the TOML file. Generate independent secrets for the admin password and the agent token with
+Generate independent secrets for the admin password and the agent token with
 `openssl rand -hex 32`.
 
 ## Features in detail

@@ -109,6 +109,80 @@ async fn register(store: &Store, name: &str) -> Uuid {
 }
 
 #[tokio::test]
+async fn agent_identity_is_the_node_name_not_the_hostname() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let agent_id = register(&store, "company-server").await;
+
+    // A recreated container comes back with a different hostname.
+    let same = store
+        .register_agent(&AgentRegisterRequest {
+            name: "company-server".into(),
+            hostname: "9f2c1ab4d7e0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            version: "test".into(),
+            labels: BTreeMap::new(),
+            label: String::new(),
+            capacity: 2,
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(same, agent_id);
+    let agents = agent_snapshot(&store).await.unwrap();
+    assert_eq!(agents.len(), 1, "one node name keeps one row");
+    assert_eq!(agents[0].hostname, "9f2c1ab4d7e0");
+    assert_eq!(agents[0].capacity, 2);
+}
+
+#[tokio::test]
+async fn duplicate_agent_rows_are_merged_by_name() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let kept = register(&store, "worker").await;
+
+    // Rows written by the old name + hostname identity, before the merge runs.
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("DROP INDEX IF EXISTS idx_agents_name")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, name, hostname, os, arch, version, status, last_heartbeat_at, \
+         registered_at) VALUES (?, 'worker', 'old-box', 'linux', 'x86_64', 'old', 'offline', \
+         '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
+    )
+    .bind(stale.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    store
+        .merge_agents_by_name(std::slice::from_ref(&store))
+        .await
+        .unwrap();
+
+    let agents = agent_snapshot(&store).await.unwrap();
+    assert_eq!(agents.len(), 1, "duplicates collapse into the live row");
+    assert_eq!(agents[0].id, kept);
+    assert!(store.get_agent(stale).await.is_err());
+
+    let rejected = sqlx::query(
+        "INSERT INTO agents (id, name, hostname, os, arch, version, last_heartbeat_at, \
+         registered_at) VALUES (?, 'worker', 'another', 'linux', 'x86_64', 'new', \
+         '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .execute(&pool)
+    .await;
+    assert!(rejected.is_err(), "the name is unique once merged");
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn agent_online_since_resets_when_it_registers_or_recovers() {
     let (url, _dir) = temp_database();
     let store = Store::connect(&url).await.unwrap();

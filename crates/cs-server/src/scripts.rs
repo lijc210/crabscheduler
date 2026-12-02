@@ -1,6 +1,6 @@
 //! Filesystem-backed script library exposed by the web UI.
 //!
-//! Only regular files and directories under `CS_SCRIPTS_DIR` are exposed.
+//! Only regular files and directories under `CS_WORKSPACES` are exposed.
 //! Hidden entries and symbolic links are not traversed.
 
 use std::io;

@@ -10,15 +10,71 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-pub fn supported(server_url: &str) -> bool {
-    cfg!(unix)
-        && reqwest::Url::parse(server_url).is_ok_and(|url| {
-            url.username().is_empty()
-                && url.password().is_none()
-                && (url.scheme() == "https"
-                    || (url.scheme() == "http"
-                        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
-        })
+/// Why release sync is switched off for `server_url`, or `None` when it is on.
+///
+/// Plain HTTP is accepted on loopback, and on any host the operator listed in
+/// `allow_plaintext_release_hosts`; `"*"` trusts every host. The reason is
+/// quoted verbatim in the agent log: a disabled sync used to be silent, so
+/// operators only saw the console keeping the published version at "pending"
+/// with no explanation.
+pub fn unsupported_reason(
+    server_url: &str,
+    trusted_plaintext_hosts: &[String],
+) -> Option<&'static str> {
+    if !cfg!(unix) {
+        return Some("release sync requires a unix host");
+    }
+    let Ok(url) = reqwest::Url::parse(server_url) else {
+        return Some("server URL cannot be parsed");
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("server URL must not embed credentials");
+    }
+    match url.scheme() {
+        "https" => None,
+        "http" => match url.host_str() {
+            Some("127.0.0.1" | "[::1]") => None,
+            Some(host) if trusted(host, trusted_plaintext_hosts) => None,
+            _ => Some(
+                "plain HTTP is accepted only for loopback hosts or hosts listed in \
+                 allow_plaintext_release_hosts, because release files and the agent token would \
+                 travel unencrypted; add this server host there if the network is trusted, or put \
+                 the server behind HTTPS",
+            ),
+        },
+        _ => Some("server URL must use the https scheme"),
+    }
+}
+
+pub fn supported(server_url: &str, trusted_plaintext_hosts: &[String]) -> bool {
+    unsupported_reason(server_url, trusted_plaintext_hosts).is_none()
+}
+
+/// True when the agent talks to the server over plaintext HTTP.
+pub fn plaintext_http(server_url: &str) -> bool {
+    reqwest::Url::parse(server_url).is_ok_and(|url| url.scheme() == "http")
+}
+
+fn fetchable(server_url: &str) -> bool {
+    reqwest::Url::parse(server_url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// True when release sync is enabled by configuration rather than by HTTPS or
+/// loopback: plaintext HTTP to a host the operator explicitly trusted. The
+/// caller logs this so the trust decision is visible during an audit.
+pub fn trusted_plaintext(server_url: &str, allowed: &[String]) -> bool {
+    reqwest::Url::parse(server_url).is_ok_and(|url| {
+        url.scheme() == "http"
+            && !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+            && url.host_str().is_some_and(|host| trusted(host, allowed))
+    })
+}
+
+fn trusted(host: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|entry| {
+        let entry = entry.trim();
+        entry == "*" || entry.eq_ignore_ascii_case(host)
+    })
 }
 
 pub async fn install(
@@ -48,8 +104,10 @@ pub async fn install_cached(
     workspace: Option<&str>,
     trim_blobs: bool,
 ) -> anyhow::Result<PathBuf> {
+    // Host trust is settled by the caller through `supported`; this only keeps
+    // the fetch on HTTP(S) instead of a file or data URL.
     ensure!(
-        supported(server_url) && is_hex(commit, 40),
+        fetchable(server_url) && is_hex(commit, 40),
         "invalid release source or version"
     );
     let prefix = if let Some(id) = workspace {
@@ -310,6 +368,52 @@ fn matches_file(bytes: &[u8], file: &ReleaseFile) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn release_sync_reason_names_the_blocking_rule() {
+        assert_eq!(unsupported_reason("https://cs.example.com", &[]), None);
+        assert_eq!(unsupported_reason("http://127.0.0.1:8080", &[]), None);
+        assert_eq!(unsupported_reason("http://[::1]:8080", &[]), None);
+
+        let docker = unsupported_reason("http://host.docker.internal:8080", &[]).unwrap();
+        assert!(docker.contains("loopback"), "{docker}");
+        assert!(docker.contains("allow_plaintext_release_hosts"), "{docker}");
+
+        assert!(unsupported_reason("http://user:pw@host:8080", &[])
+            .unwrap()
+            .contains("credentials"));
+        assert!(unsupported_reason("not a url", &[])
+            .unwrap()
+            .contains("cannot be parsed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_plaintext_hosts_trusts_only_the_listed_host() {
+        let docker = vec!["host.docker.internal".to_owned()];
+        assert_eq!(
+            unsupported_reason("http://host.docker.internal:8080", &docker),
+            None
+        );
+        assert!(trusted_plaintext(
+            "http://host.docker.internal:8080",
+            &docker
+        ));
+        // The host is matched exactly, with the scheme and port ignored.
+        assert_eq!(
+            unsupported_reason("http://HOST.docker.internal:9000", &docker),
+            None
+        );
+        assert!(unsupported_reason("http://192.168.1.8:8080", &docker).is_some());
+        // An HTTPS or loopback server is not "trusted plaintext".
+        assert!(!trusted_plaintext("https://host.docker.internal", &docker));
+        assert!(!trusted_plaintext("http://127.0.0.1:8080", &docker));
+
+        let any = vec!["*".to_owned()];
+        assert_eq!(unsupported_reason("http://192.168.1.8:8080", &any), None);
+        assert!(trusted_plaintext("http://10.0.0.5:8080", &any));
+    }
 
     #[tokio::test]
     async fn version_retention_keeps_pinned_versions_and_uses_disk_cache_after_restart() {

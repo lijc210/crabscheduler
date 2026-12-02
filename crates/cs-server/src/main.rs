@@ -4,7 +4,7 @@ use cs_server::{http, scheduler::Scheduler, server_logs, workspaces, Config};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::load()?;
-    let dev = config.dev;
+    let dev = config.env.is_dev();
     let console_credentials = if dev {
         None
     } else {
@@ -25,10 +25,14 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|err| anyhow::anyhow!("failed to bind {}: {err}", config.bind))?;
     let addr = listener.local_addr()?;
-    anyhow::ensure!(
-        !dev || addr.ip().is_loopback(),
-        "ENV=dev requires a loopback CS_BIND (for example 127.0.0.1:8080)"
-    );
+    let dev_allow_lan = !addr.ip().is_loopback();
+    if dev && dev_allow_lan {
+        tracing::warn!(
+            %addr,
+            "env = \"dev\" disables console login on a non-loopback listener: anyone who can reach \
+             this address controls every workspace"
+        );
+    }
     let (catalog, states) = workspaces::load(config.clone()).await?;
     let store = states[&catalog.default_id].store.clone();
     let auth = if let Some((admin, password, secure_cookie)) = console_credentials {
@@ -38,8 +42,8 @@ async fn main() -> anyhow::Result<()> {
             .admin_username
             .clone()
             .unwrap_or_else(|| "admin".into());
-        tracing::warn!("ENV=dev: console authentication disabled on the loopback listener");
-        http::ConsoleAuth::local_development(store, &admin)?
+        tracing::warn!(%addr, "env = \"dev\": console authentication disabled");
+        http::ConsoleAuth::local_development(store, &admin, dev_allow_lan)?
     };
     for (workspace, state) in &states {
         Scheduler::spawn(state.clone());

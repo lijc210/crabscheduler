@@ -27,6 +27,17 @@ name = "agent-local"
 # Node concurrency shared across workspaces, 1–256.
 capacity = 8
 
+# 允许用明文 HTTP 同步脚本版本的主机名（方案与端口被忽略），`*` 表示任意主机。
+# 默认值就是 Compose 的服务名 crabscheduler-server；用其他主机名访问 Server 时把它加进来，
+# 环境变量 CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS 接受 JSON 数组，如 '["host.docker.internal"]'。
+# 写成空数组表示只信任 HTTPS 和回环地址。
+# Hosts allowed to serve script releases over plain HTTP (scheme and port are
+# ignored); `*` trusts any host. The default is the Compose service name
+# crabscheduler-server; add your own host when it differs.
+# CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS takes a JSON array, e.g.
+# '["host.docker.internal"]'; an empty array trusts HTTPS and loopback only.
+allow_plaintext_release_hosts = ["crabscheduler-server"]
+
 # 执行节点标签，用于任务匹配。 / Scheduling labels used for task matching.
 labels = ["env=dev", "zone=local"]
 

@@ -33,8 +33,9 @@ RUN apt-get update \
     && install -d -o crabscheduler -g crabscheduler /app/data /app/scripts
 COPY --from=rust-build /src/target/release/crabscheduler-server /usr/local/bin/crabscheduler-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
-ENV CS_BIND=0.0.0.0:8080 \
-    CS_SCRIPTS_DIR='{"default":"/app/scripts"}' \
+ENV ENV=production \
+    CS_BIND=0.0.0.0:8080 \
+    CS_WORKSPACES='{"default":"/app/scripts"}' \
     CS_SERVER_DATA_DIR=/app/data \
     CS_WEB_DIR=/app/web/dist
 USER crabscheduler

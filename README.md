@@ -86,9 +86,14 @@ CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 控制台默认只绑定宿主机回环地址。远程访问请使用 HTTPS 反向代理，保留浏览器访问的
 `Host`，并在 `cs-server.toml` 中设置 `cookie_secure = true`。
 
-容器部署固定以生产模式运行：`ENV=dev` 要求监听回环地址，无法与端口映射共存。
-分体部署中 Agent 默认通过明文 HTTP 连接 Server，而脚本版本同步只允许 HTTPS 或回环
-HTTP；需要使用发布脚本时，请在 Server 前配置 TLS 反向代理。
+容器部署把 `ENV` 固定为 `production`。设为 `dev`（或 `cs-server.toml` 里 `env = "dev"`）
+会关闭控制台登录，且不要求监听回环地址，但只接受 `localhost` 或 IP 地址形式的 `Host`
+（拒绝域名，以防 DNS rebinding）；绑定到非回环地址时能访问该端口的任何人都拥有管理员权限。
+分体部署中 Agent 默认通过明文 HTTP 连接 Server，而脚本版本同步默认信任 HTTPS、回环
+地址和主机名 `crabscheduler-server`（Compose 里的服务名）；其余主机需要写进
+`cs-agent.toml` 的 `allow_plaintext_release_hosts`（环境变量
+`CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` 用 JSON 数组，如 `'["host.docker.internal"]'`），
+显式接受这段明文链路，或在 Server 前配置 TLS 反向代理。
 
 ### 独立二进制包
 
@@ -161,35 +166,30 @@ server_url = "http://127.0.0.1:8080"
 token = "与 cs-server.toml 相同的随机令牌"
 capacity = 8
 labels = ["env=dev", "zone=local"]
+allow_plaintext_release_hosts = ["crabscheduler-server"]
 ```
 
-两个文件含凭据，已加入 `.gitignore`；`[workspaces]`、`labels` 用 TOML 原生写法，不再需要 JSON
-字符串。未知键会被拒绝（拼错字段会直接启动失败，而不是静默忽略）。旧的 `.env.server` /
-`.env.agent` 不再读取：把里面的值搬进对应 TOML，或用同名环境变量继续提供。
-Compose 的 `CS_HOST_PORT`、`CS_SERVER_TAG`、`CS_AGENT_TAG` 属于宿主机侧插值，只在 shell 或
-项目根 `.env` 中读取。完整配置与行为说明见 [`AGENTS.md`](AGENTS.md#运行时行为)。
+| TOML 键 | 环境变量 | 归属 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `bind` | `CS_BIND` | server | `127.0.0.1:8080` | HTTP 监听地址 |
+| `agent_token` | `CS_AGENT_TOKEN` | 共用 | — | Server 与 Agent 相同的随机令牌 |
+| `admin_username` | `CS_ADMIN_USERNAME` | server | — | 内置管理员用户名 |
+| `admin_password` | `CS_ADMIN_PASSWORD` | server | — | 内置管理员密码，`env = "production"` 时必填 |
+| `cookie_secure` | `CS_AUTH_COOKIE_SECURE` | server | `false` | HTTPS 部署时设为 `true` |
+| `env` | `ENV` | server | `production` | 运行环境，取 `production` 或 `dev`；`dev` 免登录 |
+| `log` | `CS_LOG` | 共用 | `info` | tracing 过滤规则 |
+| `web_dir` | `CS_WEB_DIR` | server | `web/dist` | 前端构建产物目录 |
+| `[workspaces]` | `CS_WORKSPACES` | server | `default = "scripts"` | 工作空间 ID → 脚本目录；环境变量取 JSON 对象 |
+| `data_dir` | `CS_SERVER_DATA_DIR` | server | `data` | 数据目录：数据库、发布文件、备份 |
+| `backup_dir` | `CS_BACKUP_DIR` | server | `data/backups` | YAML 配置备份目录 |
+| `server_url` | `CS_SERVER_URL` | agent | `http://127.0.0.1:8080` | 控制平面地址 |
+| `data_dir` | `CS_AGENT_DATA_DIR` | agent | `data/agent` | Agent 数据目录，发布脚本缓存存放于此 |
+| `name` | `CS_AGENT_NAME` | agent | 主机名 | 节点名称，也是节点身份（同名即同一节点） |
+| `capacity` | `CS_AGENT_CAPACITY` | agent | `8` | 启动并发容量（1–256） |
+| `allow_plaintext_release_hosts` | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | agent | `["crabscheduler-server"]` | 允许用明文 HTTP 同步脚本版本的主机名；环境变量取 JSON 数组，`*` 表示任意主机 |
+| `labels` | `CS_AGENT_LABELS` | agent | `["env=dev","zone=local"]` | 任务匹配标签；环境变量取 JSON 数组 |
 
-| TOML 键 / 环境变量 | 归属 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `bind` / `CS_BIND` | server | `127.0.0.1:8080` | HTTP 监听地址 |
-| `agent_token` / `CS_AGENT_TOKEN` | 共用 | — | Server 与 Agent 相同的随机令牌 |
-| `admin_username` `admin_password` / `CS_ADMIN_USERNAME` `CS_ADMIN_PASSWORD` | server | — | 内置管理员，非 dev 模式必填 |
-| `cookie_secure` / `CS_AUTH_COOKIE_SECURE` | server | `false` | HTTPS 部署时设为 `true` |
-| `dev` / `ENV=dev` | server | `false` | 免登录，仅限回环地址 |
-| `log` / `CS_LOG` | 共用 | `info` | tracing 过滤规则 |
-| `web_dir` / `CS_WEB_DIR` | server | `web/dist` | 前端构建产物目录 |
-| `[workspaces]` / `CS_SCRIPTS_DIR` | server | `default = "scripts"` | 工作空间 ID → 脚本目录 |
-| `data_dir` / `CS_SERVER_DATA_DIR` | server | `data` | 数据目录：数据库、发布文件、备份 |
-| `backup_dir` / `CS_BACKUP_DIR` | server | `data/backups` | YAML 配置备份目录 |
-| `server_url` / `CS_SERVER_URL` | agent | `http://127.0.0.1:8080` | 控制平面地址 |
-| `data_dir` / `CS_AGENT_DATA_DIR` | agent | `data/agent` | Agent 数据目录，发布脚本缓存存放于此 |
-| `name` / `CS_AGENT_NAME` | agent | 主机名 | 节点名称 |
-| `capacity` / `CS_AGENT_CAPACITY` | agent | `8` | 启动并发容量（1–256） |
-| `labels` / `CS_AGENT_LABELS` | agent | `["env=dev","zone=local"]` | 任务匹配标签 |
-
-环境变量形式为 JSON 字符串（`CS_AGENT_LABELS='["env=dev"]'`、`CS_SCRIPTS_DIR='{"default":"scripts"}'`），
-仅为兼容容器与旧部署保留；日常请写在 TOML 里。请用 `openssl rand -hex 32` 分别生成管理员密码与
-Agent 令牌。
+请用 `openssl rand -hex 32` 分别生成管理员密码与Agent 令牌。
 
 ## 功能说明
 

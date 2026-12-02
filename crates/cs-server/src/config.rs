@@ -40,7 +40,7 @@ pub struct Config {
     /// Tracing filter, e.g. `info`, `cs_server=debug,tower_http=debug`.
     pub log: String,
 
-    /// Built-in administrator; unused when [`Config::dev`] is set.
+    /// Built-in administrator; unused when [`Config::env`] is [`Env::Dev`].
     pub admin_username: Option<String>,
 
     /// Built-in administrator password, at least 12 bytes.
@@ -49,8 +49,38 @@ pub struct Config {
     /// Mark the session cookie `Secure`; required when serving over HTTPS.
     pub cookie_secure: bool,
 
-    /// Development mode: no console login, loopback listener only.
-    pub dev: bool,
+    /// Runtime environment. `dev` disables console login; `production` requires
+    /// the built-in administrator credentials. Any listener works either way,
+    /// but the console only accepts `localhost` or a literal IP address as the
+    /// `Host` header, never a domain name.
+    pub env: Env,
+}
+
+/// Runtime environment, written as `env` in `cs-server.toml` and read from the
+/// `ENV` environment variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Env {
+    /// Normal operation: console login is required.
+    Production,
+    /// Development mode: console authentication is disabled.
+    Dev,
+}
+
+impl Env {
+    /// Value used when neither the file nor the environment selects one.
+    pub const DEFAULT: Self = Self::Production;
+
+    fn parse(raw: &str, source: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "production" => Ok(Self::Production),
+            "dev" => Ok(Self::Dev),
+            _ => anyhow::bail!("{source} must be `production` or `dev`, got `{raw}`"),
+        }
+    }
+
+    pub fn is_dev(self) -> bool {
+        matches!(self, Self::Dev)
+    }
 }
 
 impl Config {
@@ -87,11 +117,14 @@ impl Config {
             !agent_token.trim().is_empty(),
             "`agent_token` in cs-server.toml must not be empty"
         );
-        // `ENV=dev` predates the TOML file; keep it working for scripts and the
+        // `ENV` predates the TOML file; keep it working for scripts and the
         // container image, where it overrides whatever the file says.
-        let dev = match args.env.as_deref() {
-            Some(value) => value.trim().eq_ignore_ascii_case("dev"),
-            None => file.dev.unwrap_or(false),
+        let env = match args.env.as_deref() {
+            Some(value) => Env::parse(value, "ENV")?,
+            None => match file.env.as_deref() {
+                Some(value) => Env::parse(value, "`env` in cs-server.toml")?,
+                None => Env::DEFAULT,
+            },
         };
         let scripts_dir = match args.scripts_dir {
             // The environment keeps the historical JSON-object shape.
@@ -132,7 +165,7 @@ impl Config {
             admin_username: args.admin_username.or(file.admin_username),
             admin_password: args.admin_password.or(file.admin_password),
             cookie_secure,
-            dev,
+            env,
         })
     }
 
@@ -174,7 +207,7 @@ struct Args {
     web_dir: Option<PathBuf>,
 
     /// JSON object mapping workspace IDs to script directories.
-    #[arg(long, env = "CS_SCRIPTS_DIR")]
+    #[arg(long, env = "CS_WORKSPACES")]
     scripts_dir: Option<String>,
 
     /// Root directory for persistent server data.
@@ -201,7 +234,8 @@ struct Args {
     #[arg(long, env = "CS_AUTH_COOKIE_SECURE")]
     cookie_secure: Option<String>,
 
-    /// Set to `dev` to disable console login on a loopback listener.
+    /// Runtime environment: `production` (default) or `dev`, which disables
+    /// console login.
     #[arg(long, env = "ENV", value_name = "ENV", hide_env_values = true)]
     env: Option<String>,
 }
@@ -217,12 +251,13 @@ struct FileConfig {
     data_dir: Option<PathBuf>,
     backup_dir: Option<PathBuf>,
     log: Option<String>,
-    /// Workspace ID → script directory, equivalent to `CS_SCRIPTS_DIR`.
+    /// Workspace ID → script directory; the file form of `CS_WORKSPACES`.
     workspaces: Option<BTreeMap<String, PathBuf>>,
     admin_username: Option<String>,
     admin_password: Option<String>,
     cookie_secure: Option<bool>,
-    dev: Option<bool>,
+    /// Runtime environment: `production` or `dev`. The file form of `ENV`.
+    env: Option<String>,
 }
 
 impl FileConfig {
@@ -299,7 +334,7 @@ ops = "/srv/ops"
             Some("correct-horse-battery")
         );
         assert!(config.cookie_secure);
-        assert!(!config.dev);
+        assert_eq!(config.env, Env::Production);
         let dirs: serde_json::Value =
             serde_json::from_str(config.scripts_dir.to_str().unwrap()).unwrap();
         assert_eq!(dirs["default"], "scripts");
@@ -325,16 +360,31 @@ ops = "/srv/ops"
     }
 
     #[test]
-    fn env_dev_switch_overrides_the_file() {
+    fn env_defaults_to_production_and_the_environment_wins() {
         let dir = tempfile::tempdir().unwrap();
-        let mut values = argv(dir.path(), "agent_token = \"t\"\ndev = true\n");
-        values.extend(["--env".into(), "production".into()]);
-        assert!(!resolve(values).unwrap().dev);
+        let defaults = resolve(argv(dir.path(), "agent_token = \"t\"\n")).unwrap();
+        assert_eq!(defaults.env, Env::Production);
 
         let dir = tempfile::tempdir().unwrap();
-        let mut values = argv(dir.path(), "agent_token = \"t\"\n");
-        values.extend(["--env".into(), "dev".into()]);
-        assert!(resolve(values).unwrap().dev);
+        let from_file = resolve(argv(dir.path(), "agent_token = \"t\"\nenv = \"dev\"\n")).unwrap();
+        assert_eq!(from_file.env, Env::Dev);
+        assert!(from_file.env.is_dev());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = argv(dir.path(), "agent_token = \"t\"\nenv = \"dev\"\n");
+        values.extend(["--env".into(), "production".into()]);
+        assert_eq!(resolve(values).unwrap().env, Env::Production);
+    }
+
+    #[test]
+    fn unknown_env_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = format!(
+            "{:#}",
+            resolve(argv(dir.path(), "agent_token = \"t\"\nenv = \"staging\"\n")).unwrap_err()
+        );
+        assert!(error.contains("`env` in cs-server.toml"), "{error}");
+        assert!(error.contains("`production` or `dev`"), "{error}");
     }
 
     #[test]

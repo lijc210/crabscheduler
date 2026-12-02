@@ -249,6 +249,7 @@ impl Store {
             .map_err(|err| CsError::internal(format!("failed to run migrations: {err}")))?;
 
         ensure_agent_columns(&pool).await?;
+        ensure_agent_identity_index(&pool).await?;
 
         if !has_schema {
             sqlx::query(
@@ -2353,27 +2354,28 @@ impl Store {
 
     // ── Agents ──────────────────────────────────────────────────────────────
 
-    /// Register an agent. Re-registering the same `name` + `hostname` pair
-    /// refreshes the existing row instead of creating duplicates.
+    /// Register an agent. The node name is the identity, so re-registering the
+    /// same name refreshes the existing row instead of creating duplicates even
+    /// when the hostname changed — a recreated container gets a new hostname.
     pub async fn register_agent(&self, request: &AgentRegisterRequest) -> CsResult<Uuid> {
         let labels = labels_to_json(&request.labels)?;
         let now = to_ts(Utc::now());
+        let name = request.name.trim();
 
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT id FROM agents WHERE name = ? AND hostname = ?")
-                .bind(&request.name)
-                .bind(&request.hostname)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let existing: Option<String> = sqlx::query_scalar("SELECT id FROM agents WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
 
         if let Some(raw_id) = existing {
             let id = parse_uuid(&raw_id)?;
             sqlx::query(
-                "UPDATE agents SET os = ?, arch = ?, version = ?, protocol_version = ?, labels = ?, \
-                 label = ?, capacity = ?, status = 'online', last_heartbeat_at = ?, online_since = ?, \
-                 ready_releases = NULL WHERE id = ?",
+                "UPDATE agents SET hostname = ?, os = ?, arch = ?, version = ?, protocol_version = ?, \
+                 labels = ?, label = ?, capacity = ?, status = 'online', last_heartbeat_at = ?, \
+                 online_since = ?, ready_releases = NULL WHERE id = ?",
             )
+            .bind(&request.hostname)
             .bind(&request.os)
             .bind(&request.arch)
             .bind(&request.version)
@@ -2404,7 +2406,7 @@ impl Store {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?)",
         )
         .bind(id.to_string())
-        .bind(&request.name)
+        .bind(name)
         .bind(&request.hostname)
         .bind(&request.os)
         .bind(&request.arch)
@@ -2444,10 +2446,7 @@ impl Store {
         .map_err(db_err)?;
         for row in rows {
             let legacy = row_to_agent(&row)?;
-            let global_agent = match global
-                .find_agent_by_identity(&legacy.name, &legacy.hostname)
-                .await?
-            {
+            let global_agent = match global.find_agent_by_name(&legacy.name).await? {
                 Some(agent) => agent,
                 None => {
                     let id = global
@@ -2541,6 +2540,46 @@ impl Store {
         tx.commit().await.map_err(db_err)
     }
 
+    /// Collapse duplicate agent rows left behind by the old `name` + `hostname`
+    /// identity, so one name always maps to one node.
+    ///
+    /// The surviving row is the one that is online, or most recently heard
+    /// from. References held by the dropped rows are moved to the survivor in
+    /// every workspace database before the rows are removed.
+    pub async fn merge_agents_by_name(&self, workspaces: &[Store]) -> CsResult<()> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, name FROM agents ORDER BY name ASC, (status = 'online') DESC, \
+             last_heartbeat_at DESC, registered_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let mut kept: Option<(String, Uuid)> = None;
+        for (raw_id, name) in rows {
+            let id = parse_uuid(&raw_id)?;
+            let duplicate = kept.as_ref().is_some_and(|(current, _)| current == &name);
+            if !duplicate {
+                kept = Some((name, id));
+                continue;
+            }
+            let Some(survivor) = kept.as_ref().map(|(_, id)| *id) else {
+                continue;
+            };
+            for workspace in workspaces {
+                workspace.remap_legacy_agent(id, survivor).await?;
+                workspace.delete_workspace_agent_release(id).await?;
+            }
+            self.remap_console_agent_grant(id, survivor).await?;
+            sqlx::query("DELETE FROM agents WHERE id = ?")
+                .bind(id.to_string())
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+        }
+        ensure_agent_identity_index(&self.pool).await
+    }
+
     pub async fn remap_console_agent_grant(&self, old_id: Uuid, new_id: Uuid) -> CsResult<()> {
         sqlx::query(
             "UPDATE console_users SET agent_ids = (
@@ -2588,10 +2627,12 @@ impl Store {
     ) -> CsResult<()> {
         let now = to_ts(Utc::now());
         let result = sqlx::query(
-            "UPDATE agents SET os = ?, arch = ?, version = ?, labels = ?, label = ?, capacity = ?,
-                 status = 'online', online_since = CASE WHEN status = 'offline' THEN ? ELSE online_since END,
+            "UPDATE agents SET hostname = ?, os = ?, arch = ?, version = ?, labels = ?, label = ?,
+                 capacity = ?, status = 'online',
+                 online_since = CASE WHEN status = 'offline' THEN ? ELSE online_since END,
                  last_heartbeat_at = ? WHERE id = ?",
         )
+        .bind(&request.hostname)
         .bind(&request.os)
         .bind(&request.arch)
         .bind(&request.version)
@@ -2688,15 +2729,14 @@ impl Store {
         row_to_agent(&row)
     }
 
-    pub async fn find_agent_by_identity(
-        &self,
-        name: &str,
-        hostname: &str,
-    ) -> CsResult<Option<Agent>> {
-        let sql = format!("SELECT {AGENT_COLUMNS} FROM agents WHERE name = ? AND hostname = ?");
+    /// Look an agent up by its identity, the node name.
+    ///
+    /// The hostname is descriptive only: a container that is recreated comes
+    /// back with a new hostname but is still the same node.
+    pub async fn find_agent_by_name(&self, name: &str) -> CsResult<Option<Agent>> {
+        let sql = format!("SELECT {AGENT_COLUMNS} FROM agents WHERE name = ?");
         let row = sqlx::query(&sql)
             .bind(name)
-            .bind(hostname)
             .fetch_optional(&self.pool)
             .await
             .map_err(db_err)?;
@@ -2830,31 +2870,22 @@ impl Store {
             .collect()
     }
 
-    pub async fn agent_capacity_override(
-        &self,
-        name: &str,
-        hostname: &str,
-    ) -> CsResult<Option<u32>> {
-        sqlx::query_scalar(
-            "SELECT capacity FROM agent_capacity_overrides WHERE name = ? AND hostname = ?",
-        )
-        .bind(name)
-        .bind(hostname)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)
+    /// Capacity override for a node, keyed by its name like the node identity.
+    pub async fn agent_capacity_override(&self, name: &str) -> CsResult<Option<u32>> {
+        sqlx::query_scalar("SELECT capacity FROM agent_capacity_overrides WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
     }
 
-    pub async fn agent_capacity_overrides(&self) -> CsResult<BTreeMap<(String, String), u32>> {
-        let rows: Vec<(String, String, u32)> =
-            sqlx::query_as("SELECT name, hostname, capacity FROM agent_capacity_overrides")
+    pub async fn agent_capacity_overrides(&self) -> CsResult<BTreeMap<String, u32>> {
+        let rows: Vec<(String, u32)> =
+            sqlx::query_as("SELECT name, capacity FROM agent_capacity_overrides")
                 .fetch_all(&self.pool)
                 .await
                 .map_err(db_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|(name, hostname, capacity)| ((name, hostname), capacity))
-            .collect())
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn set_agent_capacity_override(
@@ -2865,15 +2896,15 @@ impl Store {
         let query = match capacity {
             Some(capacity) => sqlx::query(
                 "INSERT INTO agent_capacity_overrides (name, hostname, capacity) VALUES (?, ?, ?)
-                 ON CONFLICT (name, hostname) DO UPDATE SET capacity = excluded.capacity",
+                 ON CONFLICT (name) DO UPDATE SET
+                    capacity = excluded.capacity,
+                    hostname = excluded.hostname",
             )
             .bind(&agent.name)
             .bind(&agent.hostname)
             .bind(capacity),
             None => {
-                sqlx::query("DELETE FROM agent_capacity_overrides WHERE name = ? AND hostname = ?")
-                    .bind(&agent.name)
-                    .bind(&agent.hostname)
+                sqlx::query("DELETE FROM agent_capacity_overrides WHERE name = ?").bind(&agent.name)
             }
         };
         query.execute(&self.pool).await.map_err(db_err)?;
@@ -3310,6 +3341,43 @@ async fn ensure_agent_columns(pool: &SqlitePool) -> CsResult<()> {
             .await
             .map_err(db_err)?;
     }
+    Ok(())
+}
+
+/// Enforce one row per node name on databases that keep `agents`.
+///
+/// Like [`ensure_agent_columns`] this cannot live in the shared migration set:
+/// workspace databases have no `agents` table. Existing databases may still
+/// hold several rows for one name (the old `name` + `hostname` identity), so the
+/// index is only swapped once [`Store::merge_agents_by_name`] has run; until
+/// then the legacy index stays in place.
+async fn ensure_agent_identity_index(pool: &SqlitePool) -> CsResult<()> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !present {
+        return Ok(());
+    }
+    let duplicated: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agents GROUP BY name HAVING COUNT(*) > 1)",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if duplicated {
+        return Ok(());
+    }
+    sqlx::query("DROP INDEX IF EXISTS idx_agents_identity")
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_name ON agents (name)")
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
     Ok(())
 }
 

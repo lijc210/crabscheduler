@@ -47,6 +47,11 @@ pub struct Config {
     /// Concurrency this node starts with; the server may adjust it later.
     pub capacity: usize,
 
+    /// Hosts trusted to serve script releases over plaintext HTTP, e.g.
+    /// `["crabscheduler-server"]`. `"*"` trusts every host. This is added to the
+    /// default rule: HTTPS anywhere, plaintext only on loopback.
+    pub allow_plaintext_release_hosts: Vec<String>,
+
     /// Tracing filter, e.g. `info` or `debug`.
     pub log: String,
 }
@@ -106,6 +111,13 @@ impl Config {
             name: args.name.or(file.name).unwrap_or_else(default_agent_name),
             labels,
             capacity,
+            allow_plaintext_release_hosts: match args.allow_plaintext_release_hosts {
+                Some(raw) => parse_host_list(&raw)?,
+                None => match file.allow_plaintext_release_hosts {
+                    Some(hosts) => normalize_hosts(hosts),
+                    None => default_plaintext_release_hosts(),
+                },
+            },
             log: args.log.or(file.log).unwrap_or_else(|| "info".into()),
         })
     }
@@ -151,6 +163,15 @@ struct Args {
     #[arg(long, env = "CS_AGENT_CAPACITY")]
     capacity: Option<usize>,
 
+    /// JSON array of hosts trusted to serve script releases over plaintext HTTP.
+    #[arg(
+        long = "allow-plaintext-release-hosts",
+        env = "CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS",
+        value_name = "JSON",
+        hide_env_values = true
+    )]
+    allow_plaintext_release_hosts: Option<String>,
+
     /// Tracing filter.
     #[arg(long, env = "CS_LOG")]
     log: Option<String>,
@@ -167,6 +188,7 @@ struct FileConfig {
     name: Option<String>,
     labels: Option<Vec<String>>,
     capacity: Option<usize>,
+    allow_plaintext_release_hosts: Option<Vec<String>>,
     log: Option<String>,
 }
 
@@ -203,6 +225,30 @@ pub fn hostname() -> String {
     hostname::get()
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+/// Hosts trusted for plaintext release sync when no file, flag or environment
+/// value overrides it. Matches the server service name in `docker-compose.yml`.
+pub fn default_plaintext_release_hosts() -> Vec<String> {
+    vec!["crabscheduler-server".to_owned()]
+}
+
+/// Parse the JSON array form used by `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS`.
+pub fn parse_host_list(raw: &str) -> anyhow::Result<Vec<String>> {
+    let entries: Vec<String> = serde_json::from_str(raw).context(
+        "CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS must be a JSON array of strings, \
+         e.g. [\"crabscheduler-server\"]",
+    )?;
+    Ok(normalize_hosts(entries))
+}
+
+/// Trim, lower-case and drop empty hosts so comparisons stay simple.
+pub fn normalize_hosts(entries: Vec<String>) -> Vec<String> {
+    entries
+        .into_iter()
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .collect()
 }
 
 pub fn parse_labels(raw: &str) -> anyhow::Result<Labels> {
@@ -324,6 +370,53 @@ labels = ["env=prod", "zone=cn-north"]
         let mut values = argv(dir.path(), "");
         values.extend(["--capacity".into(), "9999".into()]);
         assert_eq!(resolve(values).unwrap().capacity, MAX_AGENT_ACTIVE_RUNS);
+    }
+
+    #[test]
+    fn plaintext_release_hosts_default_to_the_compose_service_name() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve(argv(dir.path(), ""))
+                .unwrap()
+                .allow_plaintext_release_hosts,
+            vec!["crabscheduler-server"]
+        );
+    }
+
+    #[test]
+    fn plaintext_release_hosts_are_normalised_and_flags_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = resolve(argv(
+            dir.path(),
+            "allow_plaintext_release_hosts = [\" Host.Docker.Internal \", \"\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            config.allow_plaintext_release_hosts,
+            vec!["host.docker.internal"]
+        );
+
+        let mut values = argv(dir.path(), "allow_plaintext_release_hosts = [\"file\"]\n");
+        values.extend([
+            "--allow-plaintext-release-hosts".into(),
+            r#"["a.example","b.example"]"#.into(),
+        ]);
+        assert_eq!(
+            resolve(values).unwrap().allow_plaintext_release_hosts,
+            vec!["a.example", "b.example"]
+        );
+    }
+
+    #[test]
+    fn plaintext_release_hosts_must_be_a_json_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = argv(dir.path(), "");
+        values.extend([
+            "--allow-plaintext-release-hosts".into(),
+            "crabscheduler-server".into(),
+        ]);
+        let error = format!("{:#}", resolve(values).unwrap_err());
+        assert!(error.contains("JSON array"), "{error}");
     }
 
     #[test]

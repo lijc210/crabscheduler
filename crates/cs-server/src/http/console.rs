@@ -35,6 +35,9 @@ struct Inner {
     admin: String,
     admin_hash: Option<String>,
     secure_cookie: bool,
+    /// Dev mode only: the listener is off loopback, so any literal address is a
+    /// valid Host. Domain names stay rejected to block DNS rebinding.
+    dev_allow_lan: bool,
     store: Store,
     sessions: Mutex<HashMap<String, Session>>,
     // Serialize credential changes with login so a reset or deletion cannot race a new session.
@@ -139,13 +142,16 @@ impl ConsoleAuth {
             admin,
             Some(admin_hash),
             secure_cookie,
+            false,
         ))
     }
 
-    /// Only construct this mode for a loopback listener.
-    pub fn local_development(store: Store, admin: &str) -> anyhow::Result<Self> {
+    /// Dev mode disables login entirely. Pass `allow_lan` when the server was
+    /// bound off loopback: literal IP Host headers are then accepted, while
+    /// domain names stay rejected so a rebinding page cannot drive the console.
+    pub fn local_development(store: Store, admin: &str, allow_lan: bool) -> anyhow::Result<Self> {
         let admin = username(admin).ok_or_else(|| anyhow::anyhow!("invalid admin username"))?;
-        Ok(Self::with_admin(store, admin, None, false))
+        Ok(Self::with_admin(store, admin, None, false, allow_lan))
     }
 
     fn with_admin(
@@ -153,11 +159,13 @@ impl ConsoleAuth {
         admin: String,
         admin_hash: Option<String>,
         secure_cookie: bool,
+        dev_allow_lan: bool,
     ) -> Self {
         Self(Arc::new(Inner {
             admin,
             admin_hash,
             secure_cookie,
+            dev_allow_lan,
             store,
             sessions: Mutex::default(),
             credentials: Mutex::default(),
@@ -171,7 +179,7 @@ impl ConsoleAuth {
         if self.0.admin_hash.is_some() {
             return Ok(None);
         }
-        // Check Host as well as the loopback listener to reject browser DNS rebinding.
+        // Check Host as well as the listener to reject browser DNS rebinding.
         let mut hosts = headers.get_all(header::HOST).iter();
         let is_local = hosts
             .next()
@@ -183,15 +191,20 @@ impl ConsoleAuth {
                     .strip_prefix('[')
                     .and_then(|value| value.strip_suffix(']'))
                     .unwrap_or(host);
-                host.eq_ignore_ascii_case("localhost")
-                    || ip.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())
+                // A rebinding page always arrives with its own domain as Host, so
+                // only literal addresses and `localhost` are accepted here.
+                match ip.parse::<IpAddr>() {
+                    Ok(addr) => addr.is_loopback() || self.0.dev_allow_lan,
+                    Err(_) => host.eq_ignore_ascii_case("localhost"),
+                }
             });
         if !is_local || hosts.next().is_some() {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "开发模式仅允许通过 localhost 或回环地址访问",
-            ));
+            let reason = if self.0.dev_allow_lan {
+                "开发模式仅接受 localhost 或 IP 地址形式的 Host"
+            } else {
+                "开发模式仅允许通过 localhost 或回环地址访问"
+            };
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", reason));
         }
         Ok(Some(ConsoleIdentity {
             username: self.0.admin.clone(),

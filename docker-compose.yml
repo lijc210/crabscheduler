@@ -32,14 +32,14 @@ services:
       target: server
     restart: unless-stopped
     environment:
-      # dev 模式要求监听回环地址，无法配合端口映射，容器内固定使用生产模式。
-      # Dev mode requires a loopback listener and cannot be used with published ports.
+      # 运行环境固定为 production，避免误开免登录模式；本机调试请直接跑二进制。
+      # Pin the runtime environment to production; run the binary locally to debug.
       ENV: production
       CS_BIND: ${CS_BIND:-0.0.0.0:8080}
       CS_WEB_DIR: ${CS_WEB_DIR:-/app/web/dist}
       # 需要额外工作空间时，用容器内 JSON 覆盖本项，并挂载对应目录。
       # To add workspaces, override this with container JSON and mount the directories.
-      CS_SCRIPTS_DIR: ${CS_SCRIPTS_DIR:-{"default":"/app/scripts"}}
+      CS_WORKSPACES: ${CS_WORKSPACES:-{"default":"/app/scripts"}}
       CS_SERVER_DATA_DIR: ${CS_SERVER_DATA_DIR:-/app/data}
     ports:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
@@ -66,6 +66,15 @@ services:
       # 容器间通过服务名访问 Server；TLS 部署时改为反向代理的 https 地址。
       # Reach the server by service name; switch to the https proxy URL with TLS.
       CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
+      # 发布脚本默认信任 HTTPS、回环地址和本服务名 crabscheduler-server；用其他主机名
+      # 访问 Server 时在这里追加（JSON 数组，`*` 表示任意主机）。
+      # Release sync trusts HTTPS, loopback and crabscheduler-server by default; with a
+      # different server host name, override this with a JSON array (`*` trusts any host).
+      CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS: '["crabscheduler-server"]'
+      # 节点身份取名称；名称默认是容器主机名，容器重建后主机名会变，因此这里固定。
+      # The node identity is its name, which defaults to the container hostname and
+      # would change on every recreate, so pin it here.
+      CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent}
       # 与 Agent 镜像内的 /app/agent-data 卷保持一致。
       # Must match the /app/agent-data volume in the agent image.
       CS_AGENT_DATA_DIR: ${CS_AGENT_DATA_DIR:-/app/agent-data}

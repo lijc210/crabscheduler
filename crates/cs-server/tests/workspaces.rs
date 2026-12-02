@@ -78,7 +78,7 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
     let (_catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
     let global_agent = states["default"]
         .store
-        .find_agent_by_identity("legacy-node", "legacy-host")
+        .find_agent_by_name("legacy-node")
         .await
         .unwrap()
         .unwrap();
@@ -118,6 +118,60 @@ async fn console_app(
 }
 
 const TOKEN: &str = "workspace-integration-test-token";
+
+#[tokio::test]
+async fn agents_are_merged_by_name_when_the_server_starts() {
+    use cs_core::api::AgentRegisterRequest;
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let default = base.join("default-scripts");
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir_all(base.join("data")).unwrap();
+    let url = format!("sqlite://{}/data/crabscheduler.db", base.display());
+    let primary = Store::connect(&url).await.unwrap();
+    let live = primary
+        .register_agent(&AgentRegisterRequest {
+            name: "company-server".into(),
+            hostname: "new-host".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            version: "test".into(),
+            labels: BTreeMap::new(),
+            label: String::new(),
+            capacity: 4,
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+    // A duplicate written by the old name + hostname identity.
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("DROP INDEX IF EXISTS idx_agents_name")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, name, hostname, os, arch, version, status, last_heartbeat_at, \
+         registered_at) VALUES (?, 'company-server', 'old-host', 'linux', 'x86_64', 'old', \
+         'offline', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
+    )
+    .bind(stale.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let (_catalog, states) = workspaces::load(config(base, &json!({"default": default})))
+        .await
+        .unwrap();
+    let agents = states["default"].store.list_agents().await.unwrap();
+    assert_eq!(agents.len(), 1, "one row per node name after startup");
+    assert_eq!(agents[0].agent.id, live);
+    assert_eq!(agents[0].agent.hostname, "new-host");
+}
 
 fn config(base: &Path, roots: &Value) -> Config {
     Config::from_argv([

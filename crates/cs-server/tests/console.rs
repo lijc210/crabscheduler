@@ -83,9 +83,12 @@ async fn development_console_accepts_local_requests_without_a_session() {
         dir.path().join("data").display().to_string(),
     ]);
     let (catalog, states) = workspaces::load(config).await.unwrap();
-    let auth =
-        http::ConsoleAuth::local_development(states[&catalog.default_id].store.clone(), "admin")
-            .unwrap();
+    let auth = http::ConsoleAuth::local_development(
+        states[&catalog.default_id].store.clone(),
+        "admin",
+        false,
+    )
+    .unwrap();
     let app = http::workspace_router(catalog, states, auth);
     let spec = app
         .clone()
@@ -171,6 +174,60 @@ async fn development_console_accepts_local_requests_without_a_session() {
         Value::Null,
         &local,
         S::UNAUTHORIZED,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn development_console_on_a_lan_listener_accepts_ip_hosts_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let auth = http::ConsoleAuth::local_development(
+        states[&catalog.default_id].store.clone(),
+        "admin",
+        true,
+    )
+    .unwrap();
+    let app = http::workspace_router(catalog, states, auth);
+
+    // A literal address reaches the console when dev mode is bound off loopback.
+    let me = send(
+        &app,
+        "GET",
+        "/auth/me",
+        Value::Null,
+        &[("host", "192.168.1.8:8080")],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(json_body(me).await["devMode"], true);
+    send(
+        &app,
+        "GET",
+        "/auth/me",
+        Value::Null,
+        &[("host", "localhost:5173")],
+        StatusCode::OK,
+    )
+    .await;
+
+    // A domain name still fails, which is what blocks DNS rebinding.
+    send(
+        &app,
+        "GET",
+        "/auth/me",
+        Value::Null,
+        &[("host", "console.example.com")],
+        StatusCode::FORBIDDEN,
     )
     .await;
 }

@@ -39,9 +39,7 @@ pub(super) async fn list(
             entry.script_release = None;
             entry.local_script_release = None;
         }
-        entry.capacity_override = overrides
-            .get(&(entry.agent.name.clone(), entry.agent.hostname.clone()))
-            .copied();
+        entry.capacity_override = overrides.get(&entry.agent.name).copied();
     }
     Ok(Json(agents))
 }

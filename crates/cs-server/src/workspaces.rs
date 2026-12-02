@@ -27,12 +27,12 @@ pub(crate) fn catalog(default_id: String, states: &Workspaces) -> WorkspaceCatal
 }
 
 fn configured_dirs(value: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    let text = value.to_str().context("CS_SCRIPTS_DIR must be UTF-8")?;
+    let text = value.to_str().context("CS_WORKSPACES must be UTF-8")?;
     // Only a JSON object is accepted: `{"default":"scripts","ops":"/srv/ops-scripts"}`.
     // A bare path such as `scripts` is rejected so workspace IDs are always explicit.
     if !text.trim_start().starts_with('{') {
         anyhow::bail!(
-            "CS_SCRIPTS_DIR must be a JSON object mapping workspace IDs to directories, \
+            "CS_WORKSPACES must be a JSON object mapping workspace IDs to directories, \
              e.g. {{\"default\":\"scripts\"}}"
         );
     }
@@ -65,7 +65,7 @@ fn configured_dirs(value: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let mut parser = serde_json::Deserializer::from_str(text);
     let dirs = parser
         .deserialize_map(Directories)
-        .context("invalid CS_SCRIPTS_DIR")?;
+        .context("invalid CS_WORKSPACES")?;
     parser.end()?;
     anyhow::ensure!(!dirs.is_empty(), "configure at least one workspace");
     Ok(dirs)
@@ -216,6 +216,7 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     let agent_logs = crate::agent_logs::AgentLogs::new();
     let log_watches = crate::agent_logs::LogWatches::default();
     let run_log_streams = crate::run_log_streams::RunLogStreams::default();
+    let mut workspace_stores = Vec::with_capacity(roots.len());
     for (id, root) in &roots {
         let store = if id == &default_id {
             primary.clone()
@@ -231,6 +232,7 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         if id != &default_id {
             store.migrate_workspace_agents(&primary).await?;
         }
+        workspace_stores.push(store.clone());
         let mut scoped = config.clone();
         scoped.scripts_dir = root.clone();
         let mut state = AppState::new(store, scoped, runtime_config.clone())?;
@@ -243,5 +245,8 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         state.workspace_count = roots.len();
         states.insert(id.clone(), state);
     }
+    // Agent identity is the node name alone; older databases may still hold one
+    // row per hostname. Merge them before the server starts leasing work.
+    primary.merge_agents_by_name(&workspace_stores).await?;
     Ok((catalog(default_id, &states), states))
 }

@@ -19,6 +19,6 @@ pub mod store;
 pub mod webhooks;
 pub mod workspaces;
 
-pub use config::Config;
+pub use config::{Config, Env};
 pub use state::AppState;
 pub use store::Store;

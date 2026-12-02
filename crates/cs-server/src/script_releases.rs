@@ -28,7 +28,7 @@ fn require_worktree(repo: &Repository, root: &Path) -> CsResult<()> {
         || repo.is_bare()
     {
         return Err(CsError::validation(
-            "CS_SCRIPTS_DIR 必须指向仓库工作区根目录",
+            "CS_WORKSPACES 必须指向仓库工作区根目录",
         ));
     }
     Ok(())
