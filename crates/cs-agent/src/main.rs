@@ -498,14 +498,37 @@ async fn main() -> anyhow::Result<()> {
     let mut flush_at: Option<Instant> = None;
     let mut shutdown: Option<Instant> = None;
 
-    // Ctrl+C is watched by a task that outlives the loop body. The handler used
-    // to be created inside the loop, so a signal arriving while a long-poll
-    // contact was in flight was dropped and Ctrl+C appeared to do nothing.
+    // Ctrl+C (SIGINT) and SIGTERM both drain through the same path: containers and
+    // orchestration systems stop a pod with SIGTERM, and it must not kill in-flight
+    // runs. The handler outlives the loop body. It used to be created inside the
+    // loop, so a signal arriving while a long-poll contact was in flight was dropped
+    // and Ctrl+C appeared to do nothing.
     let (interrupt_tx, mut interrupts) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while tokio::signal::ctrl_c().await.is_ok() {
-            if interrupt_tx.send(()).is_err() {
-                break;
+        #[cfg(unix)]
+        {
+            let mut interrupt =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .expect("failed to install SIGINT handler");
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("failed to install SIGTERM handler");
+            loop {
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                if interrupt_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if interrupt_tx.send(()).is_err() {
+                    break;
+                }
             }
         }
     });

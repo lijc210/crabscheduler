@@ -1,0 +1,56 @@
+{{- if and .Values.server.persistence.enabled (not .Values.server.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "crabscheduler.serverDataClaimName" . }}
+  labels:
+    {{- include "crabscheduler.server.labels" . | nindent 4 }}
+  {{- if or .Values.persistenceKeepOnUninstall .Values.server.persistence.annotations }}
+  annotations:
+    {{- if .Values.persistenceKeepOnUninstall }}
+    helm.sh/resource-policy: keep
+    {{- end }}
+    {{- with .Values.server.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.server.persistence.accessModes | nindent 4 }}
+  {{- with .Values.server.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.server.persistence.size }}
+{{- end }}
+{{- range $workspace := .Values.server.workspaces }}
+{{- if and (eq (include "crabscheduler.workspaceUsesPvc" $workspace) "true") (not $workspace.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "crabscheduler.workspaceClaimName" (dict "ctx" $ "workspace" $workspace) }}
+  labels:
+    {{- include "crabscheduler.server.labels" $ | nindent 4 }}
+    crabscheduler.io/workspace: {{ $workspace.id | quote }}
+  {{- if or $.Values.persistenceKeepOnUninstall $workspace.annotations }}
+  annotations:
+    {{- if $.Values.persistenceKeepOnUninstall }}
+    helm.sh/resource-policy: keep
+    {{- end }}
+    {{- with $workspace.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml ($workspace.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
+  {{- with $workspace.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $workspace.size | default "1Gi" }}
+{{- end }}
+{{- end }}

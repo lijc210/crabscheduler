@@ -1,0 +1,203 @@
+# Crabscheduler Helm values。
+#
+# 应用配置只有一份来源：chart 生成的 Secret 里的 cs-server.toml / cs-agent.toml。
+# 两个进程都不读环境变量，所以可调项全部在这里，通过 TOML 下发。
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  # 留空时使用 release 全名。
+  name: ""
+  annotations: {}
+  # 两个进程都不访问 Kubernetes API，默认不注入 ServiceAccount token。
+  automountServiceAccountToken: false
+
+# 复用已有的配置 Secret。
+# 设置后 chart 不再生成配置，Secret 中必须同时含有 `cs-server.toml` 和 `cs-agent.toml`
+# 两个键；升级时也不会自动滚动 Pod，需在 podAnnotations 里自行加 checksum 或手动重启。
+config:
+  existingSecret: ""
+
+auth:
+  # Agent 与服务端共享的令牌，至少 16 字符。留空时随机生成，
+  # 并通过 lookup 在 helm upgrade 时复用已有值，不会让在线节点失联。
+  agentToken: ""
+  # 内置管理员密码，12–256 字节。留空时自动生成 24 位随机密码。
+  adminPassword: ""
+
+# 追加到所有资源的标签与注解。
+commonLabels: {}
+commonAnnotations: {}
+
+# 给 chart 创建的数据卷打上 helm.sh/resource-policy: keep，
+# 使 helm uninstall 不会连带删除数据库、执行日志、发布文件和脚本目录。
+# 关闭后卸载即删卷，请自行确保已有备份。
+persistenceKeepOnUninstall: true
+
+server:
+  image:
+    repository: ghcr.io/lijc210/crabscheduler-server
+    tag: ""
+    pullPolicy: IfNotPresent
+
+  # 只能为 1：SQLite 单写、进程内调度循环与内存态日志，多副本会重复触发任务并写坏数据库。
+  # 需要更高可用性请在存储层（PVC 快照）与接入层（Ingress）做，而不是加副本。
+  replicas: 1
+
+  # 容器监听端口；bind 由 bindAddress + port 拼出。
+  port: 8080
+  bindAddress: "0.0.0.0"
+
+  log: "info"
+  # production 要求 cookieSecure = true，控制台必须经 HTTPS 访问；本机明文体验用 dev。
+  env: "production"
+  cookieSecure: true
+  adminUsername: "admin"
+
+  webDir: "/app/web/dist"
+  dataDir: "/data/crabscheduler-server"
+  # 留空时由程序取 <dataDir>/backups。
+  backupDir: ""
+  # 在 [workspaces] 之前原样追加的 TOML 片段，用于本 chart 未覆盖的键。
+  # 不要重复已有键，也不要自己写 [workspaces]（由下面的列表生成）。
+  extraConfig: ""
+
+  # 主数据库、执行日志、发布文件、YAML 备份都在这一个卷里，必须持久化。
+  persistence:
+    enabled: true
+    accessModes: ["ReadWriteOnce"]
+    size: 5Gi
+    storageClass: ""
+    existingClaim: ""
+    annotations: {}
+
+  # 工作空间 ID → 脚本目录。第一个（优先 id = default）是默认空间。
+  # 每个空间一个卷，mountPath 必须是绝对路径且互不嵌套。
+  # 列表项是整体覆盖的：用 --set 追加空间时请把 mountPath 一起写上，
+  # 省略的 size / accessModes 回落到 1Gi / ReadWriteOnce。
+  workspaces:
+    - id: default
+      mountPath: /app/scripts
+      # false 时改用 emptyDir，Pod 重建后脚本工作区内容丢失。
+      persistence: true
+      size: 1Gi
+      storageClass: ""
+      # 复用已有 PVC 时填写，此时忽略 size / storageClass。
+      existingClaim: ""
+      accessModes: ["ReadWriteOnce"]
+
+  service:
+    type: ClusterIP
+    annotations: {}
+    # type 为 NodePort / LoadBalancer 时可指定固定端口，留空由集群分配。
+    nodePort: null
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  terminationGracePeriodSeconds: 30
+
+agent:
+  enabled: true
+
+  image:
+    # 需要 Python / Java 运行时请换成 docker/agent-with-python、docker/agent-with-java 构建的镜像。
+    repository: ghcr.io/lijc210/crabscheduler-agent
+    tag: ""
+    pullPolicy: IfNotPresent
+
+  # 用 StatefulSet 而不是 Deployment：Pod 名稳定（<release>-agent-0），
+  # 节点身份取主机名，滚动更新后不会变成新节点。
+  replicas: 1
+
+  # 留空时取集群内控制平面地址 http://<release>-server:<server.port>。
+  # 走 HTTPS 反代时填外网地址（脚本版本同步只信 HTTPS 或 allowPlaintextReleaseHosts 里的主机）。
+  serverUrl: ""
+
+  # 留空时用主机名，即 StatefulSet 的 Pod 名。多副本时必须留空，否则会合并成一个节点。
+  name: ""
+
+  # 单节点并发容量，所有工作空间共享，1–256。
+  capacity: 8
+  log: "info"
+  # 任务匹配标签，例如 ["env=prod", "zone=cn-north"]。
+  # 留空会退化为程序内置的 env=dev、zone=local，因此默认填一个生产向的标签。
+  labels: ["env=prod"]
+
+  # 留空时自动填入控制平面的 Service 名，使集群内明文 HTTP 也能同步已发布脚本版本。
+  allowPlaintextReleaseHosts: []
+
+  # 发布脚本缓存，建议持久化；关闭后 Pod 重建需重新拉取。
+  dataDir: "/data/crabscheduler-agent"
+  extraConfig: ""
+
+  persistence:
+    enabled: true
+    accessModes: ["ReadWriteOnce"]
+    size: 2Gi
+    storageClass: ""
+
+  # 挂载工具链、JAR 或凭据等额外卷。
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Agent 收到信号后先排空执行中的任务（最多 30 秒），宽限期要留出余量。
+  terminationGracePeriodSeconds: 45
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: crabscheduler.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []

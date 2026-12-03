@@ -1,0 +1,51 @@
+{{- $fullname := include "crabscheduler.fullname" . -}}
+{{- $secretName := include "crabscheduler.configSecretName" . -}}
+Crabscheduler {{ .Chart.AppVersion }} 已部署到命名空间 {{ .Release.Namespace }}。
+
+控制平面 / 控制台
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}/
+{{- end }}
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "crabscheduler.serverServiceName" . }} {{ .Values.server.port }}:{{ .Values.server.port }}
+  然后访问 http://127.0.0.1:{{ .Values.server.port }}
+{{- end }}
+
+  管理员账号：{{ .Values.server.adminUsername }}
+{{- if not .Values.config.existingSecret }}
+  管理员密码：
+    kubectl -n {{ .Release.Namespace }} get secret {{ $secretName }} \
+      -o jsonpath='{.data.admin-password}' | base64 -d
+  Agent 令牌（需要给集群外节点用时）：
+    kubectl -n {{ .Release.Namespace }} get secret {{ $secretName }} \
+      -o jsonpath='{.data.agent-token}' | base64 -d
+{{- else }}
+  管理员密码来自你提供的 Secret {{ $secretName }}。
+{{- end }}
+
+{{- if not .Values.ingress.enabled }}
+注意：server.env = {{ .Values.server.env }}、cookieSecure = {{ .Values.server.cookieSecure }}。
+{{- if .Values.server.cookieSecure }}
+production 模式下会话 Cookie 只在 HTTPS 上发送，明文 port-forward 登录不会生效。
+请启用 ingress.enabled 并配置 TLS，或用 --set server.env=dev 做本机免登录体验。
+{{- end }}
+{{- else if not .Values.ingress.tls }}
+注意：Ingress 未配置 TLS，而 cookieSecure = {{ .Values.server.cookieSecure }}；production 模式需要 HTTPS 才能登录。
+{{- end }}
+
+执行节点
+{{- if .Values.agent.enabled }}
+  副本数 {{ .Values.agent.replicas }}，Pod 名 {{ $fullname }}-agent-<序号>，并发容量 {{ .Values.agent.capacity }}。
+  节点名默认取 Pod 主机名（重建后不变）；需要扩容：helm upgrade --reuse-values --set agent.replicas=N
+{{- else }}
+  已禁用（agent.enabled=false），集群外节点可用同一令牌接入：{{ include "crabscheduler.serverUrl" . }}
+{{- end }}
+
+数据卷
+  主数据（数据库 / 执行日志 / 发布文件 / 备份）：{{ .Values.server.dataDir }}
+{{- range .Values.server.workspaces }}
+  工作空间 {{ .id }} 脚本目录：{{ .mountPath }}
+{{- end }}
+
+升级与回滚前请备份 PVC（数据库与 .run-logs 目录必须一起保留）。

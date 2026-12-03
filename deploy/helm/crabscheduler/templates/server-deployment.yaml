@@ -1,0 +1,128 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "crabscheduler.serverServiceName" . }}
+  labels:
+    {{- include "crabscheduler.server.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  # 固定单副本：见 values.yaml 中 server.replicas 的说明。
+  replicas: 1
+  # SQLite 与数据卷只允许一个进程持有，滚动更新时先停旧再起新。
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "crabscheduler.server.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "crabscheduler.server.labels" . | nindent 8 }}
+      annotations:
+        # 配置变更时滚动重启，让进程重新读取 TOML。
+        checksum/config: {{ include (print $.Template.BasePath "/config-secret.yaml") . | sha256sum }}
+        {{- with .Values.server.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "crabscheduler.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds }}
+      containers:
+        - name: server
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.port }}
+              protocol: TCP
+          # 无外部依赖，启动即就绪；健康检查与 Compose 使用同一路径。
+          startupProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 5
+          {{- with .Values.server.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.server.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /app/cs-server.toml
+              subPath: cs-server.toml
+              readOnly: true
+            - name: data
+              mountPath: {{ .Values.server.dataDir }}
+            {{- range $index, $workspace := .Values.server.workspaces }}
+            - name: workspace-{{ $index }}
+              mountPath: {{ $workspace.mountPath }}
+            {{- end }}
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ include "crabscheduler.configSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: cs-server.toml
+                path: cs-server.toml
+        {{- if .Values.server.persistence.enabled }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "crabscheduler.serverDataClaimName" . }}
+        {{- else }}
+        # 未持久化：Pod 重建后数据库、执行日志与发布文件全部丢失，仅供临时体验。
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- range $index, $workspace := .Values.server.workspaces }}
+        {{- if eq (include "crabscheduler.workspaceUsesPvc" $workspace) "true" }}
+        - name: workspace-{{ $index }}
+          persistentVolumeClaim:
+            claimName: {{ include "crabscheduler.workspaceClaimName" (dict "ctx" $ "workspace" $workspace) }}
+        {{- else }}
+        - name: workspace-{{ $index }}
+          emptyDir: {}
+        {{- end }}
+        {{- end }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

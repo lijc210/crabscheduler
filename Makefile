@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: help build check test clippy fmt run agent web-install web-dev web-build dev clean
+.PHONY: help build check test clippy fmt run agent web-install web-dev web-build helm-lint dev clean
 
 help:
 	@echo "Crabscheduler"
@@ -15,6 +15,7 @@ help:
 	@echo "  make web-install 安装前端依赖"
 	@echo "  make web-dev     前端开发服务器 (http://localhost:5173)"
 	@echo "  make web-build   构建前端到 web/dist"
+	@echo "  make helm-lint   校验 Helm chart（lint + 渲染）"
 	@echo "  make clean       清理构建产物"
 
 build:
@@ -48,6 +49,10 @@ web-dev:
 
 web-build:
 	cd web && npm run build
+
+helm-lint:
+	helm lint deploy/helm/crabscheduler
+	helm template crabscheduler deploy/helm/crabscheduler > /dev/null
 
 clean:
 	cargo clean

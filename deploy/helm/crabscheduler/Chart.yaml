@@ -1,0 +1,19 @@
+apiVersion: v2
+name: crabscheduler
+description: Crabscheduler — 分布式任务调度系统（cs-server 控制平面 + cs-agent 执行节点）
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.24.0-0"
+keywords:
+  - scheduler
+  - cron
+  - job
+  - rust
+home: https://github.com/lijc210/crabscheduler
+sources:
+  - https://github.com/lijc210/crabscheduler
+maintainers:
+  - name: crabscheduler contributors
+annotations:
+  category: DeveloperTools

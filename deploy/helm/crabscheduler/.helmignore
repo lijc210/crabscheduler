@@ -1,0 +1,12 @@
+# 打包时排除的文件
+.DS_Store
+.git/
+.gitignore
+*.swp
+*.bak
+*.tmp
+*.orig
+.idea/
+.vscode/
+ci/
+README.md

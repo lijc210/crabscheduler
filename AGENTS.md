@@ -25,6 +25,7 @@ crabscheduler/
 │   │   └── src/{http,scheduler,store}.rs
 │   └── cs-agent/               # 执行节点：注册、轮询、命令执行、结果回传
 ├── web/                        # Vue 3 + Vuetify 3 + Vite 前端
+├── deploy/helm/crabscheduler/  # Kubernetes 部署 chart（server Deployment + agent StatefulSet）
 ├── docker/                     # Agent 增强镜像（Java / Python）
 ├── docs/                       # architecture / runtime / api 参考文档
 ├── cs-server.toml.example     # 服务端配置模板
@@ -42,6 +43,7 @@ make clippy      # clippy -D warnings
 make fmt         # rustfmt
 make build       # 构建 Rust 与前端
 make web-build   # 只构建前端
+make helm-lint   # 校验 Helm chart（lint + 渲染）
 make run         # 启动 cs-server
 make agent       # 启动 cs-agent
 make web-dev     # 前端开发服务器（代理 /api 到 8080）
@@ -69,6 +71,8 @@ make web-dev     # 前端开发服务器（代理 /api 到 8080）
 - 同步要求：新增或修改 API 后，同步更新 OpenAPI 定义、`web/src/api/` 和
   [`docs/api.md`](docs/api.md)；运行时行为变化时更新 [`docs/runtime.md`](docs/runtime.md)
   和对应 `*.toml.example`；用户可见行为变化时更新 `README.md` 与 `README.en.md`。
+  新增配置键时同步 `deploy/helm/crabscheduler`（两份 TOML 由 chart 渲染）与
+  [`docs/kubernetes.md`](docs/kubernetes.md)。
 - `.dockerignore` 采用白名单（首行 `**`），新增进入构建上下文的文件/目录时必须补
   `!path` 规则，否则 `docker build` 报 `not found`。
 
@@ -91,3 +95,5 @@ make clippy
 make test
 make web-build
 ```
+
+改动 `deploy/helm` 时另需 `make helm-lint`（本机需安装 Helm 3）。
