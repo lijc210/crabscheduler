@@ -25,6 +25,8 @@ pub(super) struct WebhookInput {
     url: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default = "crate::webhooks::default_enabled")]
+    enabled: bool,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -41,6 +43,7 @@ pub(super) struct WebhookSettingsEntry {
     url: String,
     headers: BTreeMap<String, String>,
     in_use: bool,
+    enabled: bool,
 }
 
 impl WebhookSettingsEntry {
@@ -51,6 +54,7 @@ impl WebhookSettingsEntry {
             url: hook.url,
             headers: hook.headers,
             in_use,
+            enabled: hook.enabled,
         }
     }
 }
@@ -225,6 +229,7 @@ pub(super) async fn save(
             name,
             url,
             headers,
+            enabled: entry.enabled,
         });
     }
     let mut tx = state

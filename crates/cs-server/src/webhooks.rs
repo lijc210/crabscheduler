@@ -21,6 +21,14 @@ pub(crate) struct Webhook {
     pub url: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Paused destinations keep their queued deliveries but send nothing.
+    /// Absent on older records means enabled.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+pub(crate) fn default_enabled() -> bool {
+    true
 }
 
 pub(crate) async fn list(store: &Store) -> anyhow::Result<Vec<Webhook>> {
@@ -181,23 +189,47 @@ where
     let Some((id, hook_id, raw, attempts)) = item else {
         return Ok(false);
     };
-    let result = async {
+    let hook = async {
         let catalog = list(primary).await?;
         let webhook_id = Uuid::parse_str(&hook_id)?;
-        let Some(hook) = catalog.into_iter().find(|hook| hook.id == webhook_id) else {
-            return Ok(()); // Deleting a destination also stops its pending deliveries.
-        };
-        let mut payload: serde_json::Value = serde_json::from_str(&raw)?;
-        payload["workspaceId"] = workspace.into();
-        payload["eventId"] = format!(
-            "{}:{}",
-            payload["runId"].as_str().unwrap_or_default(),
-            payload["event"].as_str().unwrap_or_default()
-        )
-        .into();
-        send(hook.url, hook.headers, payload).await
+        Ok(catalog.into_iter().find(|hook| hook.id == webhook_id))
     }
     .await;
+    let result = match hook {
+        // A paused destination holds its queued deliveries: the retry budget
+        // is untouched and the item backs off, so re-enabling delivers the
+        // original payload instead of dropping it.
+        Ok(Some(hook)) if !hook.enabled => {
+            tracing::info!(%workspace, webhook = %hook_id, delivery = id, "webhook paused; delivery held");
+            sqlx::query(
+                "UPDATE webhook_outbox SET attempts = attempts - 1,
+                    available_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+60 seconds')
+                 WHERE id = ? AND attempts = ?",
+            )
+            .bind(id)
+            .bind(attempts)
+            .execute(pool)
+            .await?;
+            return Ok(false);
+        }
+        Ok(Some(hook)) => {
+            async move {
+                let mut payload: serde_json::Value = serde_json::from_str(&raw)?;
+                payload["workspaceId"] = workspace.into();
+                payload["eventId"] = format!(
+                    "{}:{}",
+                    payload["runId"].as_str().unwrap_or_default(),
+                    payload["event"].as_str().unwrap_or_default()
+                )
+                .into();
+                send(hook.url, hook.headers, payload).await
+            }
+            .await
+        }
+        // Deleting a destination also stops its pending deliveries.
+        Ok(None) => Ok(()),
+        Err(err) => Err(err),
+    };
     if let Err(err) = &result {
         tracing::warn!(%workspace, %hook_id, delivery = id, attempts, %err, "webhook delivery failed");
     }
@@ -231,6 +263,7 @@ mod tests {
                 ("Authorization".into(), "Bearer webhook-token".into()),
                 ("X-Receiver-Key".into(), "receiver-secret".into()),
             ]),
+            enabled: true,
         };
         sqlx::query("UPDATE runtime_settings SET webhooks = ? WHERE id = 1")
             .bind(serde_json::to_string(&[&hook]).unwrap())
@@ -272,6 +305,84 @@ mod tests {
                 .unwrap()
         );
         assert!(!deliver_next(&scoped, &primary, "ops", fail).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn paused_destinations_hold_deliveries_until_re_enabled() {
+        let primary = Store::connect("sqlite::memory:").await.unwrap();
+        let scoped = Store::connect("sqlite::memory:").await.unwrap();
+        let hook = Webhook {
+            id: Uuid::new_v4(),
+            name: "Alerts".into(),
+            url: "https://example.com/hook".into(),
+            headers: BTreeMap::new(),
+            enabled: false,
+        };
+        sqlx::query("UPDATE runtime_settings SET webhooks = ? WHERE id = 1")
+            .bind(serde_json::to_string(&[&hook]).unwrap())
+            .execute(&primary.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO webhook_outbox (webhook_id, payload, available_at) VALUES (?, ?, '2000-01-01T00:00:00.000Z')")
+            .bind(hook.id.to_string())
+            .bind(r#"{"runId":"run-1","event":"failed"}"#)
+            .execute(&scoped.pool)
+            .await
+            .unwrap();
+
+        // While paused, nothing is sent and the item keeps its retry budget.
+        assert!(!deliver_next(&scoped, &primary, "ops", |_, _, _| async {
+            panic!("paused destinations must not receive deliveries");
+        })
+        .await
+        .unwrap());
+        let (attempts, available): (i64, String) = sqlx::query_as(
+            "SELECT attempts, available_at FROM webhook_outbox WHERE webhook_id = ?",
+        )
+        .bind(hook.id.to_string())
+        .fetch_one(&scoped.pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 0);
+        assert!(available.as_str() > "2000-01-01T00:00:00.000Z");
+
+        // Re-enabling resumes the held delivery with its original payload.
+        sqlx::query("UPDATE runtime_settings SET webhooks = ? WHERE id = 1")
+            .bind(
+                serde_json::to_string(&[Webhook {
+                    enabled: true,
+                    ..hook.clone()
+                }])
+                .unwrap(),
+            )
+            .execute(&primary.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE webhook_outbox SET available_at = '2000-01-01T00:00:00.000Z'")
+            .execute(&scoped.pool)
+            .await
+            .unwrap();
+        assert!(
+            deliver_next(&scoped, &primary, "ops", |_, _, _| async { Ok(()) })
+                .await
+                .unwrap()
+        );
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM webhook_outbox WHERE webhook_id = ?")
+                .bind(hook.id.to_string())
+                .fetch_one(&scoped.pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn legacy_records_without_the_enabled_field_stay_enabled() {
+        let hook: Webhook = serde_json::from_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000001","name":"legacy","url":"https://example.com/hook"}"#,
+        )
+        .unwrap();
+        assert!(hook.enabled);
     }
 
     #[test]

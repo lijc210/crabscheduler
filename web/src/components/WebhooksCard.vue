@@ -9,7 +9,7 @@
       <div class="d-flex align-center mb-3">
         <v-tabs v-model="activeTab" color="primary" show-arrows class="webhook-tabs flex-grow-1">
           <v-tab v-for="(row, index) in rows" :key="row.key" :value="row.key">
-            {{ row.name.trim() || `新 Webhook ${index + 1}` }}
+            {{ (row.name.trim() || `新 Webhook ${index + 1}`) + (row.enabled ? '' : '（已暂停）') }}
           </v-tab>
         </v-tabs>
         <v-btn icon="mdi-plus" variant="tonal" class="ml-2" aria-label="添加 Webhook" title="添加 Webhook"
@@ -28,6 +28,8 @@
             </div>
             <div class="d-flex flex-wrap align-center ga-1">
               <v-btn color="error" variant="text" :disabled="saving || row.inUse" @click="remove(index)">移除此 Webhook</v-btn>
+              <v-switch v-model="row.enabled" color="primary" density="compact" hide-details
+                :label="row.enabled ? '通知已启用' : '通知已暂停'" class="ml-2" :disabled="saving" />
               <v-btn variant="text" prepend-icon="mdi-send-outline" :disabled="saving || !row.url.trim()"
                 :loading="testingKey === row.key" @click="testSend(row)">测试发送</v-btn>
             </div>
@@ -35,7 +37,7 @@
               正被任务、工作流或默认通知使用，先解除引用后才能移除。
             </div>
             <div class="text-caption text-medium-emphasis">
-              测试发送用当前填写的地址和请求头直接发一条 test 事件，不必先保存。
+              测试发送用当前填写的地址和请求头直接发一条 test 事件，不必先保存。暂停期间不发送任何通知，已排队的事件会在恢复后继续投递。
             </div>
           </div>
         </v-window-item>
@@ -93,6 +95,7 @@ interface WebhookDraft {
   name: string
   url: string
   headers: string
+  enabled: boolean
   inUse: boolean
 }
 
@@ -146,13 +149,19 @@ function parseHeaders(raw: string): Record<string, string> {
 
 const input = computed<WebhookInput[] | null>(() => {
   try {
-    return rows.value.map(({ id, name, url, headers }) => ({ id, name, url, headers: parseHeaders(headers) }))
+    return rows.value.map(({ id, name, url, headers, enabled }) => ({
+      id,
+      name,
+      url,
+      enabled,
+      headers: parseHeaders(headers),
+    }))
   } catch {
     return null
   }
 })
 const hooksDirty = computed(() => input.value === null || JSON.stringify(input.value) !== JSON.stringify(
-  (original.value ?? []).map(({ id, name, url, headers }) => ({ id, name, url, headers })),
+  (original.value ?? []).map(({ id, name, url, headers, enabled }) => ({ id, name, url, enabled, headers })),
 ))
 const dirty = computed(() => hooksDirty.value)
 
@@ -193,7 +202,7 @@ function openDefaultsDialog() {
 
 function add() {
   const key = nextKey++
-  rows.value.push({ key, name: '', url: '', headers: '{}', inUse: false })
+  rows.value.push({ key, name: '', url: '', headers: '{}', enabled: true, inUse: false })
   activeTab.value = key
 }
 

@@ -51,6 +51,7 @@ export interface WebhookOption {
 export interface Webhook extends WebhookOption {
   url: string
   headers: Record<string, string>
+  enabled: boolean
 }
 
 export interface Job {
