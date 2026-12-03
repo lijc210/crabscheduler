@@ -88,34 +88,6 @@ Images use `latest` by default. Pin the server and agent versions with `CS_SERVE
 CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 ```
 
-These are Compose interpolation variables and are not read from `cs-server.toml` /
-`cs-agent.toml`. The two TOML files are the only source of application config; the image
-entrypoints pass `--config /app/cs-server.toml` and `--config /app/cs-agent.toml` respectively, so
-Compose needs no `command` and sets no overriding environment variables. In the
-containers keep `bind = "0.0.0.0:8080"` in `cs-server.toml`, and set `server_url =
-"http://crabscheduler-server:8080"` plus `data_dir = "/app/agent-data"` in `cs-agent.toml`.
-Relative paths resolve under the container workdir `/app` to the mounted volumes.
-
-The console only binds to the host loopback address by default. For remote access, terminate HTTPS in
-a reverse proxy, preserve the browser's `Host` header, and set `cookie_secure = true` in
-`cs-server.toml`. With `env = "production"` this must be `true` or the server refuses to start and
-logs the reason and the fix; for local plain-HTTP use only, switch to `env = "dev"` (no console
-login), where the setting is not required.
-
-Container deployments use `env = "production"` in `cs-server.toml` (the default) and do not read
-the `ENV` variable. Setting it to `dev` disables console login and no longer requires a loopback
-listener, but only `localhost` or literal IP `Host` headers are accepted (domain names are rejected
-to block DNS rebinding); bound off loopback, anyone who can reach the port has admin rights. In the
-split deployment the agent reaches the server over
-plain HTTP by default, while script release sync trusts HTTPS, loopback addresses and the host name
-`crabscheduler-server` (the Compose service name) out of the box; any other host must be listed in
-`allow_plaintext_release_hosts` in `cs-agent.toml` as a JSON array such as
-`["host.docker.internal"]` to accept that plaintext link, or put a TLS reverse proxy in front of
-the server. An untrusted agent still registers, heartbeats and reports results for runs it already
-has, but it will not sync published releases and the server stops leasing new jobs to it; the Agents
-page shows "release sync disabled / dispatch paused" with troubleshooting hints instead of leaving
-the node at "not ready". Restoring trust resumes dispatch without another agent restart.
-
 ### Standalone binary packages
 
 Each GitHub Release includes packages for macOS (Intel / Apple silicon), Linux (x86_64 / ARM64), and
@@ -171,10 +143,7 @@ paths, so Vue Router history mode works as-is.
 
 `cs-server` reads `cs-server.toml` from the working directory and `cs-agent` reads `cs-agent.toml`
 (the templates are `*.toml.example`; copy one and drop the suffix). Use `--config <path>` to point at
-another file. Precedence is **command-line flags, then the TOML file, then built-in defaults**. No
-configuration key reads an environment variable, including `ENV`, `RUST_LOG` and the former `CS_*`
-names; the tracing filter comes only from `log` in the file or `--log`. systemd units and containers
-should edit the file or pass explicit flags instead.
+another file. Precedence is **command-line flags, then the TOML file, then built-in defaults**.
 
 ```toml
 # cs-server.toml
@@ -200,19 +169,19 @@ log = "info"
 
 **`cs-server.toml`**
 
-| TOML key         | Default               | Description                                                      |
-| ---------------- | --------------------- | ---------------------------------------------------------------- |
-| `bind`           | `127.0.0.1:8080`      | HTTP listen address                                              |
-| `agent_token`    | —                     | Required; random token matching `token` in `cs-agent.toml`       |
-| `admin_username` | —                     | Built-in admin user name                                         |
-| `admin_password` | —                     | Built-in admin password; required when `env = "production"`      |
-| `cookie_secure`  | `false`               | Must be `true` in production or startup is refused                |
-| `env`            | `production`          | Runtime environment: `production` or `dev`; `dev` disables login |
-| `log`            | `info`                | tracing filter; `RUST_LOG` has no effect                         |
-| `web_dir`        | `web/dist`            | Built frontend assets                                            |
-| `[workspaces]`   | `default = "scripts"` | Workspace ID → script directory; `--workspaces` takes JSON       |
-| `data_dir`       | `data`                | Data root: database, published files, backups                    |
-| `backup_dir`     | `data/backups`        | YAML configuration backup directory                              |
+| TOML key         | Default                      | Description                                                        |
+| ---------------- | ---------------------------- | ------------------------------------------------------------------ |
+| `bind`           | `127.0.0.1:8080`             | HTTP listen address                                                |
+| `agent_token`    | —                            | Required; random token matching `token` in `cs-agent.toml`         |
+| `admin_username` | —                            | Built-in admin user name                                           |
+| `admin_password` | —                            | Built-in admin password; required when `env = "production"`        |
+| `cookie_secure`  | `false`                      | Must be `true` in production or startup is refused                 |
+| `env`            | `production`                 | Runtime environment: `production` or `dev`; `dev` disables login   |
+| `log`            | `info`                       | tracing filter; `RUST_LOG` has no effect                           |
+| `web_dir`        | `web/dist`                   | Built frontend assets                                              |
+| `[workspaces]`   | `default = "scripts"`        | Workspace ID → script directory; `--workspaces` takes JSON         |
+| `data_dir`       | `/data/crabscheduler-server` | Data root: database, published files, backups                      |
+| `backup_dir`     | `backups` under `data_dir`   | YAML configuration backup directory; follows `data_dir` unless set |
 
 **`cs-agent.toml`**
 
@@ -220,7 +189,7 @@ log = "info"
 | ------------------------------- | --------------------------- | ------------------------------------------------------------------------ |
 | `server_url`                    | `http://127.0.0.1:8080`     | Control plane URL                                                        |
 | `token`                         | `dev-agent-token-change-me` | Replace with the same random token as `agent_token` in `cs-server.toml`  |
-| `data_dir`                      | `data/agent`                | Agent data root; script release cache lives here                         |
+| `data_dir`                      | `/data/crabscheduler-agent` | Agent data root; script release cache lives here                         |
 | `name`                          | hostname                    | Agent name, and its identity: the same name is the same node             |
 | `capacity`                      | `8`                         | Startup concurrency capacity (1–256)                                     |
 | `log`                           | `info`                      | tracing filter; `RUST_LOG` has no effect                                 |

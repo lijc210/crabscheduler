@@ -36,12 +36,15 @@ log = "info"
 web_dir = "web/dist"
 
 # 服务端数据根目录，发布脚本存放在其 script-releases 子目录；请与脚本目录分开。
+# 内置默认即此值；裸机部署请提前创建该目录并授权运行用户写入。
 # Server data root; published scripts live in its script-releases subdirectory.
-# Keep it outside the script directories.
-data_dir = "data"
+# Keep it outside the script directories. This matches the built-in default;
+# on bare metal, create the directory and grant the runtime user write access.
+data_dir = "/data/crabscheduler-server"
 
-# 自动与手动 YAML 配置备份目录。 / Automatic and manual YAML backup directory.
-backup_dir = "data/backups"
+# 自动与手动 YAML 配置备份目录，默认位于 data_dir 下的 backups 子目录。
+# Automatic and manual YAML backup directory; defaults to `backups` under data_dir.
+backup_dir = "/data/crabscheduler-server/backups"
 
 # 运行环境，取值 production 或 dev。dev 免控制台登录，仅限本机开发，不可通过代理或
 # 隧道对外暴露；默认为 production。

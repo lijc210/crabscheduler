@@ -101,7 +101,7 @@ impl Config {
             data_dir: args
                 .data_dir
                 .or(file.data_dir)
-                .unwrap_or_else(|| PathBuf::from("data/agent")),
+                .unwrap_or_else(|| PathBuf::from("/data/crabscheduler-agent")),
             token: args
                 .token
                 .or(file.token)
@@ -308,6 +308,13 @@ mod tests {
     #[test]
     fn rejects_non_json_label_format() {
         assert!(parse_labels("env=dev,zone=local").is_err());
+    }
+
+    #[test]
+    fn data_dir_defaults_to_the_dedicated_data_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = resolve(argv(dir.path(), "token = \"t\"\n")).unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("/data/crabscheduler-agent"));
     }
 
     #[test]

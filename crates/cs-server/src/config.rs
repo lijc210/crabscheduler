@@ -151,7 +151,7 @@ impl Config {
             );
         }
 
-        Ok(Self {
+        let mut config = Self {
             bind: args
                 .bind
                 .or(file.bind)
@@ -165,17 +165,21 @@ impl Config {
             data_dir: args
                 .data_dir
                 .or(file.data_dir)
-                .unwrap_or_else(|| PathBuf::from("data")),
-            backup_dir: args
-                .backup_dir
-                .or(file.backup_dir)
-                .unwrap_or_else(|| PathBuf::from("data/backups")),
+                .unwrap_or_else(|| PathBuf::from("/data/crabscheduler-server")),
+            // backup_dir 跟随 data_dir（除非显式指定），自定义数据目录时备份不会落到无关位置。
+            // backup_dir follows data_dir unless set explicitly, so a custom data
+            // directory never leaves its backups in an unrelated location.
+            backup_dir: args.backup_dir.or(file.backup_dir).unwrap_or_default(),
             log: args.log.or(file.log).unwrap_or_else(|| "info".into()),
             admin_username: args.admin_username.or(file.admin_username),
             admin_password: args.admin_password.or(file.admin_password),
             cookie_secure,
             env,
-        })
+        };
+        if config.backup_dir.as_os_str().is_empty() {
+            config.backup_dir = config.data_dir.join("backups");
+        }
+        Ok(config)
     }
 
     /// SQLite connection string for the primary database under the data directory.
@@ -455,6 +459,21 @@ ops = "/srv/ops"
         assert_eq!(
             config.scripts_dir,
             PathBuf::from(r#"{"default":"scripts"}"#)
+        );
+    }
+
+    #[test]
+    fn data_dirs_default_to_the_dedicated_data_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = resolve(argv(
+            dir.path(),
+            "agent_token = \"t\"\ncookie_secure = true\n",
+        ))
+        .unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("/data/crabscheduler-server"));
+        assert_eq!(
+            config.backup_dir,
+            PathBuf::from("/data/crabscheduler-server/backups")
         );
     }
 

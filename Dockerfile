@@ -20,7 +20,7 @@ RUN apt-get update \
 WORKDIR /app
 
 FROM runtime AS agent
-RUN install -d -o crabscheduler -g crabscheduler /app/agent-data
+RUN install -d -o crabscheduler -g crabscheduler /data/crabscheduler-agent
 COPY --from=rust-build /src/target/release/crabscheduler-agent /usr/local/bin/crabscheduler-agent
 USER crabscheduler
 ENTRYPOINT ["crabscheduler-agent", "--config", "/app/cs-agent.toml"]
@@ -29,7 +29,7 @@ FROM runtime AS server
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/* \
-    && install -d -o crabscheduler -g crabscheduler /app/data /app/scripts
+    && install -d -o crabscheduler -g crabscheduler /data/crabscheduler-server /app/scripts
 COPY --from=rust-build /src/target/release/crabscheduler-server /usr/local/bin/crabscheduler-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
 USER crabscheduler

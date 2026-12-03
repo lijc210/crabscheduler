@@ -10,7 +10,7 @@ COPY --from=agent-base /usr/local/bin/crabscheduler-agent /usr/local/bin/crabsch
 
 RUN groupadd --gid 10001 crabscheduler \
     && useradd --uid 10001 --gid crabscheduler --create-home --home-dir /home/crabscheduler crabscheduler \
-    && install -d --owner=crabscheduler --group=crabscheduler /app /app/agent-data
+    && install -d --owner=crabscheduler --group=crabscheduler /app /data/crabscheduler-agent
 
 WORKDIR /app
 
@@ -22,10 +22,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --no-dev
 
 ENV PATH="/app/.venv/bin:${PATH}" \
-    UV_CACHE_DIR=/app/agent-data/uv-cache \
+    UV_CACHE_DIR=/data/crabscheduler-agent/uv-cache \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-VOLUME ["/app/agent-data"]
+VOLUME ["/data/crabscheduler-agent"]
 USER crabscheduler
 ENTRYPOINT ["crabscheduler-agent", "--config", "/app/cs-agent.toml"]

@@ -14,8 +14,8 @@ Java / Python 的脚本任务。镜像本身不编译 Rust：`crabscheduler-agen
 | `agent-with-java/`   | `eclipse-temurin:11-jdk-noble` | JDK 11             | 运行或编译 Java，含发布 JAR |
 | `agent-with-python/` | `python:3.12-slim-trixie`      | Python 3.12 + `uv` | 运行 Python 任务            |
 
-两个镜像都以 `/app/agent-data` 作为 Agent 数据目录（请在 `cs-agent.toml` 中设置
-`data_dir = "/app/agent-data"`），并声明了对应的卷；运行时用户为 `crabscheduler`
+两个镜像都以 `/data/crabscheduler-agent` 作为 Agent 数据目录（内置默认即此值，无需
+在 `cs-agent.toml` 中额外设置），并声明了对应的卷；运行时用户为 `crabscheduler`
 （uid/gid 10001），入口统一为 `crabscheduler-agent`。
 
 ## 构建
@@ -99,13 +99,14 @@ Server，以及与 Server 相同的 `token`（写在挂载的 `cs-agent.toml` �
 ```bash
 docker run -d --name crabscheduler-agent-python \
   -v "$PWD/cs-agent.toml:/app/cs-agent.toml:ro" \
-  -v crabscheduler-agent-data:/app/agent-data \
+  -v crabscheduler-agent-data:/data/crabscheduler-agent \
   crabscheduler-agent-python:latest
 ```
 
 镜像入口已固定 `--config /app/cs-agent.toml`，挂载的文件必须放在该路径，不要在镜像名后重复
 传 `--config`。`cs-agent.toml` 提供令牌、节点名、并发容量、标签、`server_url` 和 `data_dir`；
-容器内请把 `server_url` 改成可达的 Server 地址、`data_dir` 改成 `/app/agent-data`。程序不读取
+容器内请把 `server_url` 改成可达的 Server 地址（`data_dir` 默认值即挂载点
+`/data/crabscheduler-agent`，无需额外设置）。程序不读取
 `CS_*`、`ENV` 或 `RUST_LOG` 等环境变量，所以 `-e` 不会覆盖 TOML；完整配置项见根目录
 `cs-agent.toml.example`。
 

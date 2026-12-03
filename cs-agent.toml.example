@@ -16,10 +16,11 @@ server_url = "http://127.0.0.1:8080"
 token = "dev-agent-token-change-me"
 
 # Agent 数据根目录，发布脚本缓存存放在其下的 script-releases 子目录；
-# 每个 Agent 使用独立目录。Compose 部署请改成 /app/agent-data。
+# 每个 Agent 使用独立目录。内置默认即此值；裸机部署请提前创建该目录并授权运行用户写入。
 # Agent data root; the release cache lives in its script-releases subdirectory.
-# Use a private directory per agent; under Compose use /app/agent-data.
-data_dir = "data/agent"
+# Use a private directory per agent. This matches the built-in default; on bare
+# metal, create the directory and grant the runtime user write access.
+data_dir = "/data/crabscheduler-agent"
 
 # 节点名称；省略时使用主机名。 / Agent name; defaults to the hostname.
 name = "agent-local"

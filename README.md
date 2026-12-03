@@ -66,8 +66,9 @@ cp cs-agent.toml.example cs-agent.toml
 唯一来源；镜像入口已固定 `--config /app/cs-server.toml` / `--config /app/cs-agent.toml`，
 Compose 不再传 `command`，也不设置环境变量覆盖。
 容器内请把 `cs-server.toml` 的 `bind` 保持为 `0.0.0.0:8080`，并把 `cs-agent.toml` 的
-`server_url` 设为 `http://crabscheduler-server:8080`、`data_dir` 设为 `/app/agent-data`；相对路径
-在容器工作目录 `/app` 下即对应挂载的卷。然后运行：
+`server_url` 设为 `http://crabscheduler-server:8080`；数据目录默认值
+`/data/crabscheduler-server` / `/data/crabscheduler-agent` 与 Compose 卷挂载一致，无需改动。
+相对路径以容器工作目录 `/app` 为准。然后运行：
 
 ```bash
 docker compose up -d --build
@@ -86,21 +87,6 @@ CS_HOST_PORT=18080 docker compose up -d
 ```bash
 CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 ```
-
-这两个变量是 Compose 插值，不会从 `cs-server.toml` / `cs-agent.toml` 读取。
-
-控制台默认只绑定宿主机回环地址。远程访问请使用 HTTPS 反向代理，保留浏览器访问的
-`Host`，并在 `cs-server.toml` 中设置 `cookie_secure = true`。`env = "production"` 时该值必须为
-`true`，否则服务拒绝启动并打印原因与解决方案；仅本机明文 HTTP 体验可改用 `env = "dev"`
-（免控制台登录），此时不需要该设置。
-
-容器部署使用 `cs-server.toml` 的 `env = "production"`（默认），不读取 `ENV` 环境变量。设为
-`dev` 会关闭控制台登录，且不要求监听回环地址，但只接受 `localhost` 或 IP 地址形式的 `Host`
-（拒绝域名，以防 DNS rebinding）；绑定到非回环地址时能访问该端口的任何人都拥有管理员权限。
-分体部署中 Agent 默认通过明文 HTTP 连接 Server，而脚本版本同步默认信任 HTTPS、回环
-地址和主机名 `crabscheduler-server`（Compose 里的服务名）；其余主机需要写进
-`cs-agent.toml` 的 `allow_plaintext_release_hosts`（JSON 数组，如 `["host.docker.internal"]`），
-显式接受这段明文链路，或在 Server 前配置 TLS 反向代理。未授信时该 Agent 仍能注册、心跳和回传已有任务结果，但不会同步已发布版本，也不会被派发新任务；「执行节点」页会明确标出「未启用版本同步 / 暂停派发」及排查提示，不会只显示「待拉取」。修正配置并重启 Agent、恢复版本上报后即自动重新接收任务。
 
 ### 独立二进制包
 
@@ -152,9 +138,7 @@ Vue Router 的 history 模式可直接工作。
 
 `cs-server` 读取工作目录下的 `cs-server.toml`，`cs-agent` 读取 `cs-agent.toml`（模板为
 `*.toml.example`，复制后去掉后缀即可）。也可用 `--config <路径>` 指定其他文件。取值优先级为
-**命令行参数 > TOML 文件 > 内置默认值**。所有配置项都不读环境变量，包括 `ENV`、`RUST_LOG`
-和原来的 `CS_*`；日志过滤级别只取 TOML 的 `log` 或 `--log`。这样文件里的值不会被宿主机或
-容器环境悄悄覆盖。 systemd 单元和容器请直接改 TOML 或在启动命令里显式传参。
+**命令行参数 > TOML 文件 > 内置默认值**。
 
 ```toml
 # cs-server.toml
@@ -191,8 +175,8 @@ log = "info"
 | `log` | `info` | tracing 过滤规则；`RUST_LOG` 不再生效 |
 | `web_dir` | `web/dist` | 前端构建产物目录 |
 | `[workspaces]` | `default = "scripts"` | 工作空间 ID → 脚本目录；`--workspaces` 传 JSON 对象 |
-| `data_dir` | `data` | 数据目录：数据库、发布文件、备份 |
-| `backup_dir` | `data/backups` | YAML 配置备份目录 |
+| `data_dir` | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份 |
+| `backup_dir` | `data_dir` 下的 `backups` | YAML 配置备份目录；默认跟随 `data_dir`，可用该键单独指定 |
 
 **`cs-agent.toml`**
 
@@ -200,7 +184,7 @@ log = "info"
 | --- | --- | --- |
 | `server_url` | `http://127.0.0.1:8080` | 控制平面地址 |
 | `token` | `dev-agent-token-change-me` | 务必改为与 `cs-server.toml` 的 `agent_token` 相同的随机令牌 |
-| `data_dir` | `data/agent` | Agent 数据目录，发布脚本缓存存放于此 |
+| `data_dir` | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此 |
 | `name` | 主机名 | 节点名称，也是节点身份（同名即同一节点） |
 | `capacity` | `8` | 启动并发容量（1–256） |
 | `log` | `info` | tracing 过滤规则；`RUST_LOG` 不再生效 |

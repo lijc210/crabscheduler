@@ -14,9 +14,9 @@
 #
 #   容器内请按这些值填写 TOML / Set these values in the mounted TOML files:
 #   cs-server.toml: bind = "0.0.0.0:8080", web_dir = "/app/web/dist",
-#                   data_dir = "/app/data", [workspaces] default = "/app/scripts"
+#                   data_dir = "/data/crabscheduler-server", [workspaces] default = "/app/scripts"
 #   cs-agent.toml:  server_url = "http://crabscheduler-server:8080" (或 TLS 反代地址),
-#                   data_dir = "/app/agent-data", name = "crabscheduler-agent"
+#                   data_dir = "/data/crabscheduler-agent", name = "crabscheduler-agent"
 #
 # 说明 / Note:
 #   脚本版本同步只允许 HTTPS 或回环地址的明文 HTTP。这里默认通过容器名走明文
@@ -29,6 +29,17 @@
 # 镜像版本 / Image versions:
 #   默认使用 latest，可用 CS_SERVER_TAG / CS_AGENT_TAG 固定版本：
 #   CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
+#
+# 数据卷 / Data volumes:
+#   数据目录默认挂载在 /data/crabscheduler-server、/data/crabscheduler-agent，
+#   镜像内已预置为运行用户（uid 10001）属主，新创建的卷可直接写入。
+#   若卷是用旧版镜像创建的（属主为 root），需重建：docker compose down &&
+#   docker volume rm crabscheduler-server-data crabscheduler-agent-data（仅缓存与
+#   数据库所在卷，重建前请自行备份）。
+#   The data directories mount at /data/crabscheduler-server and
+#   /data/crabscheduler-agent, pre-created in the image with the runtime user
+#   (uid 10001) as owner, so freshly created volumes are writable. Volumes
+#   created by older images may be root-owned; recreate them (back up first).
 services:
   crabscheduler-server:
     image: ghcr.io/lijc210/crabscheduler-server:${CS_SERVER_TAG:-latest}
@@ -41,7 +52,7 @@ services:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
     volumes:
       - ./cs-server.toml:/app/cs-server.toml:ro
-      - crabscheduler-server-data:/app/data
+      - crabscheduler-server-data:/data/crabscheduler-server
       - crabscheduler-scripts:/app/scripts
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/api/v1/health"]
@@ -60,7 +71,7 @@ services:
     restart: unless-stopped
     volumes:
       - ./cs-agent.toml:/app/cs-agent.toml:ro
-      - crabscheduler-agent-data:/app/agent-data
+      - crabscheduler-agent-data:/data/crabscheduler-agent
 
 volumes:
   crabscheduler-server-data:
