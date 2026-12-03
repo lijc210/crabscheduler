@@ -830,7 +830,6 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
                 accepts_tasks: false,
                 capacity: 1,
                 reports_runs: false,
-                ready_releases: &[],
                 supports_execution_options: false,
             },
         )

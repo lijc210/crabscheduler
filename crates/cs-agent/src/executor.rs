@@ -40,7 +40,10 @@ pub async fn execute(
                 agent_id,
                 task,
                 started,
-                "required script version is not installed".to_owned(),
+                format!(
+                    "script version {} is not installed (or not synced) on this node",
+                    script.commit
+                ),
             );
         };
         Some((root, &script.path))

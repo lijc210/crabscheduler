@@ -97,11 +97,11 @@
               size="x-small" variant="tonal" label>
               {{ agent.status === 'online' ? '在线' : '离线' }}
             </v-chip>
-            <v-chip :color="agent.scriptRelease?.status === 'unsupported' ? 'warning' : (agent.acceptsTasks ? 'info' : 'warning')"
-              :prepend-icon="agent.scriptRelease?.status === 'unsupported' || !agent.acceptsTasks ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
+            <v-chip :color="agent.acceptsTasks ? 'info' : 'warning'"
+              :prepend-icon="agent.acceptsTasks ? 'mdi-play-circle-outline' : 'mdi-pause-circle-outline'"
               size="x-small" variant="tonal" label
-              :title="agent.scriptRelease?.status === 'unsupported' ? '版本同步未启用，服务端不会向该节点派发新任务；恢复同步后自动继续' : '管理员设置的节点接收任务开关'">
-              {{ agent.scriptRelease?.status === 'unsupported' ? '暂停派发' : (agent.acceptsTasks ? '接收任务' : '停止接收') }}
+              :title="'管理员设置的节点接收任务开关'">
+              {{ agent.acceptsTasks ? '接收任务' : '停止接收' }}
             </v-chip>
           </div>
         </td>
@@ -187,11 +187,11 @@
                 >
                   {{ agent.status === 'online' ? '在线' : '离线' }}
                 </v-chip>
-                <v-chip :color="agent.scriptRelease?.status === 'unsupported' ? 'warning' : (agent.acceptsTasks ? 'info' : 'warning')"
-                  :prepend-icon="agent.scriptRelease?.status === 'unsupported' || !agent.acceptsTasks ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
+                <v-chip :color="agent.acceptsTasks ? 'info' : 'warning'"
+                  :prepend-icon="agent.acceptsTasks ? 'mdi-play-circle-outline' : 'mdi-pause-circle-outline'"
                   size="x-small" variant="tonal" label
-                  :title="agent.scriptRelease?.status === 'unsupported' ? '版本同步未启用，服务端不会向该节点派发新任务；恢复同步后自动继续' : '管理员设置的节点接收任务开关'">
-                  {{ agent.scriptRelease?.status === 'unsupported' ? '暂停派发' : (agent.acceptsTasks ? '接收任务' : '停止接收') }}
+                  :title="'管理员设置的节点接收任务开关'">
+                  {{ agent.acceptsTasks ? '接收任务' : '停止接收' }}
                 </v-chip>
               </div>
             </div>

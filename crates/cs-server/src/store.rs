@@ -56,11 +56,10 @@ pub struct RunFilter {
     pub offset: i64,
 }
 
-pub struct LeaseOptions<'a> {
+pub struct LeaseOptions {
     pub accepts_tasks: bool,
     pub capacity: i64,
     pub reports_runs: bool,
-    pub ready_releases: &'a [String],
     pub supports_execution_options: bool,
 }
 
@@ -1706,7 +1705,6 @@ impl Store {
         agent_labels: &Labels,
         capacity: i64,
         reports_runs: bool,
-        ready_releases: &[String],
         supports_execution_options: bool,
     ) -> CsResult<Vec<TaskAssignment>> {
         self.lease_runs_with_access(
@@ -1716,7 +1714,6 @@ impl Store {
                 accepts_tasks: true,
                 capacity,
                 reports_runs,
-                ready_releases,
                 supports_execution_options,
             },
         )
@@ -1727,7 +1724,7 @@ impl Store {
         &self,
         agent_id: Uuid,
         agent_labels: &Labels,
-        options: LeaseOptions<'_>,
+        options: LeaseOptions,
     ) -> CsResult<Vec<TaskAssignment>> {
         if !options.accepts_tasks || options.capacity <= 0 {
             return Ok(Vec::new());
@@ -1735,7 +1732,6 @@ impl Store {
         let LeaseOptions {
             capacity,
             reports_runs,
-            ready_releases,
             supports_execution_options,
             ..
         } = options;
@@ -1743,13 +1739,16 @@ impl Store {
         let agent_id = agent_id.to_string();
         let agent_labels = labels_to_json(agent_labels)?;
         let eligibility = run_eligibility("r");
+        // Runs are leased regardless of script release readiness: the agent
+        // checks its local release cache right before execution and fails the
+        // run immediately when the version is missing, so failures stay visible
+        // instead of being withheld silently.
         let select_sql = format!(
             "SELECT r.id AS run_id, r.job_id, j.name AS job_name, j.command, j.working_dir, \
               j.timeout_secs, j.labels, j.execution, r.script_path, r.script_commit, j.resident
              FROM job_runs r JOIN jobs j ON j.id = r.job_id
              WHERE r.status = 'queued' AND j.deleted_at IS NULL AND {eligibility}
                AND (j.execution IS NULL OR ?)
-               AND (r.script_commit IS NULL OR r.script_commit IN (SELECT value FROM json_each(?)))
                AND (r.retry_at IS NULL OR r.retry_at <= ?)
              ORDER BY COALESCE(r.retry_at, r.queued_at) ASC
              LIMIT ?",
@@ -1759,7 +1758,6 @@ impl Store {
             .bind(&agent_id)
             .bind(&agent_labels)
             .bind(supports_execution_options)
-            .bind(serde_json::to_string(ready_releases).map_err(CsError::internal)?)
             .bind(to_ts(now))
             .bind(capacity.saturating_mul(8).max(capacity))
             .fetch_all(&self.pool)

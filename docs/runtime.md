@@ -166,7 +166,7 @@ macos/*.log
 
 发布或回滚后，等待中的 Agent 长轮询会被唤醒并发现当前发布版本，在后台自动增量拉取，无需任务入队；离线节点恢复联系时只发现当时的当前发布版本。排队任务锁定的版本不变，缺少时优先拉取。失败按版本退避重试，并随下一次联系上报。
 
-「执行节点」在「本地脚本版本」处显示节点最近校验的版本、首次发布时间和说明，并标注该节点对当前发布版本的同步状态：`ready`（已就绪）、`not_ready`（待拉取）、`failed`（拉取失败）、`unsupported`（未启用版本同步），同时显示该状态的上报时间。服务端按每次联系是否上报 `readyReleases` 记录同步能力，节点因明文 HTTP 主机未授信等原因关闭同步时，不再复用旧状态，页面直接显示「未启用版本同步」并给出排查提示（如检查 Agent 启动日志中的 `script release sync is disabled`、将主机加入 `allow_plaintext_release_hosts` 或改用 HTTPS）；协议版本过旧时提示升级 Agent。未启用版本同步的节点仍上报心跳和已有任务结果，但服务端不再向它派发新任务；恢复版本上报后自动继续派发，页面此时显示「暂停派发」。超过 3 个上报间隔（且不少于 2 分钟）没有新上报时，页面提示状态可能已过期——节点停止上报后旧状态不会自动消失，也不会凭空变成「拉取失败」；`unsupported` 不显示过期提示。新版 Agent 从批量上报响应读取服务端统一的上报间隔，不读取 Agent 侧的 `CS_AGENT_POLL_INTERVAL_MS`。页面刷新间隔可单独选择，默认 30 秒，不影响 Agent 上报。
+「执行节点」在「本地脚本版本」处显示节点最近校验的版本、首次发布时间和说明，并标注该节点对当前发布版本的同步状态：`ready`（已就绪）、`not_ready`（待拉取）、`failed`（拉取失败）、`unsupported`（未启用版本同步），同时显示该状态的上报时间。服务端按每次联系是否上报 `readyReleases` 记录同步能力，节点因明文 HTTP 主机未授信等原因关闭同步时，不再复用旧状态，页面直接显示「未启用版本同步」并给出排查提示（如检查 Agent 启动日志中的 `script release sync is disabled`、将主机加入 `allow_plaintext_release_hosts` 或改用 HTTPS）；协议版本过旧时提示升级 Agent。未启用版本同步的节点仍上报心跳和已有任务结果，也照常接收任务；只有发布版本任务会由节点在执行前检查本地版本缓存，缺失时立即失败并给出明确错误（版本就绪后重试自然恢复）。服务端不扣留任何运行：任务照常派发到所有符合条件的节点，版本未就绪的节点会把对应运行标记为失败（走失败自动重试与回调通知），而不是静默排队。超过 3 个上报间隔（且不少于 2 分钟）没有新上报时，页面提示状态可能已过期——节点停止上报后旧状态不会自动消失，也不会凭空变成「拉取失败」；`unsupported` 不显示过期提示。节点存在未就绪的发布版本（有排队运行依赖它尚未拉取的版本，含「拉取失败」）时，派发响应仍携带 `pendingRelease` 提示节点继续拉取，但不影响任务派发。新版 Agent 从批量上报响应读取服务端统一的上报间隔，不读取 Agent 侧的 `CS_AGENT_POLL_INTERVAL_MS`。页面刷新间隔可单独选择，默认 30 秒，不影响 Agent 上报。
 
 节点列表的「查看日志」展示节点自身进程的运行日志（Agent 的 `tracing` 输出），可按级别过滤、暂停滚动或复制。日志走独立的按需通道，不占用批量上报的载荷：控制台每读取一次该节点的日志，就把订阅续期 15 秒；服务端只在订阅有效时，于批量上报响应里下发 `logStream` 指令，Agent 随即以约 1 秒的间隔通过 `POST /api/v1/agent/logs` 推送未上报的行。面板关闭（停止读取）后订阅到期、指令消失，Agent 立即停止推送——该状态只存在于内存，不写入任何配置，也不影响心跳与任务领取。
 
@@ -196,9 +196,10 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/jobs \
   不再读取。镜像入口固定 `--config /app/<文件>.toml`，Compose 不设 `command:`，也不用启动参数
   覆盖文件里的任何值；挂载路径必须是 `/app/cs-server.toml` / `/app/cs-agent.toml`。
 - 容器内需要写进 TOML 的值：`bind = "0.0.0.0:8080"`、`web_dir = "/app/web/dist"`、
-  `data_dir = "/app/data"`、`[workspaces] default = "/app/scripts"`；Agent 侧
-  `server_url = "http://crabscheduler-server:8080"`、`data_dir = "/app/agent-data"`。
-  示例中的相对路径在容器工作目录 `/app` 下也指向这些位置。
+  `[workspaces] default = "/app/scripts"`；Agent 侧
+  `server_url = "http://crabscheduler-server:8080"`。数据目录默认值
+  `/data/crabscheduler-server` / `/data/crabscheduler-agent` 与 Compose 卷挂载一致，
+  无需再写 `data_dir`。示例中的相对路径在容器工作目录 `/app` 下解析。
 - Compose 的 `${VAR:-default}` 是宿主机侧插值，只读取 shell 和项目根 `.env`，不读取挂载的 TOML。
 - 不要把宿主机的配置导出成环境变量后再执行 compose：程序不会读取，只会让人误以为生效。
 - 宿主机端口用 `CS_HOST_PORT` 调整；容器内监听地址由 `cs-server.toml` 的 `bind` 决定。`env`

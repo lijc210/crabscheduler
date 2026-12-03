@@ -301,7 +301,7 @@ async fn resident_failures_follow_the_retry_policy() {
         .await
         .unwrap()[0];
     store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     store
@@ -319,7 +319,7 @@ async fn resident_failures_follow_the_retry_policy() {
         .unwrap();
     assert!(!store.get_job(job.id).await.unwrap().resident_stopped);
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -350,7 +350,7 @@ async fn resident_failures_follow_the_retry_policy() {
         .await
         .unwrap()[0];
     store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     store
@@ -389,7 +389,7 @@ async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
         .await
         .unwrap()[0];
     let assigned = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     assert_eq!(assigned[0].run_id, run_id);
@@ -424,7 +424,7 @@ async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
         .await
         .unwrap()[0];
     store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     store
@@ -492,7 +492,7 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
     assert_eq!(store.list_jobs(None, None).await.unwrap().len(), 2);
 
     let assigned = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     assert_eq!(assigned.len(), 1);
@@ -518,7 +518,7 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
     assert_eq!(run.steps[0].status, "succeeded");
     assert_eq!(run.steps[1].status, "queued");
     let assigned = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     assert_eq!(assigned.len(), 1);
@@ -600,7 +600,7 @@ async fn workflow_ignores_legacy_targets_and_sends_one_workflow_notification() {
     assert!(internal_job.notification.is_none());
 
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -725,7 +725,7 @@ async fn failed_workflow_step_skips_downstream_steps() {
         .unwrap();
 
     let assigned = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     store
@@ -838,7 +838,7 @@ async fn deleting_a_job_keeps_its_history_but_stops_scheduling() {
     );
     // Leasing must not hand out work for a deleted job either.
     assert!(store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, false)
         .await
         .expect("poll succeeds")
         .is_empty());
@@ -898,7 +898,7 @@ async fn lease_expired_runs_explain_themselves_in_lists() {
     let run = create_run(&store, job.id).await.unwrap().unwrap();
     assert_eq!(
         store
-            .lease_runs(agent_id, &BTreeMap::new(), 1, false, &[], false)
+            .lease_runs(agent_id, &BTreeMap::new(), 1, false, false)
             .await
             .unwrap()
             .len(),
@@ -962,7 +962,7 @@ async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
         create_run(&store, job.id).await.unwrap().unwrap();
     }
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 5, false, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 5, false, false)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 5);
@@ -998,7 +998,7 @@ async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
     create_run(&store, job.id).await.unwrap().unwrap();
     assert_eq!(
         store
-            .lease_runs(agent_id, &BTreeMap::new(), 1, false, &[], false)
+            .lease_runs(agent_id, &BTreeMap::new(), 1, false, false)
             .await
             .unwrap()
             .len(),
@@ -1089,31 +1089,30 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
     assert_eq!(first_run.script_commit.as_deref(), Some(first.as_str()));
     assert_eq!(second_run.script_commit.as_deref(), Some(second.as_str()));
 
-    assert!(store
-        .lease_runs(agent, &labels, 2, false, &[], false)
-        .await
-        .unwrap()
-        .is_empty());
+    // Runs are leased regardless of release readiness — the agent fails them
+    // itself when the version is missing locally — while `pending_release`
+    // still tells the node which version to pull.
     assert_eq!(
         store.pending_release(agent, &labels, &[]).await.unwrap(),
         Some(first.clone())
     );
     let assigned = store
-        .lease_runs(
-            agent,
-            &labels,
-            2,
-            false,
-            std::slice::from_ref(&second),
-            false,
-        )
+        .lease_runs(agent, &labels, 2, false, false)
         .await
         .unwrap();
-    assert_eq!(assigned.len(), 1);
-    assert_eq!(assigned[0].run_id, second_run.id);
+    assert_eq!(assigned.len(), 2);
+    assert_eq!(assigned[0].run_id, first_run.id);
+    assert_eq!(assigned[1].run_id, second_run.id);
     assert_eq!(
         assigned[0].released_script.as_ref().unwrap().path,
         "bin/run.sh"
+    );
+    assert_eq!(
+        store
+            .pending_release(agent, &labels, &[first.clone(), second.clone()])
+            .await
+            .unwrap(),
+        None
     );
     let old = store.release(&first).await.unwrap().unwrap();
     store.publish(&old).await.unwrap();
@@ -1151,7 +1150,7 @@ async fn run_retention_uses_completion_time_and_retries_log_removal_after_restar
         runs.push(create_run(&store, job.id).await.unwrap().unwrap().id);
     }
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 3, false, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 3, false, false)
         .await
         .unwrap();
     let expired = tasks[0].run_id;
@@ -1239,7 +1238,7 @@ async fn job_run_lifecycle() {
         .is_none());
 
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, false)
         .await
         .expect("lease succeeds");
     assert_eq!(tasks.len(), 1);
@@ -1250,7 +1249,7 @@ async fn job_run_lifecycle() {
 
     // While the run is leased, a second poll must not hand it out again.
     assert!(store
-        .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 4, false, false)
         .await
         .expect("poll succeeds")
         .is_empty());
@@ -1362,7 +1361,7 @@ async fn dashboard_summary_applies_range_to_run_metrics_only() {
         .unwrap()
         .expect("first run is queued");
     let tasks = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, false, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, false, false)
         .await
         .unwrap();
     assert_eq!(tasks[0].run_id, completed_run.id);
@@ -1498,7 +1497,7 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
     }
 
     let tasks = store
-        .lease_runs(other, &job.labels, 1, false, &[], false)
+        .lease_runs(other, &job.labels, 1, false, false)
         .await
         .unwrap();
     assert!(tasks.is_empty(), "unselected agents must not claim the job");
@@ -1506,11 +1505,11 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
     // Runs are pinned to their randomly chosen target; only that agent can
     // claim them, and together the two targets own both runs.
     let first_tasks = store
-        .lease_runs(first, &env_labels, 2, false, &[], false)
+        .lease_runs(first, &env_labels, 2, false, false)
         .await
         .unwrap();
     let second_tasks = store
-        .lease_runs(second, &env_labels, 2, false, &[], false)
+        .lease_runs(second, &env_labels, 2, false, false)
         .await
         .unwrap();
     assert_eq!(first_tasks.len() + second_tasks.len(), 2);
@@ -1555,7 +1554,7 @@ async fn ineligible_runs_do_not_block_later_eligible_runs() {
     store.insert_job(&eligible).await.unwrap();
     let run = create_run(&store, eligible.id).await.unwrap().unwrap();
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .lease_runs(agent, &BTreeMap::new(), 1, false, false)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -1596,7 +1595,7 @@ async fn failed_runs_retry_until_attempts_are_exhausted() {
 
     for attempt in 1..=3 {
         let tasks = store
-            .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+            .lease_runs(agent, &BTreeMap::new(), 1, false, false)
             .await
             .unwrap();
         assert_eq!(tasks.len(), 1, "attempt {attempt} should be leaseable");
@@ -1607,7 +1606,7 @@ async fn failed_runs_retry_until_attempts_are_exhausted() {
 
     assert!(
         store
-            .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+            .lease_runs(agent, &BTreeMap::new(), 1, false, false)
             .await
             .unwrap()
             .is_empty(),
@@ -1645,7 +1644,7 @@ async fn delayed_retries_stay_queued_until_their_delay_elapses() {
 
     let first = create_run(&store, job.id).await.unwrap().unwrap();
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .lease_runs(agent, &BTreeMap::new(), 1, false, false)
         .await
         .unwrap();
     assert_eq!(tasks[0].run_id, first.id);
@@ -1664,7 +1663,7 @@ async fn delayed_retries_stay_queued_until_their_delay_elapses() {
     );
     assert!(
         store
-            .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+            .lease_runs(agent, &BTreeMap::new(), 1, false, false)
             .await
             .unwrap()
             .is_empty(),
@@ -1692,7 +1691,7 @@ async fn delayed_retries_stay_queued_until_their_delay_elapses() {
     assert!(retry_at.is_none());
 
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .lease_runs(agent, &BTreeMap::new(), 1, false, false)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -1714,7 +1713,7 @@ async fn expired_leases_retry_when_the_job_allows_it() {
     let agent = register(&store, "expiring-retry").await;
     let first = create_run(&store, job.id).await.unwrap().unwrap();
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .lease_runs(agent, &BTreeMap::new(), 1, false, false)
         .await
         .unwrap();
     assert_eq!(tasks[0].run_id, first.id);
@@ -1737,7 +1736,7 @@ async fn expired_leases_retry_when_the_job_allows_it() {
         .await
         .unwrap());
     let tasks = store
-        .lease_runs(agent, &BTreeMap::new(), 1, false, &[], false)
+        .lease_runs(agent, &BTreeMap::new(), 1, false, false)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -1779,7 +1778,7 @@ async fn workflow_step_retries_keep_the_workflow_running_until_success() {
         .unwrap();
 
     let first = store
-        .lease_runs(agent, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap()
         .remove(0);
@@ -1804,7 +1803,7 @@ async fn workflow_step_retries_keep_the_workflow_running_until_success() {
     );
 
     let second = store
-        .lease_runs(agent, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap()
         .remove(0);
@@ -1953,7 +1952,7 @@ async fn workflow_runs_can_be_deleted_only_after_they_finish() {
     assert!(store.delete_workflow_run(run_id).await.is_err());
 
     let assigned = store
-        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
         .await
         .unwrap();
     assert_eq!(assigned.len(), 1);

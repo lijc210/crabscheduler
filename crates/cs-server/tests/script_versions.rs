@@ -315,6 +315,128 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
 }
 
 #[tokio::test]
+async fn a_node_with_a_pending_release_still_receives_the_run() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("scripts");
+    fs::create_dir(&root).unwrap();
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    let state = application(&store, &root, &base.path().join("blobs")).await;
+    let app = console_app(state.clone()).await;
+
+    // Publish a version containing an executable script.
+    let content = b"echo ok\n";
+    let manifest = cs_core::release::ReleaseManifest {
+        version: cs_core::release::GitVersion {
+            id: "a".repeat(40),
+            summary: "first".into(),
+            author: String::new(),
+            committed_at: chrono::Utc::now(),
+        },
+        files: vec![cs_core::release::ReleaseFile {
+            path: "run.sh".into(),
+            sha256: cs_core::release::sha256(content),
+            size: content.len() as u64,
+            executable: true,
+        }],
+    };
+    let first = state.store.publish(&manifest).await.unwrap();
+
+    let registered = call(
+        &app,
+        "POST",
+        "/agent/register",
+        json!({"name":"node", "hostname":"test", "os":"unix", "arch":"test",
+            "version":"test", "capacity":1}),
+        StatusCode::OK,
+    )
+    .await;
+    let agent = registered["agentId"].clone();
+
+    let job = call(
+        &app,
+        "POST",
+        "/jobs",
+        json!({"name":"release-job", "scriptPath":"run.sh", "agentIds":[agent],
+            "scheduleKind":"manual"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    call(
+        &app,
+        "POST",
+        &format!("/jobs/{}/trigger", job["id"].as_str().unwrap()),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+
+    // The node has not installed the release yet: the run is still dispatched
+    // (nothing is withheld) and the node learns which version to pull. The
+    // agent fails the run itself right before execution.
+    let poll = call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
+    let run_id = poll["tasks"][0]["runId"].as_str().unwrap();
+    assert_eq!(poll["pendingRelease"], first.commit);
+
+    // The agent-side readiness check reports the failure through the normal
+    // result path, so the run reaches a terminal state with a clear error.
+    call(
+        &app,
+        "POST",
+        "/agent/runs/result",
+        json!({"runId":run_id,"agentId":agent,"status":"failed",
+            "error":format!("script version {} is not installed (or not synced) on this node", first.commit)}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let run = get(&app, &format!("/runs/{run_id}")).await;
+    assert_eq!(run["status"], "failed");
+    assert!(
+        run["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not installed"),
+        "{run}"
+    );
+
+    // Once the version is ready a fresh trigger is dispatched as usual.
+    let poll = call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[first.commit]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(poll["pendingRelease"].is_null());
+    call(
+        &app,
+        "POST",
+        &format!("/jobs/{}/trigger", job["id"].as_str().unwrap()),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let poll = call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[first.commit]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(poll["tasks"][0]["jobName"], "release-job");
+}
+
+#[tokio::test]
 async fn a_node_without_release_reports_is_shown_as_unsupported() {
     let base = tempfile::tempdir().unwrap();
     let root = base.path().join("plain");
@@ -379,8 +501,8 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
     assert_eq!(overview[0]["scriptRelease"]["status"], "unsupported");
     assert_eq!(overview[0]["scriptRelease"]["reportedAt"], reported_at);
 
-    // Even an ordinary command job stays queued while the node does not report
-    // release status; re-enabling sync lets the same run be leased normally.
+    // Release sync stays off, but ordinary command jobs are dispatched as
+    // usual; only released-script runs would fail on the node itself.
     let job = call(
         &app,
         "POST",
@@ -411,7 +533,10 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(contact["workspaces"][0]["tasks"], json!([]));
+    assert_eq!(
+        contact["workspaces"][0]["tasks"].as_array().unwrap().len(),
+        1
+    );
 
     let poll = call(
         &app,
@@ -421,7 +546,7 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(poll["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(poll["tasks"], json!([]));
     assert_eq!(
         get(&app, "/agents").await[0]["scriptRelease"]["status"],
         "ready"
@@ -582,20 +707,24 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     )
     .await;
     let report = json!({"agentId":agent["agentId"],"readyReleases":[]});
-    let poll = call(&app, "POST", "/agent/poll", report.clone(), StatusCode::OK).await;
-    assert_eq!(poll["pendingRelease"], first_id);
-    assert_eq!(poll["currentRelease"], second_id);
-    assert_eq!(poll["tasks"], json!([]));
+    // A capacity-0 poll still advertises the pending release but leases nothing.
     let other_poll = call(
         &other_app,
         "POST",
         "/agent/poll",
-        report.clone(),
+        json!({"agentId":agent["agentId"],"capacity":0,"readyReleases":[]}),
         StatusCode::OK,
     )
     .await;
     assert_eq!(other_poll["pendingRelease"], first_id);
     assert!(other_poll["currentRelease"].is_null());
+    assert_eq!(other_poll["tasks"], json!([]));
+    let poll = call(&app, "POST", "/agent/poll", report.clone(), StatusCode::OK).await;
+    assert_eq!(poll["pendingRelease"], first_id);
+    assert_eq!(poll["currentRelease"], second_id);
+    // Runs are dispatched regardless of release readiness; the node fails
+    // them itself when the version is missing locally.
+    assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
     publish(&app, first_id, StatusCode::CREATED).await;
     let poll = call(&app, "POST", "/agent/poll", report, StatusCode::OK).await;
     assert_eq!(poll["currentRelease"], first_id);

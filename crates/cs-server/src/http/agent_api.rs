@@ -141,7 +141,9 @@ pub async fn poll(
     State(state): State<AppState>,
     Json(request): Json<PollRequest>,
 ) -> Result<Response, ApiError> {
-    let capacity = request.capacity.clamp(1, 64);
+    // Capacity 0 is legitimate: a node flushing results without free slots
+    // must be able to poll without leasing anything.
+    let capacity = request.capacity.clamp(0, 64);
     let poll = poll_node(&state, request, capacity, None, false, false).await?;
     Ok(with_poll_interval(&state, Json(poll).into_response()))
 }
@@ -179,20 +181,23 @@ async fn poll_node(
         &[]
     };
     let (pending_release, current_release) = if supports_releases {
+        // The pending release is the agent's pull hint and is reported even
+        // when this poll cannot take tasks, so a paused node still learns
+        // which version to fetch.
         (
-            if can_take_tasks {
-                state
-                    .store
-                    .pending_release(agent.id, &agent.labels, ready)
-                    .await?
-            } else {
-                None
-            },
+            state
+                .store
+                .pending_release(agent.id, &agent.labels, ready)
+                .await?,
             state.store.current_release_id().await?,
         )
     } else {
         (None, None)
     };
+    // Runs are dispatched regardless of release readiness. The agent checks
+    // its local release cache right before execution and fails the run with
+    // a clear error when the version is missing, which keeps failures visible
+    // (records, callbacks, retries) instead of withholding work silently.
     let tasks = if can_take_tasks {
         let runtimes = if supports_execution_options {
             state.primary_store.execution_runtimes().await?
@@ -208,7 +213,6 @@ async fn poll_node(
                     accepts_tasks: agent.accepts_tasks,
                     capacity,
                     reports_runs,
-                    ready_releases: ready,
                     supports_execution_options,
                 },
             )
@@ -689,11 +693,10 @@ async fn contact_workspace(
             },
         });
     }
-    // A node that deliberately does not report script release state cannot be
-    // trusted with published-version jobs, and the operator has chosen not to
-    // give it ordinary jobs either. Keep heartbeats, results and cancellations
-    // flowing, but never lease a new run to it.
-    let lease_capacity = if reports == Some(false) { 0 } else { capacity };
+    // Nodes that do not report script release state receive tasks like anyone
+    // else; the agent fails released-script runs on its own when it cannot
+    // resolve the version, so the outcome stays visible instead of withheld.
+    let lease_capacity = capacity;
     reply.poll = poll_node(
         state,
         PollRequest {
