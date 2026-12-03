@@ -1,8 +1,10 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use cs_core::api::{
     AgentHeartbeatPolicy, RetentionPolicy, RuntimeSettings, ScriptFilters,
-    MAX_AGENT_POLL_INTERVAL_SECS, MAX_LOG_CAPTURE_LINES, MAX_LOG_STREAM_KIB,
+    MAX_AGENT_POLL_INTERVAL_SECS, MAX_AUTO_DISABLE_AFTER_FAILURES, MAX_LOG_CAPTURE_LINES,
+    MAX_LOG_STREAM_KIB,
 };
 use cs_core::{CsError, CsResult};
 use tokio::sync::{watch, Mutex};
@@ -15,6 +17,8 @@ pub struct RuntimeConfig {
     store: Store,
     current: Arc<watch::Sender<RuntimeSettings>>,
     filters: Arc<watch::Sender<ScriptFilters>>,
+    /// Consecutive-failure threshold, shared with every workspace store.
+    failure_guard: Arc<AtomicU32>,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -26,6 +30,7 @@ impl RuntimeConfig {
             store,
             current: Arc::new(watch::Sender::new(settings)),
             filters: Arc::new(watch::Sender::new(filters)),
+            failure_guard: Arc::new(AtomicU32::new(settings.auto_disable_after_failures)),
             write_lock: Arc::default(),
         })
     }
@@ -36,6 +41,11 @@ impl RuntimeConfig {
 
     pub fn script_filters(&self) -> ScriptFilters {
         self.filters.borrow().clone()
+    }
+
+    /// Handle the stores share so a console edit applies without a restart.
+    pub fn failure_guard(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.failure_guard)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<RuntimeSettings> {
@@ -111,6 +121,17 @@ impl RuntimeConfig {
             .await
     }
 
+    /// Change the consecutive-failure guard; `0` turns it off.
+    pub async fn update_failure_guard(&self, limit: u32) -> CsResult<RuntimeSettings> {
+        if limit > MAX_AUTO_DISABLE_AFTER_FAILURES {
+            return Err(CsError::validation(format!(
+                "连续失败批次须为 0 到 {MAX_AUTO_DISABLE_AFTER_FAILURES} 之间的整数"
+            )));
+        }
+        self.update_settings(move |settings| settings.auto_disable_after_failures = limit)
+            .await
+    }
+
     async fn update_settings(
         &self,
         change: impl FnOnce(&mut RuntimeSettings) + Send + 'static,
@@ -126,10 +147,14 @@ impl RuntimeConfig {
             if current.agent_heartbeat == next.agent_heartbeat
                 && current.log_capture == next.log_capture
                 && current.retention == next.retention
+                && current.auto_disable_after_failures == next.auto_disable_after_failures
             {
                 return Ok(current);
             }
             let saved = config.store.save_runtime_settings(next).await?;
+            config
+                .failure_guard
+                .store(saved.auto_disable_after_failures, Ordering::Relaxed);
             config.current.send_replace(saved);
             Ok(saved)
         })

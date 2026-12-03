@@ -99,6 +99,7 @@
             <v-list-item-title>{{ step.jobName }}</v-list-item-title>
             <v-list-item-subtitle>
               {{ stepStatus(step.status).label }}
+              <span v-if="dependencyText(step)"> · 前置：{{ dependencyText(step) }}</span>
               <span v-if="step.jobRun"> · {{ formatDateTime(step.jobRun.startedAt ?? step.jobRun.queuedAt) }} · {{ formatDuration(step.jobRun.durationMs) }}</span>
             </v-list-item-subtitle>
             <template #append>
@@ -149,8 +150,9 @@ import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import RunNavTabs from '@/components/RunNavTabs.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
-import type { JobRun, WorkflowRun, WorkflowRunStatus } from '@/types'
+import type { JobRun, WorkflowRun, WorkflowRunStatus, WorkflowRunStep } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'
+import { dependencyLabels } from '@/utils/workflowGraph'
 
 const { xs } = useDisplay()
 const runs = ref<WorkflowRun[]>([])
@@ -199,6 +201,11 @@ function stepStatus(status: string) {
     case 'skipped': return { label: '已跳过', color: 'grey' }
     default: return { label: '等待中', color: 'grey' }
   }
+}
+
+/** Names of the steps this one waits for, resolved inside the same run. */
+function dependencyText(step: WorkflowRunStep) {
+  return dependencyLabels(step, detail.value?.steps ?? [], (candidate) => candidate.jobName).join('、')
 }
 
 function progressLabel(run: WorkflowRun) {

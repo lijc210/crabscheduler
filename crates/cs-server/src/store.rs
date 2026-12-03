@@ -1,20 +1,23 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use cs_core::api::{
     AgentHeartbeatPolicy, AgentLocalScriptRelease, AgentOverview, AgentRegisterRequest,
-    AgentReleaseStatus, AgentScriptRelease, DashboardSlowTask, DashboardSummary, ExecutionRuntime,
-    JobGroupView, LogCapturePolicy, Page, RetentionPolicy, RuntimeSettings, ScriptChange,
-    ScriptChangeKind, ScriptFilters, TaskAssignment, TaskResultRequest, AGENT_PROTOCOL_VERSION,
-    DEFAULT_RETENTION_POLICY, MAX_TASK_TIMEOUT_SECS,
+    AgentReleaseStatus, AgentScriptRelease, DashboardSlowTask, DashboardSummary, DeleteRunsResult,
+    ExecutionRuntime, JobGroupView, LogCapturePolicy, Page, RetentionPolicy, RuntimeSettings,
+    ScriptChange, ScriptChangeKind, ScriptFilters, TaskAssignment, TaskResultRequest,
+    AGENT_PROTOCOL_VERSION, DEFAULT_AUTO_DISABLE_AFTER_FAILURES, DEFAULT_RETENTION_POLICY,
+    MAX_TASK_TIMEOUT_SECS,
 };
 use cs_core::model::{
-    Agent, AgentStatus, Job, JobExecutionMode, JobGroup, JobRetryPolicy, JobRun, Labels, RunStatus,
-    ScheduleKind, TriggerKind, Workflow, WorkflowRun, WorkflowRunStatus, WorkflowRunStep,
-    WorkflowStep,
+    Agent, AgentStatus, DisableReason, Job, JobExecutionMode, JobGroup, JobRetryPolicy, JobRun,
+    Labels, RunStatus, ScheduleKind, TriggerKind, Workflow, WorkflowRun, WorkflowRunStatus,
+    WorkflowRunStep, WorkflowStep,
 };
 use cs_core::release::{GitVersion, Publication, ReleaseManifest, ReleasedScript};
 use cs_core::{CsError, CsResult};
@@ -26,7 +29,7 @@ use crate::run_logs::{EncodedLog, RunLogs};
 use crate::script_filters;
 
 const JOB_COLUMNS: &str = "id, name, description, command, working_dir, agent_ids, schedule_kind, \
-     schedule_expr, enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped, retry_policy, group_id";
+     schedule_expr, enabled, disable_reason, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped, retry_policy, group_id";
 
 const RESULT_GRACE_SECS: i64 = 60;
 
@@ -73,6 +76,14 @@ pub struct ServerNodeCounts {
 
 /// SQLite-backed persistence layer.
 ///
+/// What happened to one run while deleting it.
+enum RunRemoval {
+    Deleted,
+    /// Still queued or running; removing it would orphan a live execution.
+    Active,
+    Missing,
+}
+
 /// All access goes through a connection pool and the schema is managed by
 /// embedded migrations, so a fresh checkout only needs `cargo run`.
 #[derive(Clone)]
@@ -80,6 +91,10 @@ pub struct Store {
     pub(crate) pool: SqlitePool,
     script_scope: Option<String>,
     run_logs: RunLogs,
+    /// Consecutive failed batches before a task or workflow is disabled.
+    /// Shared with the runtime settings so a console edit applies to every
+    /// workspace without restarting the server. `0` keeps the guard off.
+    auto_disable_after_failures: Arc<AtomicU32>,
 }
 
 impl Store {
@@ -131,6 +146,11 @@ impl Store {
                     .try_get("agent_release_retention_count")
                     .map_err(db_err)?,
             },
+            auto_disable_after_failures: row
+                .try_get::<i64, _>("auto_disable_after_failures")
+                .map_err(db_err)?
+                .clamp(0, cs_core::api::MAX_AUTO_DISABLE_AFTER_FAILURES as i64)
+                as u32,
             updated_at: updated.as_deref().map(parse_ts).transpose()?,
         })
     }
@@ -145,7 +165,7 @@ impl Store {
             "UPDATE runtime_settings SET poll_interval_secs = ?, check_interval_secs = ?, \
              offline_after_secs = ?, log_head_lines = ?, log_tail_lines = ?, log_max_stream_kib = ?, \
              run_retention_days = ?, script_release_retention_count = ?, agent_release_retention_count = ?, \
-             updated_at = ? WHERE id = 1 RETURNING id",
+             auto_disable_after_failures = ?, updated_at = ? WHERE id = 1 RETURNING id",
         )
         .bind(policy.poll_interval_secs as i64)
         .bind(policy.check_interval_secs as i64)
@@ -156,6 +176,7 @@ impl Store {
         .bind(settings.retention.run_retention_days)
         .bind(settings.retention.script_release_retention_count)
         .bind(settings.retention.agent_release_retention_count)
+        .bind(settings.auto_disable_after_failures as i64)
         .bind(&timestamp)
         .fetch_one(&self.pool)
         .await
@@ -267,6 +288,9 @@ impl Store {
             pool,
             script_scope: None,
             run_logs,
+            auto_disable_after_failures: Arc::new(AtomicU32::new(
+                DEFAULT_AUTO_DISABLE_AFTER_FAILURES,
+            )),
         };
         store.migrate_run_logs().await?;
         Ok(store)
@@ -496,6 +520,7 @@ impl Store {
     pub async fn save_job(&self, job: &Job) -> CsResult<()> {
         let sql = "UPDATE jobs SET name = ?, description = ?, command = ?, working_dir = ?, \
                    agent_ids = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
+                     disable_reason = CASE WHEN ? THEN NULL ELSE disable_reason END, \
                      max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ?, execution_mode = ?, execution = ?, notification = ?, resident = ?, resident_stopped = ?, retry_policy = ?, group_id = ? WHERE id = ?";
         let result = sqlx::query(sql)
             .bind(&job.name)
@@ -505,6 +530,7 @@ impl Store {
             .bind(serde_json::to_string(&job.agent_ids).map_err(CsError::internal)?)
             .bind(job.schedule_kind.as_str())
             .bind(&job.schedule_expr)
+            .bind(i64::from(job.enabled))
             .bind(i64::from(job.enabled))
             .bind(job.max_concurrency)
             .bind(job.timeout_secs)
@@ -760,6 +786,11 @@ impl Store {
             .map_err(CsError::internal)?,
             schedule_expr: row.try_get("schedule_expr").map_err(db_err)?,
             enabled: row.try_get::<i64, _>("enabled").map_err(db_err)? != 0,
+            disable_reason: row
+                .try_get::<Option<String>, _>("disable_reason")
+                .map_err(db_err)?
+                .as_deref()
+                .and_then(DisableReason::parse),
             notification: decode_optional_json(row, "notification")?,
             steps,
             created_at: parse_ts(&row.try_get::<String, _>("created_at").map_err(db_err)?)?,
@@ -793,12 +824,15 @@ impl Store {
                 ));
             }
             sqlx::query(
-                "UPDATE workflows SET name = ?, description = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, agent_ids = ?, notification = ?, updated_at = ? WHERE id = ?",
+                "UPDATE workflows SET name = ?, description = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
+                 disable_reason = CASE WHEN ? THEN NULL ELSE disable_reason END, \
+                 agent_ids = ?, notification = ?, updated_at = ? WHERE id = ?",
             )
             .bind(&workflow.name)
             .bind(&workflow.description)
             .bind(workflow.schedule_kind.as_str())
             .bind(&workflow.schedule_expr)
+            .bind(i64::from(workflow.enabled))
             .bind(i64::from(workflow.enabled))
             .bind("[]")
             .bind(encode_optional_json(workflow.notification.as_ref())?)
@@ -848,13 +882,18 @@ impl Store {
     }
 
     pub async fn set_workflow_enabled(&self, id: Uuid, enabled: bool) -> CsResult<()> {
-        let result = sqlx::query("UPDATE workflows SET enabled = ?, updated_at = ? WHERE id = ?")
-            .bind(i64::from(enabled))
-            .bind(to_ts(Utc::now()))
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let result = sqlx::query(
+            "UPDATE workflows SET enabled = ?, \
+             disable_reason = CASE WHEN ? THEN NULL ELSE disable_reason END, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(i64::from(enabled))
+        .bind(i64::from(enabled))
+        .bind(to_ts(Utc::now()))
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(CsError::not_found(format!("workflow `{id}` not found")));
         }
@@ -928,7 +967,15 @@ impl Store {
                 .await
                 .map_err(db_err)?;
         for run_id in step_runs.into_iter().filter_map(|(run_id,)| run_id) {
-            Self::queue_finished_run_deletion(&mut tx, parse_uuid(&run_id)?).await?;
+            match Self::remove_finished_run(&mut tx, parse_uuid(&run_id)?).await? {
+                // An already pruned step run is not a reason to keep the record.
+                RunRemoval::Deleted | RunRemoval::Missing => {}
+                RunRemoval::Active => {
+                    return Err(CsError::conflict(
+                        "排队中或运行中的记录不能删除，请等待执行结束或先取消任务",
+                    ))
+                }
+            }
         }
         let result = sqlx::query("DELETE FROM workflow_runs WHERE id = ?")
             .bind(id.to_string())
@@ -980,6 +1027,13 @@ impl Store {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        // Run steps get their own ids so a run stays self-contained; dependency
+        // edges are remapped from definition ids to those run-step ids.
+        let run_step_ids = workflow
+            .steps
+            .iter()
+            .map(|step| (step.id, Uuid::new_v4()))
+            .collect::<std::collections::HashMap<_, _>>();
         for (position, step) in workflow.steps.iter().enumerate() {
             let execution_job_id = Uuid::new_v4();
             sqlx::query(
@@ -995,7 +1049,16 @@ impl Store {
             .bind(&step.description)
             .bind(&step.command)
             .bind(&step.working_dir)
-            .bind("[]")
+            // Candidate nodes are snapshotted with the step so a later edit of
+            // the workflow never redirects an already queued run.
+            .bind(serde_json::to_string(
+                &step
+                    .agent_ids
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(CsError::internal)?)
             .bind(step.max_concurrency)
             .bind(step.timeout_secs)
             .bind(labels_to_json(&step.labels)?)
@@ -1009,14 +1072,21 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            let depends_on = step
+                .depends_on
+                .iter()
+                .filter_map(|id| run_step_ids.get(id))
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>();
             sqlx::query(
-                "INSERT INTO workflow_run_steps (id, workflow_run_id, job_id, job_name, position, status) VALUES (?, ?, ?, ?, ?, 'waiting')",
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, job_id, job_name, position, status, depends_on) VALUES (?, ?, ?, ?, ?, 'waiting', ?)",
             )
-            .bind(Uuid::new_v4().to_string())
+            .bind(run_step_ids[&step.id].to_string())
             .bind(run_id.to_string())
             .bind(execution_job_id.to_string())
             .bind(&step.name)
             .bind(position as i64)
+            .bind(serde_json::to_string(&depends_on).map_err(CsError::internal)?)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -1025,19 +1095,25 @@ impl Store {
         Ok(run_id)
     }
 
-    pub async fn workflow_has_online_first_step_agent(
+    /// Whether any entry step of the graph (a step without dependencies) can be
+    /// picked up right now. Entry steps are what a scheduled run starts with.
+    pub async fn workflow_has_online_entry_agent(
         &self,
         workflow: &Workflow,
         agents: &[Agent],
     ) -> CsResult<bool> {
-        let Some(step) = workflow.steps.first() else {
-            return Ok(false);
-        };
-        Ok(agents.iter().any(|agent| {
-            agent.status == AgentStatus::Online
-                && agent.accepts_tasks
-                && labels_match(&step.labels, &agent.labels)
-        }))
+        Ok(workflow
+            .steps
+            .iter()
+            .filter(|step| step.depends_on.is_empty())
+            .any(|step| {
+                agents.iter().any(|agent| {
+                    agent.status == AgentStatus::Online
+                        && agent.accepts_tasks
+                        && (step.agent_ids.is_empty() || step.agent_ids.contains(&agent.id))
+                        && labels_match(&step.labels, &agent.labels)
+                })
+            }))
     }
 
     pub async fn advance_workflow_runs(&self, agents: &[Agent]) -> CsResult<bool> {
@@ -1053,45 +1129,42 @@ impl Store {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ?
-             WHERE status = 'waiting' AND workflow_run_id IN (
-                 SELECT id FROM workflow_runs WHERE status IN ('queued', 'running')
-             ) AND EXISTS (
-                 SELECT 1 FROM workflow_run_steps failed
-                 WHERE failed.workflow_run_id = workflow_run_steps.workflow_run_id
-                   AND failed.status IN ('failed', 'skipped')
-             )",
+
+        // Settle every active run first: skip propagation may strand whole
+        // branches, and only settled runs are allowed to queue more steps.
+        let active: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM workflow_runs WHERE status IN ('queued', 'running')",
         )
-        .bind(to_ts(Utc::now()))
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE status IN ('queued', 'running')
-             AND EXISTS (SELECT 1 FROM workflow_run_steps s WHERE s.workflow_run_id = workflow_runs.id AND s.status = 'failed')",
-        )
-        .bind(to_ts(Utc::now()))
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE status IN ('queued', 'running')
-             AND NOT EXISTS (SELECT 1 FROM workflow_run_steps s WHERE s.workflow_run_id = workflow_runs.id AND s.status NOT IN ('succeeded'))",
-        )
-        .bind(to_ts(Utc::now()))
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        if !active.is_empty() {
+            let finished_at = to_ts(Utc::now());
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(db_err)?;
+            for run_id in &active {
+                Self::settle_workflow_run(
+                    &mut tx,
+                    parse_uuid(run_id)?,
+                    &finished_at,
+                    self.auto_disable_limit(),
+                )
+                .await?;
+            }
+            tx.commit().await.map_err(db_err)?;
+        }
 
         let ready: Vec<String> = sqlx::query_scalar(
             "SELECT current.id FROM workflow_run_steps current
              JOIN workflow_runs r ON r.id = current.workflow_run_id
              WHERE current.status = 'waiting' AND r.status IN ('queued', 'running')
                AND NOT EXISTS (
-                 SELECT 1 FROM workflow_run_steps previous
-                 WHERE previous.workflow_run_id = current.workflow_run_id
-                   AND previous.position < current.position AND previous.status != 'succeeded'
+                 SELECT 1 FROM json_each(current.depends_on) dependency
+                 LEFT JOIN workflow_run_steps upstream ON upstream.id = dependency.value
+                 WHERE upstream.id IS NULL OR upstream.status != 'succeeded'
                )
              ORDER BY r.queued_at, current.position LIMIT 100",
         )
@@ -1118,6 +1191,108 @@ impl Store {
             }
         }
         Ok(queued_any)
+    }
+
+    /// Propagate skips along dependency edges and settle the run-level status.
+    ///
+    /// A waiting step can never run once one of its dependencies failed or was
+    /// skipped, so it becomes `skipped` too. The propagation repeats until it
+    /// reaches a fixed point, which collapses whole downstream chains (and
+    /// diamonds) in a single pass while independent branches keep running. The
+    /// run is finalized only when no step can make progress any more.
+    async fn settle_workflow_run(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workflow_run_id: Uuid,
+        finished_at: &str,
+        auto_disable_after: u32,
+    ) -> CsResult<()> {
+        let rows = sqlx::query(
+            "SELECT id, status, depends_on FROM workflow_run_steps WHERE workflow_run_id = ?",
+        )
+        .bind(workflow_run_id.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let mut statuses: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(rows.len());
+        let mut dependencies: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let id: String = row.try_get("id").map_err(db_err)?;
+            let status: String = row.try_get("status").map_err(db_err)?;
+            let raw: String = row.try_get("depends_on").map_err(db_err)?;
+            statuses.insert(id.clone(), status);
+            dependencies.insert(id, serde_json::from_str(&raw).unwrap_or_default());
+        }
+
+        let mut skipped = Vec::new();
+        loop {
+            let blocked = statuses
+                .iter()
+                .filter(|(id, status)| {
+                    status.as_str() == "waiting"
+                        && dependencies.get(*id).is_some_and(|deps| {
+                            deps.iter().any(|dep| {
+                                matches!(
+                                    statuses.get(dep).map(String::as_str),
+                                    Some("failed") | Some("skipped")
+                                )
+                            })
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            if blocked.is_empty() {
+                break;
+            }
+            for id in blocked {
+                statuses.insert(id.clone(), "skipped".to_owned());
+                skipped.push(id);
+            }
+        }
+        for id in &skipped {
+            sqlx::query(
+                "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ? WHERE id = ? AND status = 'waiting'",
+            )
+            .bind(finished_at)
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        let mut failed = false;
+        let mut pending = false;
+        for status in statuses.values() {
+            match status.as_str() {
+                "succeeded" => {}
+                "failed" | "skipped" => failed = true,
+                _ => pending = true,
+            }
+        }
+        if pending {
+            return Ok(());
+        }
+        let status = if failed { "failed" } else { "succeeded" };
+        let settled = sqlx::query(
+            "UPDATE workflow_runs SET status = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(status)
+        .bind(finished_at)
+        .bind(workflow_run_id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if settled.rows_affected() == 0 || status != "failed" {
+            return Ok(());
+        }
+        let workflow_id: String =
+            sqlx::query_scalar("SELECT workflow_id FROM workflow_runs WHERE id = ?")
+                .bind(workflow_run_id.to_string())
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        Self::auto_disable_failing_workflow(tx, &workflow_id, auto_disable_after).await
     }
 
     async fn workflow_step_job_id(&self, step_id: Uuid) -> CsResult<Uuid> {
@@ -1208,12 +1383,19 @@ impl Store {
             } else {
                 None
             };
+            let raw_depends_on: String = step.try_get("depends_on").map_err(db_err)?;
             steps.push(WorkflowRunStep {
+                id: parse_uuid(&step.try_get::<String, _>("id").map_err(db_err)?)?,
                 job_id: parse_uuid(&step.try_get::<String, _>("job_id").map_err(db_err)?)?,
                 job_name: step.try_get("job_name").map_err(db_err)?,
                 position: step.try_get("position").map_err(db_err)?,
                 status: step.try_get("status").map_err(db_err)?,
                 job_run,
+                depends_on: serde_json::from_str::<Vec<String>>(&raw_depends_on)
+                    .map_err(CsError::internal)?
+                    .iter()
+                    .map(|id| parse_uuid(id))
+                    .collect::<CsResult<Vec<_>>>()?,
             });
         }
         Ok(WorkflowRun {
@@ -1360,32 +1542,65 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        Self::queue_finished_run_deletion(&mut tx, id).await?;
+        match Self::remove_finished_run(&mut tx, id).await? {
+            RunRemoval::Deleted => {}
+            RunRemoval::Active => {
+                return Err(CsError::conflict(
+                    "排队中或运行中的记录不能删除，请等待执行结束或先取消任务",
+                ))
+            }
+            RunRemoval::Missing => return Err(CsError::not_found(format!("run `{id}` not found"))),
+        }
         tx.commit().await.map_err(db_err)?;
         self.clean_expired_logs().await
     }
 
-    /// Remove one finished run inside an existing transaction and queue its log
-    /// file for cleanup. The caller commits the transaction before files are
-    /// removed, so a restart can retry the filesystem work.
-    async fn queue_finished_run_deletion(
+    /// Delete several runs at once, one transaction for the whole batch.
+    ///
+    /// Unlike the single delete, active runs and ids that no longer exist are
+    /// reported instead of aborting: a page can outlive a run, and failing the
+    /// request would leave the operator with nothing deleted.
+    pub async fn delete_runs(&self, ids: &[Uuid]) -> CsResult<DeleteRunsResult> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let mut result = DeleteRunsResult::default();
+        for id in ids {
+            match Self::remove_finished_run(&mut tx, *id).await? {
+                RunRemoval::Deleted => result.deleted += 1,
+                RunRemoval::Active => result.skipped_active += 1,
+                RunRemoval::Missing => result.missing += 1,
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        if result.deleted > 0 {
+            self.clean_expired_logs().await?;
+        }
+        Ok(result)
+    }
+
+    /// Remove one run inside an existing transaction and queue its log file for
+    /// cleanup. The caller commits the transaction before files are removed, so
+    /// a restart can retry the filesystem work.
+    async fn remove_finished_run(
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         id: Uuid,
-    ) -> CsResult<()> {
+    ) -> CsResult<RunRemoval> {
         let row: Option<(String, String, Option<String>)> =
             sqlx::query_as("SELECT job_id, status, log_hash FROM job_runs WHERE id = ?")
                 .bind(id.to_string())
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_err)?;
-        let (job_id, status, hash) =
-            row.ok_or_else(|| CsError::not_found(format!("run `{id}` not found")))?;
+        let Some((job_id, status, hash)) = row else {
+            return Ok(RunRemoval::Missing);
+        };
         let status = RunStatus::from_str(&status)
             .map_err(|_| CsError::internal(format!("invalid status for run `{id}`")))?;
         if status.is_active() {
-            return Err(CsError::conflict(
-                "排队中或运行中的记录不能删除，请等待执行结束或先取消任务",
-            ));
+            return Ok(RunRemoval::Active);
         }
         sqlx::query("UPDATE workflow_run_steps SET job_run_id = NULL WHERE job_run_id = ?")
             .bind(id.to_string())
@@ -1406,7 +1621,7 @@ impl Store {
                 .await
                 .map_err(db_err)?;
         }
-        Ok(())
+        Ok(RunRemoval::Deleted)
     }
 
     pub async fn clean_expired_logs(&self) -> CsResult<()> {
@@ -1474,9 +1689,10 @@ impl Store {
                 "SELECT EXISTS(SELECT 1 FROM workflow_run_steps current
                  JOIN workflow_runs r ON r.id = current.workflow_run_id
                  WHERE current.id = ? AND current.status = 'waiting' AND r.status IN ('queued', 'running')
-                   AND NOT EXISTS (SELECT 1 FROM workflow_run_steps previous
-                       WHERE previous.workflow_run_id = current.workflow_run_id
-                         AND previous.position < current.position AND previous.status != 'succeeded'))",
+                   AND NOT EXISTS (
+                       SELECT 1 FROM json_each(current.depends_on) dependency
+                       LEFT JOIN workflow_run_steps upstream ON upstream.id = dependency.value
+                       WHERE upstream.id IS NULL OR upstream.status != 'succeeded'))",
             )
             .bind(step_id.to_string())
             .fetch_one(&mut *tx)
@@ -1532,20 +1748,13 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-            sqlx::query("UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?")
-                .bind(&finished_at)
-                .bind(&workflow_run_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-            sqlx::query(
-                "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ? WHERE workflow_run_id = ? AND status = 'waiting'",
+            Self::settle_workflow_run(
+                &mut tx,
+                parse_uuid(&workflow_run_id)?,
+                &finished_at,
+                self.auto_disable_limit(),
             )
-            .bind(&finished_at)
-            .bind(&workflow_run_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            .await?;
             tx.commit().await.map_err(db_err)?;
             return Ok(Vec::new());
         }
@@ -2210,6 +2419,150 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Read the shared failure guard threshold; `0` disables it.
+    fn auto_disable_limit(&self) -> u32 {
+        self.auto_disable_after_failures.load(Ordering::Relaxed)
+    }
+
+    /// Share one guard threshold between this store and the runtime settings,
+    /// so a change in the console reaches every workspace immediately.
+    pub fn share_auto_disable_limit(&mut self, limit: Arc<AtomicU32>) {
+        self.auto_disable_after_failures = limit;
+    }
+
+    /// Override the guard threshold on a store that is not wired to the
+    /// runtime settings, which is how tests exercise the guard directly.
+    pub fn set_auto_disable_limit(&self, limit: u32) {
+        self.auto_disable_after_failures
+            .store(limit, Ordering::Relaxed);
+    }
+
+    /// Trailing failed schedule batches of one task, newest first.
+    ///
+    /// Retries share the parent `trigger_id`, so a batch counts once no matter
+    /// how many attempts it took. A batch that is still queued or running is
+    /// skipped (it has no verdict yet), while a success or a cancellation ends
+    /// the streak — cancelling is a deliberate stop, not a failure.
+    async fn consecutive_failed_batches(&self, job_id: Uuid) -> CsResult<u32> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT COALESCE(trigger_id, id), status FROM job_runs WHERE job_id = ? \
+             ORDER BY queued_at DESC, id DESC LIMIT 500",
+        )
+        .bind(job_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let mut streak = 0;
+        let mut index = 0;
+        while index < rows.len() {
+            let batch = rows[index].0.as_str();
+            let mut pending = false;
+            let mut succeeded = false;
+            let mut cancelled = false;
+            let mut failed = false;
+            while index < rows.len() && rows[index].0 == batch {
+                match rows[index].1.as_str() {
+                    "queued" | "running" => pending = true,
+                    "succeeded" => succeeded = true,
+                    "canceled" => cancelled = true,
+                    _ => failed = true,
+                }
+                index += 1;
+            }
+            if pending {
+                continue;
+            }
+            if succeeded || cancelled {
+                break;
+            }
+            if failed {
+                streak += 1;
+            }
+        }
+        Ok(streak)
+    }
+
+    /// Disable a task that keeps failing so a broken schedule stops spinning.
+    ///
+    /// Called after a run finally fails (no retry pending). Best effort: this is
+    /// a safety net and must never turn a finished run into an error.
+    async fn auto_disable_failing_job(&self, job_id: Uuid) -> CsResult<()> {
+        let limit = self.auto_disable_limit();
+        if limit == 0 {
+            return Ok(());
+        }
+        let streak = self.consecutive_failed_batches(job_id).await?;
+        if streak < limit {
+            return Ok(());
+        }
+        let result = sqlx::query(
+            "UPDATE jobs SET enabled = 0, disable_reason = ?, updated_at = ? \
+             WHERE id = ? AND enabled = 1 AND workflow_owned = 0 AND deleted_at IS NULL",
+        )
+        .bind(DisableReason::ConsecutiveFailures.as_str())
+        .bind(to_ts(Utc::now()))
+        .bind(job_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() > 0 {
+            tracing::warn!(
+                %job_id,
+                streak,
+                "task disabled after consecutive failed runs"
+            );
+        }
+        Ok(())
+    }
+
+    /// Same guard for workflows, evaluated while its run is being settled.
+    async fn auto_disable_failing_workflow(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workflow_id: &str,
+        limit: u32,
+    ) -> CsResult<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let statuses: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM workflow_runs WHERE workflow_id = ? ORDER BY queued_at DESC LIMIT 200",
+        )
+        .bind(workflow_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let mut streak = 0;
+        for status in statuses {
+            match status.as_str() {
+                "queued" | "running" => continue,
+                "failed" => streak += 1,
+                _ => break,
+            }
+        }
+        if streak < limit {
+            return Ok(());
+        }
+        let result = sqlx::query(
+            "UPDATE workflows SET enabled = 0, disable_reason = ?, updated_at = ? \
+             WHERE id = ? AND enabled = 1",
+        )
+        .bind(DisableReason::ConsecutiveFailures.as_str())
+        .bind(to_ts(Utc::now()))
+        .bind(workflow_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() > 0 {
+            tracing::warn!(
+                workflow_id,
+                streak,
+                "workflow disabled after consecutive failed runs"
+            );
+        }
+        Ok(())
+    }
+
     async fn finalize_workflow_step(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
@@ -2239,35 +2592,15 @@ impl Store {
             .execute(&mut **tx)
             .await
             .map_err(db_err)?;
-        if status == RunStatus::Succeeded {
-            sqlx::query(
-                "UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE id = ? AND NOT EXISTS (
-                    SELECT 1 FROM workflow_run_steps WHERE workflow_run_id = ? AND status != 'succeeded'
-                )",
-            )
-            .bind(finished_at)
-            .bind(&workflow_run_id)
-            .bind(&workflow_run_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
-        } else {
-            sqlx::query("UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?")
-                .bind(finished_at)
-                .bind(&workflow_run_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(db_err)?;
-            sqlx::query(
-                "UPDATE workflow_run_steps SET status = 'skipped', finished_at = ? WHERE workflow_run_id = ? AND status = 'waiting'",
-            )
-            .bind(finished_at)
-            .bind(&workflow_run_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
-        }
-        Ok(())
+        // Downstream skips and the run verdict follow from the whole graph, not
+        // from this step alone: sibling branches finish on their own schedule.
+        Self::settle_workflow_run(
+            tx,
+            parse_uuid(&workflow_run_id)?,
+            finished_at,
+            self.auto_disable_limit(),
+        )
+        .await
     }
 
     pub async fn finish_run(&self, result: &TaskResultRequest) -> CsResult<()> {
@@ -2342,6 +2675,14 @@ impl Store {
                     .await?;
             }
             tx.commit().await.map_err(db_err)?;
+            // Only a settled failure (no retry pending) moves the streak; the
+            // guard is best effort and must not fail the result report.
+            if !retry_scheduled && matches!(status, RunStatus::Failed | RunStatus::Timeout) {
+                let job_id = parse_uuid(&job_id)?;
+                if let Err(err) = self.auto_disable_failing_job(job_id).await {
+                    tracing::warn!(%job_id, error = %err, "could not evaluate the failure guard");
+                }
+            }
             return Ok(());
         }
 
@@ -2470,7 +2811,18 @@ impl Store {
                 .await
                 .map_err(db_err)?;
             }
+            let job_id: String = sqlx::query_scalar("SELECT job_id FROM job_runs WHERE id = ?")
+                .bind(&raw_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
             tx.commit().await.map_err(db_err)?;
+            if !retry_scheduled {
+                let job_id = parse_uuid(&job_id)?;
+                if let Err(err) = self.auto_disable_failing_job(job_id).await {
+                    tracing::warn!(%job_id, error = %err, "could not evaluate the failure guard");
+                }
+            }
             expired += 1;
         }
         Ok(expired)
@@ -3068,9 +3420,12 @@ impl Store {
         let (running, bound): (bool, bool) = sqlx::query_as(
             "SELECT (EXISTS (SELECT 1 FROM job_runs r WHERE r.agent_id = ? AND r.status = 'running') OR
                  EXISTS (SELECT 1 FROM job_runs r WHERE r.target_agent_id = ? AND r.status = 'queued')),
-                EXISTS (SELECT 1 FROM jobs j, json_each(j.agent_ids) candidate
-                        WHERE candidate.value = ? AND j.deleted_at IS NULL)",
+                (EXISTS (SELECT 1 FROM jobs j, json_each(j.agent_ids) candidate
+                         WHERE candidate.value = ? AND j.deleted_at IS NULL AND j.workflow_owned = 0)
+                 OR EXISTS (SELECT 1 FROM workflow_steps s, json_each(json_extract(s.definition, '$.agentIds')) candidate
+                            WHERE candidate.value = ?))",
         )
+        .bind(&raw_id)
         .bind(&raw_id)
         .bind(&raw_id)
         .bind(&raw_id)
@@ -3085,7 +3440,7 @@ impl Store {
         }
         if bound {
             return Err(CsError::conflict(
-                "仍有任务绑定此节点，请先修改任务的候选节点",
+                "仍有任务绑定此节点，请先修改任务或工作流步骤的候选节点",
             ));
         }
         Ok(())
@@ -3103,8 +3458,10 @@ impl Store {
             "SELECT status = 'offline',
                 (EXISTS (SELECT 1 FROM job_runs r WHERE r.agent_id = a.id AND r.status = 'running') OR
                  EXISTS (SELECT 1 FROM job_runs r WHERE r.target_agent_id = a.id AND r.status = 'queued')),
-                EXISTS (SELECT 1 FROM jobs j, json_each(j.agent_ids) candidate
-                        WHERE candidate.value = a.id AND j.deleted_at IS NULL)
+                (EXISTS (SELECT 1 FROM jobs j, json_each(j.agent_ids) candidate
+                         WHERE candidate.value = a.id AND j.deleted_at IS NULL AND j.workflow_owned = 0)
+                 OR EXISTS (SELECT 1 FROM workflow_steps s, json_each(json_extract(s.definition, '$.agentIds')) candidate
+                            WHERE candidate.value = a.id))
              FROM agents a WHERE a.id = ?",
         )
         .bind(&id)
@@ -3124,7 +3481,7 @@ impl Store {
         }
         if bound {
             return Err(CsError::conflict(
-                "仍有任务绑定此节点，请先修改任务的候选节点",
+                "仍有任务绑定此节点，请先修改任务或工作流步骤的候选节点",
             ));
         }
         sqlx::query("DELETE FROM agents WHERE id = ?")
@@ -3332,6 +3689,11 @@ fn row_to_job(row: &SqliteRow) -> CsResult<Job> {
         schedule_kind: ScheduleKind::from_str(&schedule_kind).map_err(CsError::internal)?,
         schedule_expr: row.try_get("schedule_expr").map_err(db_err)?,
         enabled: row.try_get::<i64, _>("enabled").map_err(db_err)? != 0,
+        disable_reason: row
+            .try_get::<Option<String>, _>("disable_reason")
+            .map_err(db_err)?
+            .as_deref()
+            .and_then(DisableReason::parse),
         max_concurrency: row.try_get("max_concurrency").map_err(db_err)?,
         timeout_secs: row.try_get("timeout_secs").map_err(db_err)?,
         labels: parse_labels(&row.try_get::<String, _>("labels").map_err(db_err)?)?,

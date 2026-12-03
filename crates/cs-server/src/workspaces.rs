@@ -220,7 +220,7 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     let run_log_streams = crate::run_log_streams::RunLogStreams::default();
     let mut workspace_stores = Vec::with_capacity(roots.len());
     for (id, root) in &roots {
-        let store = if id == &default_id {
+        let mut store = if id == &default_id {
             primary.clone()
         } else if let Some(storage) = &storage {
             let db = storage.join(format!("{id}.sqlite"));
@@ -231,6 +231,9 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         } else {
             Store::connect("sqlite::memory:").await?
         };
+        // The failure guard is a console setting: every workspace reads the
+        // same threshold, so edits apply without a restart.
+        store.share_auto_disable_limit(runtime_config.failure_guard());
         if id != &default_id {
             store.migrate_workspace_agents(&primary).await?;
         }

@@ -66,6 +66,7 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
         notification: None,
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     legacy_store.insert_job(&job).await.unwrap();
     let run_id = legacy_store
@@ -507,6 +508,115 @@ async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
 }
 
 #[tokio::test]
+async fn workflow_backups_keep_dependencies_and_chain_legacy_documents() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("default");
+    std::fs::create_dir(&root).unwrap();
+    let config = config(temp.path(), &json!({"default":root}));
+    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states).await;
+
+    let workflow = post(
+        &app,
+        "/workflows",
+        json!({
+            "name":"dag backup","description":"","scheduleKind":"manual","scheduleExpr":"",
+            "steps":[
+                {"id":"0b0b0b0b-0000-4000-8000-000000000003","name":"join","command":"echo j",
+                 "executionMode":"random_one","maxConcurrency":1,"timeoutSecs":300,
+                 "dependsOn":["0b0b0b0b-0000-4000-8000-000000000001","0b0b0b0b-0000-4000-8000-000000000002"],
+                 "agentIds":["0d0d0d0d-0000-4000-8000-00000000000d"]},
+                {"id":"0b0b0b0b-0000-4000-8000-000000000001","name":"a","command":"echo a",
+                 "executionMode":"random_one","maxConcurrency":1,"timeoutSecs":300,"dependsOn":[]},
+                {"id":"0b0b0b0b-0000-4000-8000-000000000002","name":"b","command":"echo b",
+                 "executionMode":"random_one","maxConcurrency":1,"timeoutSecs":300,"dependsOn":[]}
+            ]
+        }),
+        S::CREATED,
+    )
+    .await;
+    // The server stores steps in dependency order, so the fan-in step comes last.
+    let steps = workflow["steps"].as_array().unwrap();
+    assert_eq!(steps[2]["name"], "join");
+    assert_eq!(steps[2]["dependsOn"].as_array().unwrap().len(), 2);
+    assert_eq!(steps[2]["agentIds"].as_array().unwrap().len(), 1);
+
+    let entry = post(&app, "/backups/workflows", Value::Null, S::OK).await;
+    let file = get(
+        &app,
+        &format!("/backups/workflows/{}", entry["id"].as_str().unwrap()),
+    )
+    .await;
+    assert!(file["content"].as_str().unwrap().contains("dependsOn"));
+
+    let mut document_workflow = workflow.clone();
+    document_workflow["name"] = json!("restored dag");
+    let document = json!({
+        "apiVersion":"crabscheduler.io/backup/v1",
+        "kind":"workflows",
+        "workspaces":[{"id":"default","items":[{"workflow":document_workflow}]}]
+    });
+    let restored = post(
+        &app,
+        "/backups/workflows/restore",
+        json!({"document":document,"workspaceIds":["default"],"mode":"overwrite"}),
+        S::OK,
+    )
+    .await;
+    assert_eq!(restored["imported"], 1);
+    let workflow_id = workflow["id"].as_str().unwrap();
+    let after = get(&app, &format!("/workflows/{workflow_id}")).await;
+    let join = after["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"] == "join")
+        .unwrap();
+    assert_eq!(join["dependsOn"].as_array().unwrap().len(), 2);
+
+    // Documents written before step DAGs carry no `dependsOn` key at all; those
+    // steps only ever ran as a chain and must not turn into parallel roots.
+    let legacy_steps = workflow["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| {
+            let mut step = step.clone();
+            step.as_object_mut().unwrap().remove("dependsOn");
+            step
+        })
+        .collect::<Vec<_>>();
+    let mut legacy_workflow = workflow.clone();
+    legacy_workflow["name"] = json!("legacy chain");
+    legacy_workflow["steps"] = json!(legacy_steps);
+    let legacy_document = json!({
+        "apiVersion":"crabscheduler.io/backup/v1",
+        "kind":"workflows",
+        "workspaces":[{"id":"default","items":[{"workflow":legacy_workflow}]}]
+    });
+    let restored = post(
+        &app,
+        "/backups/workflows/restore",
+        json!({"document":legacy_document,"workspaceIds":["default"],"mode":"overwrite"}),
+        S::OK,
+    )
+    .await;
+    assert_eq!(restored["imported"], 1);
+    let after = get(&app, &format!("/workflows/{workflow_id}")).await;
+    let steps = after["steps"].as_array().unwrap();
+    assert!(steps[0]["dependsOn"].as_array().unwrap().is_empty());
+    for index in 1..steps.len() {
+        assert_eq!(
+            steps[index]["dependsOn"],
+            json!([steps[index - 1]["id"].clone()]),
+            "legacy steps must keep their serial order"
+        );
+    }
+}
+
+#[tokio::test]
 async fn node_filters_and_run_heartbeats_follow_assignments() {
     use StatusCode as S;
 
@@ -937,7 +1047,7 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     let initial = get(&app, SETTINGS).await;
     assert_eq!(
         initial,
-        json!({"agentHeartbeat":{"pollIntervalSecs":30,"checkIntervalSecs":5,"offlineAfterSecs":60},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":30,"scriptReleaseRetentionCount":10,"agentReleaseRetentionCount":5},"updatedAt":null})
+        json!({"agentHeartbeat":{"pollIntervalSecs":30,"checkIntervalSecs":5,"offlineAfterSecs":60},"logCapture":{"headLines":100,"tailLines":1000,"maxStreamKiB":256},"retention":{"runRetentionDays":30,"scriptReleaseRetentionCount":10,"agentReleaseRetentionCount":5},"autoDisableAfterFailures":10,"updatedAt":null})
     );
     call(
         &app,

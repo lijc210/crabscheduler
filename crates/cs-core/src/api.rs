@@ -210,7 +210,8 @@ pub struct SaveWorkflowRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub notification: Option<crate::model::JobNotification>,
-    /// Ordered workflow-owned steps; each starts after the previous one succeeds.
+    /// Ordered workflow-owned steps; each starts once all of its dependencies
+    /// succeeded.
     pub steps: Vec<SaveWorkflowStepRequest>,
 }
 
@@ -235,10 +236,16 @@ pub struct SaveWorkflowStepRequest {
     pub timeout_secs: i64,
     #[serde(default)]
     pub labels: Labels,
+    /// Candidate nodes for this step; empty means any node matching `labels`.
+    #[serde(default)]
+    pub agent_ids: Vec<Uuid>,
     #[serde(default)]
     pub execution: Option<JobExecution>,
     #[serde(default)]
     pub retry_policy: Option<JobRetryPolicy>,
+    /// Ids of the steps that must succeed first; empty means an entry step.
+    #[serde(default)]
+    pub depends_on: Vec<Uuid>,
 }
 
 impl SaveWorkflowStepRequest {
@@ -254,8 +261,10 @@ impl SaveWorkflowStepRequest {
             max_concurrency: self.max_concurrency,
             timeout_secs: self.timeout_secs,
             labels: self.labels,
+            agent_ids: self.agent_ids,
             execution: self.execution,
             retry_policy: self.retry_policy,
+            depends_on: self.depends_on,
         }
     }
 }
@@ -736,6 +745,27 @@ pub struct RunLogQuery {
     pub limit: Option<usize>,
 }
 
+/// Upper bound for one bulk target, so a stale page cannot ask for thousands.
+pub const MAX_BULK_RUN_DELETES: usize = 200;
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRunsRequest {
+    pub ids: Vec<Uuid>,
+}
+
+/// Outcome of a bulk delete: active runs and unknown ids are skipped instead of
+/// failing the whole request.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRunsResult {
+    pub deleted: u32,
+    /// Still queued or running, so deleting them would orphan a live execution.
+    pub skipped_active: u32,
+    /// Already gone (deleted elsewhere or pruned by retention).
+    pub missing: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLogPage {
@@ -849,8 +879,22 @@ pub struct RuntimeSettings {
     pub log_capture: LogCapturePolicy,
     #[serde(default)]
     pub retention: RetentionPolicy,
+    /// Disable a task or workflow after this many consecutive failed batches.
+    /// `0` keeps the guard off.
+    #[serde(default = "default_auto_disable_after_failures")]
+    pub auto_disable_after_failures: u32,
     /// Null until the database defaults have been changed.
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Consecutive failed batches that trips the failure guard out of the box.
+pub const DEFAULT_AUTO_DISABLE_AFTER_FAILURES: u32 = 10;
+
+/// Upper bound for the failure guard; anything larger is a typo.
+pub const MAX_AUTO_DISABLE_AFTER_FAILURES: u32 = 100;
+
+pub(crate) const fn default_auto_disable_after_failures() -> u32 {
+    DEFAULT_AUTO_DISABLE_AFTER_FAILURES
 }
 
 pub const DEFAULT_AGENT_POLL_INTERVAL_SECS: u64 = 5;

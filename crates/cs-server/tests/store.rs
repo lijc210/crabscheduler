@@ -4,7 +4,7 @@ use chrono::Utc;
 use cs_core::api::{AgentRegisterRequest, ExecutionRuntime, TaskResultRequest};
 use cs_core::model::Labels;
 use cs_core::model::{
-    Agent, Job, JobExecutionMode, JobGroup, JobNotification, JobRetryPolicy, JobRun,
+    Agent, DisableReason, Job, JobExecutionMode, JobGroup, JobNotification, JobRetryPolicy, JobRun,
     NotificationEvent, RetryBackoff, RunStatus, ScheduleKind, TriggerKind, Workflow,
     WorkflowRunStatus, WorkflowStep,
 };
@@ -34,6 +34,7 @@ fn sample_job() -> Job {
         schedule_kind: ScheduleKind::Manual,
         schedule_expr: String::new(),
         enabled: true,
+        disable_reason: None,
         resident: false,
         resident_stopped: false,
         retry_policy: None,
@@ -57,9 +58,19 @@ fn workflow_step(job: &Job) -> WorkflowStep {
         max_concurrency: job.max_concurrency,
         timeout_secs: job.timeout_secs,
         labels: job.labels.clone(),
+        agent_ids: Vec::new(),
         execution: job.execution.clone(),
         retry_policy: job.retry_policy,
+        depends_on: Vec::new(),
     }
+}
+
+/// Turn independent steps into a chain: each one waits for its predecessor.
+fn chain_steps(mut steps: Vec<WorkflowStep>) -> Vec<WorkflowStep> {
+    for index in 1..steps.len() {
+        steps[index].depends_on = vec![steps[index - 1].id];
+    }
+    steps
 }
 
 async fn create_run(store: &Store, job_id: Uuid) -> cs_core::CsResult<Option<JobRun>> {
@@ -269,14 +280,15 @@ async fn scheduled_jobs_skip_when_matching_agents_are_offline_but_manual_runs_qu
         steps: vec![first_step],
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     assert!(!store
-        .workflow_has_online_first_step_agent(&workflow, &agent_snapshot(&store).await.unwrap())
+        .workflow_has_online_entry_agent(&workflow, &agent_snapshot(&store).await.unwrap())
         .await
         .unwrap());
     store.record_agent_contact(agent_id).await.unwrap();
     assert!(store
-        .workflow_has_online_first_step_agent(&workflow, &agent_snapshot(&store).await.unwrap())
+        .workflow_has_online_entry_agent(&workflow, &agent_snapshot(&store).await.unwrap())
         .await
         .unwrap());
 }
@@ -462,9 +474,10 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         schedule_expr: String::new(),
         enabled: true,
         notification: None,
-        steps: vec![workflow_step(&first), workflow_step(&second)],
+        steps: chain_steps(vec![workflow_step(&first), workflow_step(&second)]),
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     store.save_workflow(&workflow).await.unwrap();
     let visible_jobs = store.list_jobs(None, None).await.unwrap();
@@ -577,6 +590,7 @@ async fn workflow_ignores_legacy_targets_and_sends_one_workflow_notification() {
         steps: vec![workflow_step(&job)],
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     store.save_workflow(&workflow).await.unwrap();
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
@@ -660,6 +674,7 @@ async fn workflow_can_be_paused_while_a_run_is_active() {
         steps: vec![workflow_step(&job)],
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     store.save_workflow(&workflow).await.unwrap();
     let run_id = store
@@ -709,9 +724,10 @@ async fn failed_workflow_step_skips_downstream_steps() {
         schedule_expr: String::new(),
         enabled: true,
         notification: None,
-        steps: vec![workflow_step(&first), workflow_step(&second)],
+        steps: chain_steps(vec![workflow_step(&first), workflow_step(&second)]),
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     store.save_workflow(&workflow).await.unwrap();
     let agent_id = register(&store, "workflow-failure-agent").await;
@@ -764,6 +780,422 @@ async fn failed_workflow_step_skips_downstream_steps() {
         .unwrap()
         .items
         .is_empty());
+}
+
+#[tokio::test]
+async fn workflow_dag_runs_independent_branches_in_parallel() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut failure = sample_job();
+    failure.name = "branch that fails".into();
+    let mut parallel = sample_job();
+    parallel.name = "independent branch".into();
+    let mut join = sample_job();
+    join.name = "join step".into();
+    for job in [&failure, &parallel, &join] {
+        store.insert_job(job).await.unwrap();
+    }
+
+    let root = workflow_step(&failure);
+    let independent = workflow_step(&parallel);
+    let mut dependent = workflow_step(&join);
+    dependent.depends_on = vec![root.id];
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "dag workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        notification: None,
+        steps: vec![root.clone(), independent.clone(), dependent.clone()],
+        created_at: now,
+        updated_at: now,
+        disable_reason: None,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+
+    let agent_id = register(&store, "workflow-dag-agent").await;
+    let workflow_run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    // Both roots start together; only the step that depends on the failing
+    // branch waits, and the snapshot points at run-step ids rather than
+    // definition ids.
+    assert_eq!(run.steps[0].status, "queued");
+    assert_eq!(run.steps[1].status, "queued");
+    assert_eq!(run.steps[2].status, "waiting");
+    assert_eq!(run.steps[2].depends_on, vec![run.steps[0].id]);
+    assert!(run.steps[0].depends_on.is_empty());
+
+    let assigned = store
+        .lease_runs(agent_id, &BTreeMap::new(), 2, true, false)
+        .await
+        .unwrap();
+    assert_eq!(assigned.len(), 2);
+    let failing_run = assigned
+        .iter()
+        .find(|task| task.job_id == run.steps[0].job_id)
+        .expect("failing branch was leased")
+        .run_id;
+    let parallel_run = assigned
+        .iter()
+        .find(|task| task.job_id == run.steps[1].job_id)
+        .expect("independent branch was leased")
+        .run_id;
+    finish_with_status(&store, failing_run, agent_id, RunStatus::Failed).await;
+
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+    let run_after_failure = store.get_workflow_run(workflow_run_id).await.unwrap();
+    // The dependent step can never run, but the independent branch must not be
+    // cancelled or skipped, and the run is not finalized while work is alive.
+    assert_eq!(run_after_failure.steps[0].status, "failed");
+    assert_eq!(run_after_failure.steps[1].status, "running");
+    assert_eq!(run_after_failure.steps[2].status, "skipped");
+    assert_eq!(run_after_failure.status, WorkflowRunStatus::Running);
+
+    finish_with_status(&store, parallel_run, agent_id, RunStatus::Succeeded).await;
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+    let settled = store.get_workflow_run(workflow_run_id).await.unwrap();
+    assert_eq!(settled.steps[1].status, "succeeded");
+    assert_eq!(settled.status, WorkflowRunStatus::Failed);
+    assert!(settled.finished_at.is_some());
+}
+
+#[tokio::test]
+async fn workflow_dependency_skips_propagate_through_the_whole_chain() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut upstream = sample_job();
+    upstream.name = "upstream".into();
+    let mut middle = sample_job();
+    middle.name = "middle".into();
+    let mut downstream = sample_job();
+    downstream.name = "downstream".into();
+    for job in [&upstream, &middle, &downstream] {
+        store.insert_job(job).await.unwrap();
+    }
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "skipping dag".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        notification: None,
+        steps: chain_steps(vec![
+            workflow_step(&upstream),
+            workflow_step(&middle),
+            workflow_step(&downstream),
+        ]),
+        created_at: now,
+        updated_at: now,
+        disable_reason: None,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    let agent_id = register(&store, "workflow-skip-agent").await;
+    let workflow_run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+
+    let first = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, false)
+        .await
+        .unwrap()
+        .remove(0);
+    finish_with_status(&store, first.run_id, agent_id, RunStatus::Failed).await;
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+
+    // One failed step collapses the rest of the chain in a single pass.
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Failed);
+    assert_eq!(run.steps[0].status, "failed");
+    assert_eq!(run.steps[1].status, "skipped");
+    assert_eq!(run.steps[2].status, "skipped");
+}
+
+#[tokio::test]
+async fn workflow_step_candidate_nodes_pin_execution() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+
+    let pinned = register(&store, "pinned-workflow-agent").await;
+    let other = register(&store, "other-workflow-agent").await;
+
+    let mut step = workflow_step(&job);
+    step.agent_ids = vec![pinned];
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "pinned workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        notification: None,
+        steps: vec![step],
+        created_at: now,
+        updated_at: now,
+        disable_reason: None,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    assert!(store
+        .workflow_has_online_entry_agent(&workflow, &agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap());
+
+    let workflow_run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+
+    // The pin is snapshotted onto the execution job of this run.
+    let run = store.get_workflow_run(workflow_run_id).await.unwrap();
+    let snapshot = store.get_job(run.steps[0].job_id).await.unwrap();
+    assert_eq!(snapshot.agent_ids, vec![pinned]);
+
+    // A node outside the candidate list cannot lease the step, even when its
+    // labels would otherwise match.
+    assert!(store
+        .lease_runs(other, &BTreeMap::new(), 1, true, false)
+        .await
+        .unwrap()
+        .is_empty());
+    let leased = store
+        .lease_runs(pinned, &BTreeMap::new(), 1, true, false)
+        .await
+        .unwrap();
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].job_id, run.steps[0].job_id);
+}
+
+#[tokio::test]
+async fn failing_tasks_are_disabled_after_consecutive_failed_batches() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    store.set_auto_disable_limit(2);
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+    let agent = register(&store, "failure-guard-agent").await;
+
+    let mut enabled = Vec::new();
+    for _ in 0..2 {
+        let run = create_run(&store, job.id)
+            .await
+            .unwrap()
+            .expect("batch queued");
+        let leased = store
+            .lease_runs(agent, &BTreeMap::new(), 1, true, false)
+            .await
+            .unwrap();
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].run_id, run.id);
+        finish_with_status(&store, run.id, agent, RunStatus::Failed).await;
+        enabled.push(store.get_job(job.id).await.unwrap().enabled);
+    }
+    // One failed batch is not enough; the second one trips the guard.
+    assert_eq!(enabled, vec![true, false]);
+    // The scheduler only lists enabled tasks, so the schedule really stops --
+    // a manual trigger still works, which is what an operator expects.
+    assert!(store.list_schedulable_jobs().await.unwrap().is_empty());
+    // The console tells a guard trip apart from a manual pause.
+    let disabled = store.get_job(job.id).await.unwrap();
+    assert_eq!(
+        disabled.disable_reason,
+        Some(DisableReason::ConsecutiveFailures)
+    );
+
+    // Enabling the task again is an explicit decision, so the marker goes away.
+    let mut reenabled = disabled;
+    reenabled.enabled = true;
+    store.save_job(&reenabled).await.unwrap();
+    let restored = store.get_job(job.id).await.unwrap();
+    assert!(restored.enabled);
+    assert_eq!(restored.disable_reason, None);
+}
+
+#[tokio::test]
+async fn a_retried_batch_counts_as_one_failure_for_the_guard() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    store.set_auto_disable_limit(1);
+    let mut job = sample_job();
+    job.retry_policy = Some(JobRetryPolicy {
+        max_attempts: 2,
+        delay_secs: 0,
+        backoff: RetryBackoff::Fixed,
+    });
+    store.insert_job(&job).await.unwrap();
+    let agent = register(&store, "retry-guard-agent").await;
+
+    let first = create_run(&store, job.id)
+        .await
+        .unwrap()
+        .expect("batch queued");
+    let leased = store
+        .lease_runs(agent, &BTreeMap::new(), 1, true, false)
+        .await
+        .unwrap();
+    assert_eq!(leased[0].run_id, first.id);
+    finish_with_status(&store, first.id, agent, RunStatus::Failed).await;
+    // A retry is pending, so the batch has no verdict yet.
+    assert!(store.get_job(job.id).await.unwrap().enabled);
+
+    store
+        .release_due_retries(Utc::now() + chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    let retry = store
+        .lease_runs(agent, &BTreeMap::new(), 1, true, false)
+        .await
+        .unwrap();
+    assert_ne!(retry[0].run_id, first.id);
+    finish_with_status(&store, retry[0].run_id, agent, RunStatus::Failed).await;
+    assert!(
+        !store.get_job(job.id).await.unwrap().enabled,
+        "two attempts of the same batch are one failure, not two"
+    );
+}
+
+#[tokio::test]
+async fn failing_workflows_are_disabled_after_consecutive_failed_runs() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    store.set_auto_disable_limit(1);
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "guarded workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Interval,
+        schedule_expr: "10s".into(),
+        enabled: true,
+        notification: None,
+        steps: vec![workflow_step(&job)],
+        created_at: now,
+        updated_at: now,
+        disable_reason: None,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    let agent = register(&store, "workflow-guard-agent").await;
+    let workflow_run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+    let leased = store
+        .lease_runs(agent, &BTreeMap::new(), 1, true, false)
+        .await
+        .unwrap();
+    assert_eq!(leased.len(), 1);
+    finish_with_status(&store, leased[0].run_id, agent, RunStatus::Failed).await;
+
+    assert_eq!(
+        store
+            .get_workflow_run(workflow_run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Failed
+    );
+    let disabled = store.get_workflow(workflow.id).await.unwrap();
+    assert!(
+        !disabled.enabled,
+        "the workflow schedule stops after the configured streak"
+    );
+    assert_eq!(
+        disabled.disable_reason,
+        Some(DisableReason::ConsecutiveFailures)
+    );
+
+    store.set_workflow_enabled(workflow.id, true).await.unwrap();
+    let restored = store.get_workflow(workflow.id).await.unwrap();
+    assert!(restored.enabled);
+    assert_eq!(restored.disable_reason, None);
+}
+
+#[tokio::test]
+async fn bulk_run_deletion_skips_active_and_unknown_ids() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    // One batch at a time so each create_run queues a fresh execution.
+    job.max_concurrency = 4;
+    store.insert_job(&job).await.unwrap();
+    let agent = register(&store, "bulk-delete-agent").await;
+
+    let mut finished = Vec::new();
+    for _ in 0..2 {
+        let run = create_run(&store, job.id)
+            .await
+            .unwrap()
+            .expect("batch queued");
+        let leased = store
+            .lease_runs(agent, &BTreeMap::new(), 1, true, false)
+            .await
+            .unwrap();
+        assert_eq!(leased[0].run_id, run.id);
+        finish_with_status(&store, run.id, agent, RunStatus::Succeeded).await;
+        finished.push(run.id);
+    }
+    let active = create_run(&store, job.id)
+        .await
+        .unwrap()
+        .expect("batch queued");
+    let missing = Uuid::new_v4();
+
+    let result = store
+        .delete_runs(&[finished[0], active.id, missing, finished[1]])
+        .await
+        .unwrap();
+    assert_eq!(result.deleted, 2);
+    assert_eq!(result.skipped_active, 1);
+    assert_eq!(result.missing, 1);
+
+    assert!(store.get_run(finished[0]).await.is_err());
+    assert!(store.get_run(finished[1]).await.is_err());
+    assert_eq!(
+        store.get_run(active.id).await.unwrap().status,
+        RunStatus::Queued,
+        "a queued run survives the batch"
+    );
+
+    // The single delete still reports why a run cannot go away.
+    assert!(store.delete_run(active.id).await.is_err());
 }
 
 #[tokio::test]
@@ -1455,7 +1887,9 @@ async fn legacy_run_logs_migrate_only_after_durable_write() {
 
     for _ in 0..2 {
         let store = Store::connect(&url).await.unwrap();
-        let retention = store.runtime_settings().await.unwrap().retention;
+        let settings = store.runtime_settings().await.unwrap();
+        assert_eq!(settings.auto_disable_after_failures, 10);
+        let retention = settings.retention;
         assert_eq!(retention.run_retention_days, 30);
         assert_eq!(retention.script_release_retention_count, 10);
         assert_eq!(retention.agent_release_retention_count, 5);
@@ -1765,6 +2199,7 @@ async fn workflow_step_retries_keep_the_workflow_running_until_success() {
         steps: vec![workflow_step(&job)],
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     store.save_workflow(&workflow).await.unwrap();
     let agent = register(&store, "workflow-retry-agent").await;
@@ -1938,6 +2373,7 @@ async fn workflow_runs_can_be_deleted_only_after_they_finish() {
         steps: vec![workflow_step(&job)],
         created_at: now,
         updated_at: now,
+        disable_reason: None,
     };
     store.save_workflow(&workflow).await.unwrap();
     let agent_id = register(&store, "delete-workflow-agent").await;

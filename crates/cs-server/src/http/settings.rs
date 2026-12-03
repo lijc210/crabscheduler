@@ -78,6 +78,34 @@ pub async fn update_retention(
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct FailureGuardUpdate {
+    /// Consecutive failed batches before a task or workflow is disabled;
+    /// `0` turns the guard off.
+    auto_disable_after_failures: u32,
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/failure-guard",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    request_body = FailureGuardUpdate,
+    responses((status = 200, description = "Updated runtime settings", body = RuntimeSettings))
+)]
+pub async fn update_failure_guard(
+    State(state): State<AppState>,
+    Json(update): Json<FailureGuardUpdate>,
+) -> Result<Json<RuntimeSettings>, ApiError> {
+    Ok(Json(
+        state
+            .runtime_config
+            .update_failure_guard(update.auto_disable_after_failures)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ScriptFiltersUpdate {
     /// Wildcard patterns matched against paths relative to each scripts directory.
     hide_patterns: Vec<String>,

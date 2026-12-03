@@ -9,6 +9,8 @@ export const settingsApi = {
   save: (policy: AgentHeartbeatPolicy) => globalApi.put<RuntimeSettings>(path, policy),
   saveLogCapture: (policy: LogCapturePolicy) => globalApi.put<RuntimeSettings>('/settings/log-capture', policy),
   saveRetention: (policy: RetentionPolicy) => globalApi.put<RuntimeSettings>('/settings/retention', policy),
+  saveFailureGuard: (autoDisableAfterFailures: number) =>
+    globalApi.put<RuntimeSettings>('/settings/failure-guard', { autoDisableAfterFailures }),
   getScriptFilters: () => globalApi.get<ScriptFilters>('/settings/script-filters'),
   saveScriptFilters: (hidePatterns: string[]) =>
     globalApi.put<ScriptFilters>('/settings/script-filters', { hidePatterns }),

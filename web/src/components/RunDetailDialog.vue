@@ -60,7 +60,7 @@
           </v-col>
           <v-col cols="12" md="6">
             <div class="detail-label">节点</div>
-            <div class="detail-value mono">{{ run.agentId ?? run.targetAgentId ?? '—' }}</div>
+            <div class="detail-value" :title="agentId ?? undefined">{{ agentLabel }}</div>
           </v-col>
           <v-col cols="12" md="6">
             <div class="detail-label">入队时间</div>
@@ -131,11 +131,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 
-import { runsApi } from '@/api'
-import type { JobRun } from '@/types'
+import { agentsApi, runsApi } from '@/api'
+import type { AgentOverview, JobRun } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'
 
 import RunLiveLogs from './RunLiveLogs.vue'
@@ -157,6 +157,20 @@ const copied = ref(false)
 const tab = ref<'output' | 'live'>('output')
 const detail = ref<JobRun | null>(null)
 const run = computed(() => detail.value ?? props.run)
+// Node names resolve lazily: the dialog only carries agent ids.
+const agents = ref<AgentOverview[]>([])
+const agentId = computed(() => run.value?.agentId ?? run.value?.targetAgentId ?? null)
+const agentLabel = computed(() => {
+  const id = agentId.value
+  if (!id) return '—'
+  return agents.value.find((agent) => agent.id === id)?.name ?? id.slice(0, 8)
+})
+onMounted(() => {
+  void agentsApi.list().then(
+    (list) => { agents.value = list },
+    () => { agents.value = [] },
+  )
+})
 const loading = ref(false)
 const loadError = ref('')
 const reloadKey = ref(0)

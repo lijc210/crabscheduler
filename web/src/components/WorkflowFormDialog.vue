@@ -38,9 +38,26 @@
               <v-col cols="12" class="d-flex align-center justify-space-between mb-2">
                 <div>
                   <div class="text-subtitle-1">工作流步骤</div>
-                  <div class="text-caption text-medium-emphasis">步骤按顺序串行执行；默认折叠，每步可配置执行方式、匹配标签和脚本参数，回调通知在对应标签页设置。</div>
+                  <div class="text-caption text-medium-emphasis">
+                    步骤按依赖编排：一个步骤的前置步骤全部成功后才会排入执行，没有前置步骤的步骤同时开始。
+                  </div>
                 </div>
                 <v-btn prepend-icon="mdi-plus" variant="tonal" @click="addStep">添加步骤</v-btn>
+              </v-col>
+              <v-col v-if="graphError" cols="12">
+                <v-alert type="warning" variant="tonal" density="compact">{{ graphError }}</v-alert>
+              </v-col>
+              <v-col v-if="steps.length > 1" cols="12">
+                <div class="text-caption text-medium-emphasis mb-1">执行顺序预览</div>
+                <div class="d-flex flex-wrap align-center ga-1">
+                  <template v-for="(layer, layerIndex) in executionLayers" :key="layerIndex">
+                    <v-icon v-if="layerIndex > 0" icon="mdi-arrow-right" size="14" />
+                    <template v-for="(step, stepIndex) in layer" :key="step.id">
+                      <span v-if="stepIndex > 0" class="text-caption text-medium-emphasis">∥</span>
+                      <v-chip size="small" variant="tonal">{{ stepLabel(step) }}</v-chip>
+                    </template>
+                  </template>
+                </div>
               </v-col>
           <v-col v-for="(step, index) in steps" :key="step.id" cols="12">
             <v-card variant="outlined" class="pa-3 pa-sm-4">
@@ -52,14 +69,10 @@
                   <v-chip size="small" color="primary" variant="tonal">{{ index + 1 }}</v-chip>
                   <span class="step-summary text-truncate">
                     <span class="d-block text-body-2">{{ step.name || '未命名步骤' }}</span>
-                    <span class="d-block text-caption text-medium-emphasis">{{ step.scriptPath || step.command || '尚未选择脚本' }}</span>
+                    <span class="d-block text-caption text-medium-emphasis">{{ stepSummary(step) }}</span>
                   </span>
                 </v-btn>
                 <v-spacer />
-                <v-btn icon="mdi-chevron-up" size="small" variant="text" :disabled="index === 0"
-                  :aria-label="`上移步骤 ${index + 1}`" @click="moveStep(index, -1)" />
-                <v-btn icon="mdi-chevron-down" size="small" variant="text" :disabled="index === steps.length - 1"
-                  :aria-label="`下移步骤 ${index + 1}`" @click="moveStep(index, 1)" />
                 <v-btn icon="mdi-delete-outline" size="small" variant="text" color="error"
                   :aria-label="`删除步骤 ${index + 1}`" @click="removeStep(index)" />
               </div>
@@ -72,6 +85,13 @@
                   <v-select v-model="step.execution.runtimeId" :items="runtimeOptions" label="执行运行时"
                     hint="选择运行时后可配置参数；默认运行时直接执行发布脚本" persistent-hint />
                 </v-col>
+                <v-col cols="12">
+                  <v-autocomplete :model-value="step.dependsOn" :items="dependencyOptions(step)" multiple chips
+                    closable-chips label="前置步骤" clearable
+                    hint="等所选步骤全部成功后执行；留空表示工作流开始时就执行。"
+                    persistent-hint no-data-text="没有其他步骤可作为前置"
+                    @update:model-value="setStepDependsOn(step, $event)" />
+                </v-col>
                 <v-col cols="12" sm="6">
                   <v-text-field v-model.number="step.timeoutSecs" type="number" min="1" max="86400" label="超时秒数" />
                 </v-col>
@@ -82,7 +102,7 @@
                   <v-switch :model-value="!!step.retryPolicy" color="primary" density="compact" hide-details
                     label="失败自动重试" @update:model-value="setStepRetry(step, $event)" />
                   <div class="text-caption text-medium-emphasis">
-                    失败或超时后重新执行本步骤；重试未成功前，后续步骤保持等待。
+                    失败或超时后重新执行本步骤；重试未成功前，依赖它的步骤保持等待。
                   </div>
                 </v-col>
                 <template v-if="step.retryPolicy">
@@ -102,6 +122,13 @@
                 <v-col cols="12" sm="6">
                   <v-select v-model="step.executionMode" :items="executionOptions" label="执行方式"
                     hint="每个步骤只执行一次；不能选择全部节点执行。" persistent-hint />
+                </v-col>
+                <v-col cols="12">
+                  <v-autocomplete :model-value="step.agentIds" :items="nodeOptions(step)" multiple chips
+                    closable-chips clearable :loading="agentsLoading" :disabled="agentsLoading"
+                    label="候选节点" hint="只在这些节点上执行；留空表示所有满足匹配标签的节点。与匹配标签同时设置时须同时满足。"
+                    persistent-hint no-data-text="尚未上报执行节点"
+                    @update:model-value="setStepAgents(step, $event)" />
                 </v-col>
                 <v-col cols="12">
                   <v-autocomplete :model-value="stepLabelValues(step)" :items="labelOptions(step)"
@@ -183,9 +210,10 @@ import { settingsApi } from '@/api/settings'
 import { webhooksApi } from '@/api/webhooks'
 import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
 import { formatArgs, formatEnv, parseArgs, parseEnv } from '@/utils/executionOptions'
+import { dependencyLabels, orderedSteps, stepLayers } from '@/utils/workflowGraph'
 import type { Agent, ExecutionRuntimeOption, JobExecution, JobExecutionMode, JobNotification, NotificationEvent, SaveWorkflowInput, WebhookDefaults, WebhookOption, WorkflowStep, WorkflowView } from '@/types'
 
-type EditableStep = Omit<WorkflowStep, 'id' | 'execution'> & { id?: string; execution: JobExecution }
+type EditableStep = Omit<WorkflowStep, 'id' | 'execution'> & { id: string; execution: JobExecution }
 
 const props = defineProps<{ modelValue: boolean; workflow: WorkflowView | null }>()
 const emit = defineEmits<{ (event: 'update:modelValue', value: boolean): void; (event: 'saved'): void }>()
@@ -256,10 +284,53 @@ function setStepRetry(step: EditableStep, enabled: boolean | null) {
 function blankStep(): EditableStep {
   return {
     id: crypto.randomUUID(), name: '', description: '', command: '', scriptPath: null, workingDir: null,
-    executionMode: 'random_one', maxConcurrency: 1, timeoutSecs: 300, labels: {},
+    executionMode: 'random_one', maxConcurrency: 1, timeoutSecs: 300, labels: {}, agentIds: [],
     execution: { runtimeId: null, args: [], env: {} },
-    retryPolicy: null,
+    retryPolicy: null, dependsOn: [],
   }
+}
+
+const executionLayers = computed(() => stepLayers(steps.value) ?? [])
+const graphError = computed(() => (stepLayers(steps.value) ? '' : '步骤依赖形成了循环，请调整前置步骤后再保存。'))
+
+function stepLabel(step: EditableStep) {
+  return step.name.trim() || '未命名步骤'
+}
+
+function stepSummary(step: EditableStep) {
+  const prerequisites = dependencyLabels(step, steps.value, stepLabel)
+  const parts = [prerequisites.length ? `前置：${prerequisites.join('、')}` : '入口步骤']
+  if (step.agentIds.length) parts.push(`指定 ${step.agentIds.length} 个节点`)
+  parts.push(step.scriptPath || step.command || '尚未选择脚本')
+  return parts.join(' · ')
+}
+
+/** Candidate nodes: every reported agent, plus pins whose agent has gone away. */
+function nodeOptions(step: EditableStep) {
+  const options = agents.value.map((agent) => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id }))
+  const known = new Set(options.map((option) => option.value))
+  for (const id of step.agentIds) {
+    if (!known.has(id)) options.push({ title: '已移除的节点', value: id })
+  }
+  return options
+}
+
+function setStepAgents(step: EditableStep, values: unknown) {
+  step.agentIds = Array.isArray(values)
+    ? values.filter((value): value is string => typeof value === 'string')
+    : []
+}
+
+function dependencyOptions(step: EditableStep) {
+  return steps.value
+    .filter((candidate) => candidate.id !== step.id)
+    .map((candidate) => ({ title: stepLabel(candidate), value: candidate.id }))
+}
+
+function setStepDependsOn(step: EditableStep, values: unknown) {
+  step.dependsOn = Array.isArray(values)
+    ? values.filter((value): value is string => typeof value === 'string' && value !== step.id)
+    : []
 }
 
 function toggleStep(id: string) {
@@ -340,23 +411,19 @@ function addStep() {
 }
 
 function removeStep(index: number) {
-  const id = steps.value[index]?.id
-  if (id) {
-    const expanded = new Set(expandedStepIds.value)
-    expanded.delete(id)
-    expandedStepIds.value = expanded
-  }
+  const removed = steps.value[index]
+  if (!removed) return
+  const expanded = new Set(expandedStepIds.value)
+  expanded.delete(removed.id)
+  expandedStepIds.value = expanded
   steps.value.splice(index, 1)
   stepArgs.value.splice(index, 1)
   stepEnv.value.splice(index, 1)
-}
-
-function moveStep(index: number, direction: -1 | 1) {
-  const next = index + direction
-  if (next < 0 || next >= steps.value.length) return
-  ;[steps.value[index], steps.value[next]] = [steps.value[next], steps.value[index]]
-  ;[stepArgs.value[index], stepArgs.value[next]] = [stepArgs.value[next], stepArgs.value[index]]
-  ;[stepEnv.value[index], stepEnv.value[next]] = [stepEnv.value[next], stepEnv.value[index]]
+  // A dangling prerequisite would block its dependents forever, so drop the
+  // edge together with the step.
+  for (const step of steps.value) {
+    step.dependsOn = step.dependsOn.filter((id) => id !== removed.id)
+  }
 }
 
 async function loadOptions(workflow: WorkflowView | null) {
@@ -410,6 +477,8 @@ watch(() => props.modelValue, async (visible) => {
   steps.value = (workflow?.steps ?? []).map((step) => ({
     ...step,
     retryPolicy: step.retryPolicy ?? null,
+    agentIds: [...(step.agentIds ?? [])],
+    dependsOn: [...(step.dependsOn ?? [])],
     execution: step.execution ? { ...step.execution, env: { ...step.execution.env }, args: [...step.execution.args] }
       : { runtimeId: null, args: [], env: {} },
   }))
@@ -432,12 +501,22 @@ async function submit() {
   }
   let payloadSteps: SaveWorkflowInput['steps']
   try {
-    payloadSteps = steps.value.map((step, index) => {
+    // Send steps in dependency order so the server stores a top-down position
+    // the list view can reuse; the editor order only drives error messages.
+    const ordered = orderedSteps(steps.value)
+    if (!ordered) throw new Error('步骤依赖形成了循环，请调整前置步骤后再保存。')
+    const editorIndex = new Map(steps.value.map((step, index) => [step.id, index]))
+    const knownIds = new Set(steps.value.map((step) => step.id))
+    payloadSteps = ordered.map((step) => {
+      const index = editorIndex.get(step.id) ?? 0
       const execution = step.execution ?? { runtimeId: null, args: [], env: {} }
       const args = execution.runtimeId ? parseArgs(stepArgs.value[index] ?? '') : []
       const env = parseEnv(stepEnv.value[index] ?? '')
       if (!step.name.trim()) throw new Error(`请填写第 ${index + 1} 步的名称。`)
       if (!step.scriptPath && !step.command.trim()) throw new Error(`第 ${index + 1} 步需要选择脚本。`)
+      if (step.dependsOn.some((id) => !knownIds.has(id))) {
+        throw new Error(`第 ${index + 1} 步的前置步骤已不存在，请重新选择。`)
+      }
       if (step.retryPolicy) {
         const { maxAttempts, delaySecs } = step.retryPolicy
         if (!Number.isInteger(maxAttempts) || maxAttempts < 2 || maxAttempts > 10) {

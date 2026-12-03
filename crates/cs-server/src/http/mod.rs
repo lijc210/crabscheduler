@@ -130,6 +130,7 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
             get(workflows::get_run).delete(workflows::remove_run),
         )
         .route("/runs", get(runs::list))
+        .route("/runs/delete", post(runs::remove_many))
         .route("/runs/{id}", get(runs::get_one).delete(runs::remove))
         .route("/runs/{id}/logs", get(runs::logs))
         .route("/scripts", get(scripts::list).post(scripts::create))
@@ -302,6 +303,12 @@ pub fn workspace_router(
         .route(
             "/settings/retention",
             put(settings::update_retention).with_state(default.clone()),
+        )
+        .route(
+            "/settings/failure-guard",
+            put(settings::update_failure_guard)
+                .layer(middleware::from_fn(auth::require_same_origin))
+                .with_state(default.clone()),
         )
         .route(
             "/settings/script-filters",

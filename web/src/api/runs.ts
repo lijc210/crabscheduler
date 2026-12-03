@@ -2,6 +2,14 @@ import type { JobRun, Page, RunLogPage, RunStatus } from '@/types'
 
 import { api } from './client'
 
+export interface DeleteRunsResult {
+  deleted: number
+  /** Still queued or running, so they were left alone. */
+  skippedActive: number
+  /** Already gone when the request arrived. */
+  missing: number
+}
+
 export interface RunQuery {
   jobId?: string
   agentId?: string
@@ -27,6 +35,8 @@ export const runsApi = {
   },
   get: (id: string) => api.get<JobRun>(`/runs/${id}`),
   remove: (id: string) => api.delete(`/runs/${encodeURIComponent(id)}`),
+  /** Delete finished runs in bulk; active ones are skipped and reported. */
+  removeMany: (ids: string[]) => api.post<DeleteRunsResult>('/runs/delete', { ids }),
   /** Live output of a running run; reading also opens the node's stream. */
   logs: (id: string, after: number, limit = 500) =>
     api.get<RunLogPage>(`/runs/${encodeURIComponent(id)}/logs?after=${after}&limit=${limit}`),

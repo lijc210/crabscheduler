@@ -20,12 +20,13 @@
         <div class="d-flex align-center ga-3 flex-wrap">
           <h1 class="page-title">{{ job.name }}</h1>
           <v-chip
-            :color="job.enabled ? 'success' : 'grey'"
+            :color="job.enabled ? 'success' : autoDisabled ? 'warning' : 'grey'"
             size="small"
             variant="tonal"
             label
+            :prepend-icon="autoDisabled ? 'mdi-shield-alert-outline' : undefined"
           >
-            {{ job.enabled ? '已启用' : '已暂停' }}
+            {{ job.enabled ? '已启用' : autoDisabled ? '连续失败停用' : '已暂停' }}
           </v-chip>
           <v-chip size="small" variant="tonal" color="secondary" label>
             {{ job.resident ? '常驻任务' : scheduleLabel(job.scheduleKind) }}
@@ -84,6 +85,14 @@
         </v-btn>
       </div>
     </div>
+
+    <v-alert v-if="autoDisabled" type="warning" variant="tonal" class="mb-5">
+      <div class="d-flex flex-wrap align-center ga-3">
+        <span>该任务连续多个执行批次全部失败，已被「连续失败保护」自动停用，定时调度已停止。排查失败原因后重新启用即可恢复。</span>
+        <v-btn v-if="canWriteWorkspace" size="small" variant="tonal" color="warning" :loading="enabling"
+          prepend-icon="mdi-play" @click="reenable">重新启用</v-btn>
+      </div>
+    </v-alert>
 
     <v-row>
       <v-col cols="12" lg="7">
@@ -148,7 +157,7 @@
               <span v-if="!job.agentIds.length" class="text-medium-emphasis">{{ Object.keys(job.labels).length ? '按标签匹配' : '不限节点' }}</span>
               <span v-else class="d-flex flex-wrap ga-1">
                 <v-chip v-for="id in job.agentIds" :key="id" size="x-small" variant="tonal" label>
-                  {{ agentNames.get(id) ?? id }}
+                  {{ agentChips.get(id) ?? id }}
                 </v-chip>
               </span>
             </div>
@@ -217,9 +226,10 @@
             <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
             <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
             <td role="cell" data-label="退出码" class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
-            <td role="cell" data-label="节点" class="mono text-caption text-medium-emphasis">
+            <td role="cell" data-label="节点" class="text-medium-emphasis"
+              :title="run.agentId ?? run.targetAgentId ?? undefined">
               <div>
-                {{ (run.agentId ?? run.targetAgentId)?.slice(0, 8) ?? '—' }}
+                {{ runAgentLabel(run) }}
                 <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
                   @click.stop="openRun(run)">查看输出</v-btn>
               </div>
@@ -309,7 +319,7 @@ import { formatArgs } from '@/utils/executionOptions'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
-import type { JobRun, JobView } from '@/types'
+import type { AgentOverview, JobRun, JobView } from '@/types'
 import {
   formatDateTime,
   formatDuration,
@@ -334,12 +344,23 @@ const residentRestartText = computed(() => {
 })
 /// 常驻任务有独立列表页，返回与删除后的跳转都跟随任务类型。
 const listPath = computed(() => (job.value?.resident ? '/daemons' : '/jobs'))
-const agentNames = ref(new Map<string, string>())
+const agents = ref<AgentOverview[]>([])
+const agentChips = computed(
+  () => new Map(agents.value.map((agent) => [agent.id, `${agent.name} · ${agent.hostname}`])),
+)
+const agentNames = computed(() => new Map(agents.value.map((agent) => [agent.id, agent.name])))
+/** Node name for the assigned (or still targeted) node, else a short id. */
+function runAgentLabel(run: JobRun) {
+  const id = run.agentId ?? run.targetAgentId
+  if (!id) return '—'
+  return agentNames.value.get(id) ?? id.slice(0, 8)
+}
 const runs = ref<JobRun[]>([])
 const totalRuns = ref(0)
 const loading = ref(false)
 const triggering = ref(false)
 const cloning = ref(false)
+const enabling = ref(false)
 const error = ref<string | null>(null)
 
 const runLimit = 20
@@ -362,6 +383,25 @@ const snackbar = reactive({
   color: 'success',
 })
 
+/// The guard turned this task off, as opposed to a manual pause.
+const autoDisabled = computed(
+  () => !job.value?.enabled && job.value?.disableReason === 'consecutive_failures',
+)
+
+async function reenable() {
+  if (!job.value) return
+  enabling.value = true
+  try {
+    await jobsApi.update(job.value.id, { enabled: true })
+    await loadAll()
+    notify('任务已重新启用，定时调度恢复')
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    enabling.value = false
+  }
+}
+
 function notify(message: string, color = 'success') {
   snackbar.message = message
   snackbar.color = color
@@ -383,16 +423,10 @@ async function loadAll() {
   error.value = null
   try {
     await Promise.all([loadJob(), loadRuns()])
-    if (job.value?.agentIds.length) {
-      void agentsApi.list().then(
-        (agents) => {
-          agentNames.value = new Map(
-            agents.map((agent) => [agent.id, `${agent.name} · ${agent.hostname}`]),
-          )
-        },
-        () => { agentNames.value = new Map() },
-      )
-    }
+    void agentsApi.list().then(
+      (list) => { agents.value = list },
+      () => { agents.value = [] },
+    )
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {

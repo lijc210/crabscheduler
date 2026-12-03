@@ -15,7 +15,7 @@
 - **分发**：Agent 主动长轮询，服务端以租约（lease）方式原子分配任务
 - **常驻任务**：保持一个常驻进程运行，异常退出自动重启；禁用或正常退出后保持停止
 - **节点选择**：按指定节点、标签或全部匹配节点执行；不选择时自动分配
-- **工作流**：多个步骤串行执行，前一步成功才会进入下一步
+- **工作流**：步骤按依赖（DAG）编排，前置步骤全部成功才接续；互不依赖的分支并行执行；每步可指定候选节点或匹配标签
 - **故障恢复**：租约过期自动标记失败；心跳超时的节点显示为离线
 - **并发控制**：单任务并发上限在 SQL 层原子校验，避免超发
 - **可观测**：结构化日志、执行输出捕获（默认每流 256 KiB，可配置）、执行节点与服务端节点的实时日志、运行中执行的实时输出、仪表盘统计
@@ -87,6 +87,26 @@ CS_HOST_PORT=18080 docker compose up -d
 ```bash
 CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 ```
+
+### Kubernetes（Helm）
+
+Chart 在 [`deploy/helm/crabscheduler`](deploy/helm/crabscheduler)：控制平面是固定单副本的
+Deployment，执行节点是 StatefulSet（Pod 名稳定，重建后不会变成新节点）。配置仍以 TOML 为
+唯一来源，由 chart 渲染进 Secret 后挂载：
+
+```bash
+helm upgrade --install crabscheduler deploy/helm/crabscheduler \
+  --namespace crabscheduler --create-namespace \
+  --set ingress.enabled=true \
+  --set 'ingress.hosts[0].host=crabscheduler.example.com' \
+  --set 'ingress.tls[0].secretName=crabscheduler-tls' \
+  --set 'ingress.tls[0].hosts[0]=crabscheduler.example.com'
+```
+
+本机免登录体验改用 `--set server.env=dev --set server.cookieSecure=false`，再
+`kubectl port-forward svc/crabscheduler-server 8080:8080`。管理员密码与 Agent 令牌由 chart
+随机生成，安装结束的 NOTES 给出读取命令；也可以复用已有 Secret 或显式指定。存储、扩容、
+备份与排查见 [`docs/kubernetes.md`](docs/kubernetes.md)。
 
 ### 独立二进制包
 
@@ -164,32 +184,32 @@ log = "info"
 
 **`cs-server.toml`**
 
-| TOML 键 | 默认值 | 说明 |
-| --- | --- | --- |
-| `bind` | `127.0.0.1:8080` | HTTP 监听地址 |
-| `agent_token` | — | 必填；与 `cs-agent.toml` 的 `token` 相同的随机令牌 |
-| `admin_username` | — | 内置管理员用户名 |
-| `admin_password` | — | 内置管理员密码，`env = "production"` 时必填 |
-| `cookie_secure` | `false` | production 必须为 `true`，否则拒绝启动；dev 可保持 `false` |
-| `env` | `production` | 运行环境，取 `production` 或 `dev`；`dev` 免登录 |
-| `log` | `info` | tracing 过滤规则；`RUST_LOG` 不再生效 |
-| `web_dir` | `web/dist` | 前端构建产物目录 |
-| `[workspaces]` | `default = "scripts"` | 工作空间 ID → 脚本目录；`--workspaces` 传 JSON 对象 |
-| `data_dir` | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份 |
-| `backup_dir` | `data_dir` 下的 `backups` | YAML 配置备份目录；默认跟随 `data_dir`，可用该键单独指定 |
+| TOML 键          | 默认值                       | 说明                                                       |
+| ---------------- | ---------------------------- | ---------------------------------------------------------- |
+| `bind`           | `127.0.0.1:8080`             | HTTP 监听地址                                              |
+| `agent_token`    | —                            | 必填；与 `cs-agent.toml` 的 `token` 相同的随机令牌         |
+| `admin_username` | —                            | 内置管理员用户名                                           |
+| `admin_password` | —                            | 内置管理员密码，`env = "production"` 时必填                |
+| `cookie_secure`  | `false`                      | production 必须为 `true`，否则拒绝启动；dev 可保持 `false` |
+| `env`            | `production`                 | 运行环境，取 `production` 或 `dev`；`dev` 免登录           |
+| `log`            | `info`                       | tracing 过滤规则；`RUST_LOG` 不再生效                      |
+| `web_dir`        | `web/dist`                   | 前端构建产物目录                                           |
+| `[workspaces]`   | `default = "scripts"`        | 工作空间 ID → 脚本目录；`--workspaces` 传 JSON 对象        |
+| `data_dir`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                           |
+| `backup_dir`     | `data_dir` 下的 `backups`    | YAML 配置备份目录；默认跟随 `data_dir`，可用该键单独指定   |
 
 **`cs-agent.toml`**
 
-| TOML 键 | 默认值 | 说明 |
-| --- | --- | --- |
-| `server_url` | `http://127.0.0.1:8080` | 控制平面地址 |
-| `token` | `dev-agent-token-change-me` | 务必改为与 `cs-server.toml` 的 `agent_token` 相同的随机令牌 |
-| `data_dir` | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此 |
-| `name` | 主机名 | 节点名称，也是节点身份（同名即同一节点） |
-| `capacity` | `8` | 启动并发容量（1–256） |
-| `log` | `info` | tracing 过滤规则；`RUST_LOG` 不再生效 |
-| `allow_plaintext_release_hosts` | `["crabscheduler-server"]` | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机 |
-| `labels` | `["env=dev","zone=local"]` | 任务匹配标签 |
+| TOML 键                         | 默认值                      | 说明                                                        |
+| ------------------------------- | --------------------------- | ----------------------------------------------------------- |
+| `server_url`                    | `http://127.0.0.1:8080`     | 控制平面地址                                                |
+| `token`                         | `dev-agent-token-change-me` | 务必改为与 `cs-server.toml` 的 `agent_token` 相同的随机令牌 |
+| `data_dir`                      | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此                        |
+| `name`                          | 主机名                      | 节点名称，也是节点身份（同名即同一节点）                    |
+| `capacity`                      | `8`                         | 启动并发容量（1–256）                                       |
+| `log`                           | `info`                      | tracing 过滤规则；`RUST_LOG` 不再生效                       |
+| `allow_plaintext_release_hosts` | `["crabscheduler-server"]`  | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机      |
+| `labels`                        | `["env=dev","zone=local"]`  | 任务匹配标签                                                |
 
 请用 `openssl rand -hex 32` 分别生成管理员密码与Agent 令牌。
 
@@ -212,8 +232,8 @@ log = "info"
 - **回调通知**：任务状态变化可推送到 Webhook（`started` / `succeeded` / `failed`），
   失败按退避重试，投递结果不影响任务状态；参数配置里可用「测试发送」先验证地址和
   请求头能否正常投递。
-- **工作流与备份**：工作流按步骤串行执行；「管理节点」支持任务、工作流、参数和用户的
-  YAML 备份与恢复。
+- **工作流与备份**：工作流步骤可声明前置步骤，形成可并行的有向无环图；「管理节点」支持任务、
+  工作流、参数和用户的 YAML 备份与恢复。
 - **执行日志**：Agent 按配置截断并回传 stdout/stderr，服务端按工作空间落盘；可设置执行记录、
   服务端版本和 Agent 本地版本的保留策略。
 - **实时输出**：执行详情分「输出」与「实时」两个页签。运行中的执行边跑边推 stdout/stderr，
@@ -253,6 +273,7 @@ make web-build    # 只构建前端
 make run          # 启动控制平面
 make agent        # 启动执行节点
 make web-dev      # 前端开发服务器（代理 /api 到 8080）
+make helm-lint    # 校验 Helm chart（helm lint + 渲染）
 ```
 
 ## Roadmap
@@ -263,11 +284,7 @@ make web-dev      # 前端开发服务器（代理 /api 到 8080）
 
 <!--- [ ] 完整 RBAC 与审计日志-->
 
-- [ ] 步骤依赖编排（DAG）
-
 <!--- [ ] 多调度中心选主（leader election）。-->
-
-- [ ] Kubernetes 部署清单（Helm / manifests）
 
 ## License
 

@@ -127,6 +127,13 @@
               <span>{{ formatDateTime(job.nextRunAt) }}</span>
               <span class="text-caption">· {{ formatRelative(job.nextRunAt) }}</span>
             </div>
+            <v-tooltip v-else-if="job.disableReason === 'consecutive_failures'" location="top" max-width="280"
+              text="连续失败达到上限后由系统自动停用，避免定时任务空转；排查原因后重新启用即可恢复调度">
+              <template #activator="{ props: tipProps }">
+                <v-chip v-bind="tipProps" size="small" color="warning" variant="tonal" label
+                  prepend-icon="mdi-shield-alert-outline">连续失败停用</v-chip>
+              </template>
+            </v-tooltip>
             <span v-else>已暂停</span>
           </td>
           <td role="cell" data-label="并发 / 超时" class="text-medium-emphasis job-num-cell">

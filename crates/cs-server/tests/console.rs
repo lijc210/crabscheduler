@@ -1098,6 +1098,117 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
 }
 
 #[tokio::test]
+async fn failure_guard_setting_defaults_to_ten_and_rejects_out_of_range_values() {
+    use StatusCode as S;
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": scripts}).to_string(),
+        "--agent-token".into(),
+        "console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin_cookie = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let admin = [("cookie", admin_cookie.as_str())];
+
+    // Shipped default: ten consecutive failed batches trips the guard.
+    let settings = json_body(
+        send(
+            &app,
+            "GET",
+            "/settings/agent-heartbeat",
+            Value::Null,
+            &admin,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(settings["autoDisableAfterFailures"], 10);
+
+    for (value, expected) in [(25, S::OK), (100, S::OK), (0, S::OK), (101, S::BAD_REQUEST)] {
+        let response = send(
+            &app,
+            "PUT",
+            "/settings/failure-guard",
+            json!({"autoDisableAfterFailures":value}),
+            &admin,
+            expected,
+        )
+        .await;
+        if expected == S::OK {
+            assert_eq!(json_body(response).await["autoDisableAfterFailures"], value);
+        }
+    }
+}
+
+#[tokio::test]
+async fn bulk_run_deletion_validates_the_target_list() {
+    use StatusCode as S;
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": scripts}).to_string(),
+        "--agent-token".into(),
+        "console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin_cookie = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let admin = [("cookie", admin_cookie.as_str())];
+
+    send(
+        &app,
+        "POST",
+        "/runs/delete",
+        json!({"ids":[]}),
+        &admin,
+        S::BAD_REQUEST,
+    )
+    .await;
+    let too_many: Vec<String> = (0..201).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    send(
+        &app,
+        "POST",
+        "/runs/delete",
+        json!({"ids":too_many}),
+        &admin,
+        S::BAD_REQUEST,
+    )
+    .await;
+
+    // An unknown id is reported instead of failing the whole request.
+    let result = json_body(
+        send(
+            &app,
+            "POST",
+            "/runs/delete",
+            json!({"ids":[uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]}),
+            &admin,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(result["deleted"], 0);
+    assert_eq!(result["missing"], 2);
+    assert_eq!(result["skippedActive"], 0);
+}
+
+#[tokio::test]
 async fn resident_retry_policy_roundtrip_and_validation() {
     use StatusCode as S;
 

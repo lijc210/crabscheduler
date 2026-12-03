@@ -2,7 +2,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">工作流任务</h1>
-      <div class="page-subtitle">按顺序执行工作流自有脚本步骤；执行节点和回调统一配置</div>
+      <div class="page-subtitle">步骤按依赖编排，前置步骤全部成功后自动接续；执行节点和回调统一配置</div>
     </div>
     <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">
       新建工作流
@@ -44,6 +44,13 @@
           <td role="cell" data-label="工作流">
             <div class="font-weight-medium">{{ workflow.name }}</div>
             <div class="text-caption text-medium-emphasis">{{ workflow.description || workflow.id.slice(0, 8) }}</div>
+            <v-tooltip v-if="workflow.disableReason === 'consecutive_failures'" location="top" max-width="280"
+              text="连续失败达到上限后由系统自动停用，避免空转；排查原因后重新启用即可恢复调度">
+              <template #activator="{ props: tipProps }">
+                <v-chip v-bind="tipProps" size="x-small" color="warning" variant="tonal" label class="mt-1"
+                  prepend-icon="mdi-shield-alert-outline">连续失败停用</v-chip>
+              </template>
+            </v-tooltip>
           </td>
           <td role="cell" data-label="调度" class="text-medium-emphasis">
             {{ scheduleText(workflow) }}
@@ -64,9 +71,12 @@
           </td>
           <td role="cell" data-label="执行步骤">
             <div class="d-flex flex-wrap align-center ga-1">
-              <template v-for="(step, index) in workflow.steps" :key="step.id">
-                <v-chip size="small" variant="tonal">{{ index + 1 }}. {{ step.name }}</v-chip>
-                <v-icon v-if="index < workflow.steps.length - 1" icon="mdi-arrow-right" size="14" />
+              <template v-for="(layer, layerIndex) in stepLayers(workflow.steps)" :key="layerIndex">
+                <v-icon v-if="layerIndex > 0" icon="mdi-arrow-right" size="14" />
+                <template v-for="(step, stepIndex) in layer" :key="step.id">
+                  <span v-if="stepIndex > 0" class="text-caption text-medium-emphasis">∥</span>
+                  <v-chip size="small" variant="tonal">{{ step.name }}</v-chip>
+                </template>
               </template>
               <span v-if="!workflow.steps.length" class="text-medium-emphasis">无步骤</span>
             </div>
@@ -177,6 +187,7 @@ import WorkflowFormDialog from '@/components/WorkflowFormDialog.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import type { AgentOverview, JobSchedulePreview, WorkflowView } from '@/types'
 import { formatDateTime, scheduleText } from '@/utils/format'
+import { stepLayers } from '@/utils/workflowGraph'
 
 const workflows = ref<WorkflowView[]>([])
 const search = ref('')
@@ -209,7 +220,8 @@ const filteredWorkflows = computed(() => {
   return workflows.value.filter((workflow) => {
     if (filterAgent.value) {
       if (selectedAgent && workflow.steps.some(step =>
-        Object.entries(step.labels).some(([key, value]) => selectedAgent.labels[key] !== value))) return false
+        (step.agentIds.length > 0 && !step.agentIds.includes(selectedAgent.id))
+        || Object.entries(step.labels).some(([key, value]) => selectedAgent.labels[key] !== value))) return false
     }
     const stepLabels = workflow.steps.flatMap(step => Object.entries(step.labels))
     if (filterLabel.value === 'none' && stepLabels.length) return false

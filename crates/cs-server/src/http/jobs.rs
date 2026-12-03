@@ -111,6 +111,7 @@ pub async fn create(
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(true),
+        disable_reason: None,
         resident: request.resident,
         resident_stopped: false,
         retry_policy: normalize_retry_policy(request.retry_policy),
@@ -245,6 +246,11 @@ pub async fn update(
     ensure_name_available(&state, &job.name, Some(job.id)).await?;
     job.updated_at = Utc::now();
     state.store.save_job(&job).await?;
+    // The store drops the marker whenever the task ends up enabled; mirror that
+    // so the response matches what was persisted.
+    if job.enabled {
+        job.disable_reason = None;
+    }
     tracing::info!(job = %job.name, id = %job.id, "job updated");
 
     let group_name = state.store.job_group_name(job.group_id).await?;
@@ -380,6 +386,7 @@ pub async fn clone_job(
         schedule_expr: job.schedule_expr.clone(),
         // Clones start disabled so a cron job does not fire before review.
         enabled: false,
+        disable_reason: None,
         resident: job.resident,
         resident_stopped: false,
         retry_policy: job.retry_policy,

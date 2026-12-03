@@ -312,7 +312,7 @@ async fn tick(
         if entry.next_due.is_some_and(|due| due <= now) {
             match state
                 .store
-                .workflow_has_online_first_step_agent(&workflow, &agents)
+                .workflow_has_online_entry_agent(&workflow, &agents)
                 .await
             {
                 Ok(true) => match state
@@ -326,7 +326,7 @@ async fn tick(
                     }
                 },
                 Ok(false) => {
-                    debug!(workflow = %workflow.name, "skipping scheduled workflow, no online agent for first step");
+                    debug!(workflow = %workflow.name, "skipping scheduled workflow, no online agent for entry step");
                 }
                 Err(err) => {
                     warn!(workflow = %workflow.name, error = %err, "could not check workflow agents");

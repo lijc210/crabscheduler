@@ -117,6 +117,39 @@
         </v-card>
       </v-col>
 
+      <v-col v-if="current" cols="12" md="6">
+        <v-card class="surface-card settings-card h-100">
+          <v-card-title class="settings-card-title">
+            <v-avatar color="deep-orange" variant="tonal" size="40"><v-icon icon="mdi-shield-alert-outline" /></v-avatar>
+            <div>
+              <div class="section-title">连续失败保护</div>
+              <div class="text-caption text-medium-emphasis font-weight-regular">连续失败的批次达到阈值后自动停用，避免定时任务空转</div>
+            </div>
+          </v-card-title>
+          <v-form @submit.prevent="saveFailureGuard">
+            <v-card-text>
+              <div class="settings-field-stack">
+                <v-text-field v-model="guardDraft" label="连续失败批次上限" type="number" min="0" :max="maxAutoDisable"
+                  step="1" suffix="批"
+                  :hint="`默认：${defaultAutoDisable} 批；当前生效：${current.autoDisableAfterFailures || '关闭'}。`"
+                  persistent-hint variant="outlined" :readonly="!isAdmin" :disabled="saving" />
+              </div>
+              <p class="text-body-2 text-medium-emphasis">
+                重试共享同一个触发批次，一批无论尝试几次只算一次失败；成功一次或手动取消都会清零。设为 0 表示关闭保护。命中后仅停止定时调度，手动运行仍然可用，重新启用即恢复。
+              </p>
+              <p v-if="guardDirty && guardValidation" class="text-error text-body-2 mt-2" role="status">{{ guardValidation }}</p>
+            </v-card-text>
+            <v-card-actions v-if="isAdmin" class="settings-actions px-4 pb-4">
+              <v-btn variant="text" :disabled="guardDraft === String(defaultAutoDisable) || saving" @click="guardDraft = String(defaultAutoDisable)">填入默认值</v-btn>
+              <v-btn variant="text" :disabled="!guardDirty || saving" @click="resetFailureGuard">撤销修改</v-btn>
+              <v-spacer />
+              <v-btn type="submit" color="primary" variant="flat" :disabled="!guardDirty || !!guardValidation || saving"
+                :loading="saving">保存保护配置</v-btn>
+            </v-card-actions>
+          </v-form>
+        </v-card>
+      </v-col>
+
       <v-col v-if="isAdmin" cols="12" md="6">
         <v-card class="surface-card settings-card h-100">
           <v-card-title class="settings-card-title">
@@ -187,6 +220,8 @@ const logFields = [
   { key: 'tailLines', label: '尾部保留行数', min: 0, max: maxLines, unit: '行', defaultValue: 1000 },
   { key: 'maxStreamKiB', label: '单流日志大小上限', min: 1, max: 10240, unit: 'KiB', defaultValue: 256 },
 ] as const
+const maxAutoDisable = 100
+const defaultAutoDisable = 10
 const maxRetention = 4_294_967_295
 const retentionFields = [
   { key: 'runRetentionDays', label: '执行记录保留天数', unit: '天', defaultValue: 30, hint: '按完成时间删除过期记录和日志，此操作不可撤销。' },
@@ -197,6 +232,7 @@ const retentionFields = [
 const draft = reactive({ pollIntervalSecs: '', checkIntervalSecs: '', offlineAfterSecs: '' })
 const logDraft = reactive({ headLines: '', tailLines: '', maxStreamKiB: '' })
 const retentionDraft = reactive({ runRetentionDays: '', scriptReleaseRetentionCount: '', agentReleaseRetentionCount: '' })
+const guardDraft = ref('')
 const route = useRoute()
 const router = useRouter()
 const tab = ref<SettingsTab>(settingsTabFromQuery(route.query.tab))
@@ -204,7 +240,7 @@ const tab = ref<SettingsTab>(settingsTabFromQuery(route.query.tab))
 /// Each tab is its own page, so the heading carries its own summary.
 const tabSubtitles: Record<SettingsTab, string> = {
   users: '控制台账号、角色与密码管理',
-  general: 'Agent 上报、日志回传、数据保留、运行时与备份恢复',
+  general: 'Agent 上报、日志回传、数据保留、连续失败保护、运行时与备份恢复',
   nodes: '控制平面进程本身的状态与运行日志',
 }
 
@@ -267,6 +303,14 @@ const logValidation = computed(() => {
   }
   return ''
 })
+const guardDirty = computed(() => guardDraft.value !== String(current.value?.autoDisableAfterFailures))
+const guardValidation = computed(() => {
+  const value = Number(guardDraft.value)
+  if (guardDraft.value === '' || !Number.isInteger(value) || value < 0 || value > maxAutoDisable) {
+    return `连续失败批次须为 0 到 ${maxAutoDisable} 之间的整数，0 表示关闭。`
+  }
+  return ''
+})
 const retentionDirty = computed(() => retentionFields.some(({ key }) => retentionDraft[key] !== String(current.value?.retention?.[key])))
 const retentionUsesDefaults = computed(() => retentionFields.every(({ key, defaultValue }) => retentionDraft[key] === String(defaultValue)))
 const retentionValidation = computed(() => {
@@ -306,6 +350,10 @@ function fillRetentionDefaults() {
   for (const { key, defaultValue } of retentionFields) retentionDraft[key] = String(defaultValue)
 }
 
+function resetFailureGuard() {
+  guardDraft.value = String(current.value?.autoDisableAfterFailures ?? defaultAutoDisable)
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -315,6 +363,7 @@ async function load() {
     resetLogCapture()
     resetRetention()
     fillRetentionDefaults()
+    resetFailureGuard()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载参数配置失败'
   } finally {
@@ -367,6 +416,21 @@ async function saveRetention() {
     showNotification('保留配置已保存。服务端自动开始检查，Agent 在下次上报时收到新配置。')
   } catch (err) {
     showNotification(err instanceof Error ? err.message : '保存保留配置失败', 'error')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function saveFailureGuard() {
+  if (saving.value || !guardDirty.value || guardValidation.value) return
+  saving.value = true
+  error.value = ''
+  try {
+    current.value = await settingsApi.saveFailureGuard(Number(guardDraft.value))
+    resetFailureGuard()
+    showNotification('连续失败保护已保存，立即生效。')
+  } catch (err) {
+    showNotification(err instanceof Error ? err.message : '保存保护配置失败', 'error')
   } finally {
     saving.value = false
   }

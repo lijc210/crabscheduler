@@ -69,6 +69,8 @@ export interface Job {
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled: boolean
+  /** 服务端自动停用的原因；手动启停时为 null 或缺失。 */
+  disableReason?: 'consecutive_failures' | null
   resident: boolean
   retryPolicy?: JobRetryPolicy | null
   maxConcurrency: number
@@ -102,6 +104,8 @@ export interface Workflow {
   scheduleKind: ScheduleKind
   scheduleExpr: string
   enabled: boolean
+  /** 服务端自动停用的原因；手动启停时为 null 或缺失。 */
+  disableReason?: 'consecutive_failures' | null
   notification: JobNotification | null
   steps: WorkflowStep[]
   createdAt: string
@@ -119,8 +123,12 @@ export interface WorkflowStep {
   maxConcurrency: number
   timeoutSecs: number
   labels: Labels
+  /** 候选节点 ID：留空表示所有满足匹配标签的节点；与标签同时设置时须同时满足。 */
+  agentIds: string[]
   execution: JobExecution | null
   retryPolicy?: JobRetryPolicy | null
+  /** 前置步骤 ID：全部成功后才排入本步骤；为空表示入口步骤。 */
+  dependsOn: string[]
 }
 
 export interface WorkflowView extends Workflow {
@@ -130,11 +138,14 @@ export interface WorkflowView extends Workflow {
 export type WorkflowRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled'
 
 export interface WorkflowRunStep {
+  id: string
   jobId: string
   jobName: string
   position: number
   status: 'waiting' | 'queued' | 'running' | 'succeeded' | 'failed' | 'skipped'
   jobRun: JobRun | null
+  /** 本次运行内前置步骤的运行步骤 ID。 */
+  dependsOn: string[]
 }
 
 export interface WorkflowRun {
@@ -317,6 +328,8 @@ export interface RuntimeSettings {
   agentHeartbeat: AgentHeartbeatPolicy
   logCapture: LogCapturePolicy
   retention: RetentionPolicy
+  /** 任务或工作流连续失败多少个批次后自动停用；0 表示关闭。 */
+  autoDisableAfterFailures: number
   updatedAt: string | null
 }
 

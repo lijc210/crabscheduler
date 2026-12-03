@@ -6,7 +6,9 @@ use cs_core::api::{
     JobSchedulePreview, SaveWorkflowRequest, SaveWorkflowStepRequest, SetWorkflowEnabledRequest,
     TriggerWorkflowResponse, WorkflowRunPage, WorkflowView,
 };
-use cs_core::model::{JobExecutionMode, TriggerKind, Workflow, WorkflowStep};
+use cs_core::model::{
+    order_workflow_steps, JobExecutionMode, StepGraphError, TriggerKind, Workflow, WorkflowStep,
+};
 use cs_core::{schedule, CsError, CsResult};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -60,6 +62,7 @@ pub async fn create(
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(true),
+        disable_reason: None,
         notification: request.notification,
         steps,
         created_at: now,
@@ -140,6 +143,8 @@ pub async fn update(
         schedule_kind: request.schedule_kind,
         schedule_expr: request.schedule_expr.trim().to_owned(),
         enabled: request.enabled.unwrap_or(existing.enabled),
+        // The store clears this whenever the workflow ends up enabled.
+        disable_reason: existing.disable_reason,
         notification: request.notification,
         steps,
         created_at: existing.created_at,
@@ -272,12 +277,12 @@ fn validate(request: &SaveWorkflowRequest) -> CsResult<()> {
     if request.steps.is_empty() || request.steps.len() > 32 {
         return Err(CsError::validation("工作流需要 1–32 个步骤"));
     }
-    if request
+    let step_ids = request
         .steps
         .iter()
         .filter_map(|step| step.id)
-        .collect::<std::collections::HashSet<_>>()
-        .len()
+        .collect::<std::collections::HashSet<_>>();
+    if step_ids.len()
         != request
             .steps
             .iter()
@@ -289,6 +294,20 @@ fn validate(request: &SaveWorkflowRequest) -> CsResult<()> {
     for step in &request.steps {
         if step.name.trim().is_empty() || step.name.trim().len() > 120 {
             return Err(CsError::validation("步骤名称必须为 1–120 个字符"));
+        }
+        for dependency in &step.depends_on {
+            if Some(*dependency) == step.id {
+                return Err(CsError::validation(format!(
+                    "步骤「{}」不能依赖自身",
+                    step.name.trim()
+                )));
+            }
+            if !step_ids.contains(dependency) {
+                return Err(CsError::validation(format!(
+                    "步骤「{}」的前置步骤不存在",
+                    step.name.trim()
+                )));
+            }
         }
         if step.script_path.is_none()
             && step.command.trim().is_empty()
@@ -341,11 +360,41 @@ async fn normalize_steps(
         if step.script_path.is_some() {
             step.working_dir = None;
         }
+        step.depends_on.sort_unstable();
+        step.depends_on.dedup();
+        step.agent_ids.sort_unstable();
+        step.agent_ids.dedup();
         step.execution = super::jobs::normalized_execution(state, step.execution).await?;
         step.retry_policy = super::jobs::normalize_retry_policy(step.retry_policy);
         normalized.push(step.into_step());
     }
-    Ok(normalized)
+    // Store steps in dependency order so the saved `position` reads top-down and
+    // the scheduler's tie-breaker matches what the editor showed.
+    let order =
+        order_workflow_steps(&normalized).map_err(|error| graph_error(&normalized, error))?;
+    let mut by_id = normalized
+        .into_iter()
+        .map(|step| (step.id, step))
+        .collect::<std::collections::HashMap<_, _>>();
+    Ok(order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect())
+}
+
+fn graph_error(steps: &[WorkflowStep], error: StepGraphError) -> ApiError {
+    let message = match error {
+        StepGraphError::UnknownDependency(id) => format!("前置步骤 `{id}` 不在工作流中"),
+        StepGraphError::Cycle(id) => {
+            let name = steps
+                .iter()
+                .find(|step| step.id == id)
+                .map(|step| step.name.as_str())
+                .unwrap_or("未知步骤");
+            format!("步骤「{name}」的前置依赖形成了循环")
+        }
+    };
+    ApiError::from(CsError::validation(message))
 }
 
 fn to_view(workflow: Workflow) -> WorkflowView {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -325,6 +325,31 @@ pub struct JobGroup {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Why the server turned a task or workflow off by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DisableReason {
+    /// The consecutive-failure guard tripped: every recent batch failed.
+    ConsecutiveFailures,
+}
+
+impl DisableReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsecutiveFailures => "consecutive_failures",
+        }
+    }
+
+    /// Parse a stored value; unknown values are ignored so a newer server's
+    /// reason never breaks an older reader.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "consecutive_failures" => Some(Self::ConsecutiveFailures),
+            _ => None,
+        }
+    }
+}
+
 /// A scheduled unit of work owned by the control plane.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -352,6 +377,10 @@ pub struct Job {
     pub schedule_kind: ScheduleKind,
     pub schedule_expr: String,
     pub enabled: bool,
+    /// Set when the server disabled this task itself, cleared whenever it is
+    /// enabled again. Absent for tasks a user paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_reason: Option<DisableReason>,
     /// Keep one long-running execution alive and restart it after failures.
     #[serde(default)]
     pub resident: bool,
@@ -444,6 +473,10 @@ pub struct Workflow {
     pub schedule_kind: ScheduleKind,
     pub schedule_expr: String,
     pub enabled: bool,
+    /// Set when the server disabled this workflow itself, cleared whenever it
+    /// is enabled again. Absent for workflows a user paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_reason: Option<DisableReason>,
     #[serde(default)]
     pub notification: Option<JobNotification>,
     #[serde(default)]
@@ -471,10 +504,104 @@ pub struct WorkflowStep {
     pub timeout_secs: i64,
     #[serde(default)]
     pub labels: Labels,
+    /// Nodes this step may run on. Empty means any node matching `labels`.
+    /// When both are set the node must match the list and every label.
+    #[serde(default)]
+    pub agent_ids: Vec<Uuid>,
     #[serde(default)]
     pub execution: Option<JobExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_policy: Option<JobRetryPolicy>,
+    /// Steps that must succeed before this step may be queued. Empty means the
+    /// step is an entry point of the workflow graph.
+    #[serde(default)]
+    pub depends_on: Vec<Uuid>,
+}
+
+/// A step of one workflow run, snapshotted when the run was queued.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunStep {
+    pub id: Uuid,
+    pub job_id: Uuid,
+    pub job_name: String,
+    pub position: i64,
+    pub status: String,
+    pub job_run: Option<JobRun>,
+    /// Run-step ids this step waits for; resolved from the definition on queue.
+    #[serde(default)]
+    pub depends_on: Vec<Uuid>,
+}
+
+/// Why a workflow's step graph cannot be executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepGraphError {
+    /// A dependency points at a step that is not part of the same workflow.
+    UnknownDependency(Uuid),
+    /// Following dependencies from this step loops back to itself.
+    Cycle(Uuid),
+}
+
+/// Order `steps` so that every step follows the steps it depends on.
+///
+/// Ties keep the input order, so a workflow without dependencies preserves the
+/// order it was saved in and independent branches stay grouped. Returns the
+/// first step that cannot be resolved when a dependency is unknown or a cycle
+/// makes the graph unschedulable.
+pub fn order_workflow_steps(steps: &[WorkflowStep]) -> Result<Vec<Uuid>, StepGraphError> {
+    let graph = steps
+        .iter()
+        .map(|step| (step.id, step.depends_on.clone()))
+        .collect::<Vec<_>>();
+    order_step_graph(&graph)
+}
+
+/// Topologically order `(step id, dependencies)` pairs; see
+/// [`order_workflow_steps`].
+pub fn order_step_graph(steps: &[(Uuid, Vec<Uuid>)]) -> Result<Vec<Uuid>, StepGraphError> {
+    let known: HashSet<Uuid> = steps.iter().map(|(id, _)| *id).collect();
+    for (id, dependencies) in steps {
+        for dependency in dependencies {
+            if dependency == id {
+                return Err(StepGraphError::Cycle(*id));
+            }
+            if !known.contains(dependency) {
+                return Err(StepGraphError::UnknownDependency(*dependency));
+            }
+        }
+    }
+    let dependencies: HashMap<Uuid, &[Uuid]> = steps
+        .iter()
+        .map(|(id, list)| (*id, list.as_slice()))
+        .collect();
+    let mut ordered = Vec::with_capacity(steps.len());
+    let mut done: HashSet<Uuid> = HashSet::with_capacity(steps.len());
+    while ordered.len() < steps.len() {
+        let mut scheduled = false;
+        for (id, _) in steps {
+            if done.contains(id) {
+                continue;
+            }
+            let ready = dependencies
+                .get(id)
+                .is_none_or(|list| list.iter().all(|dependency| done.contains(dependency)));
+            if ready {
+                ordered.push(*id);
+                done.insert(*id);
+                scheduled = true;
+            }
+        }
+        if !scheduled {
+            // Everything left waits on something that is also left: that is a cycle.
+            let stuck = steps
+                .iter()
+                .map(|(id, _)| *id)
+                .find(|id| !done.contains(id))
+                .unwrap_or_default();
+            return Err(StepGraphError::Cycle(stuck));
+        }
+    }
+    Ok(ordered)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -490,16 +617,6 @@ pub struct WorkflowRun {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub steps: Vec<WorkflowRunStep>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkflowRunStep {
-    pub job_id: Uuid,
-    pub job_name: String,
-    pub position: i64,
-    pub status: String,
-    pub job_run: Option<JobRun>,
 }
 
 /// A registered executor node.
@@ -553,5 +670,36 @@ mod tests {
         assert_eq!(exponential.delay_after(3), 40);
         assert_eq!(exponential.delay_after(9), 2_560);
         assert_eq!(exponential.delay_after(30), MAX_RETRY_DELAY_SECS);
+    }
+
+    #[test]
+    fn step_graph_orders_dependencies_before_dependents() {
+        let fan_in = Uuid::new_v4();
+        let branch_a = Uuid::new_v4();
+        let branch_b = Uuid::new_v4();
+        let graph = vec![
+            (fan_in, vec![branch_a, branch_b]),
+            (branch_a, vec![]),
+            (branch_b, vec![]),
+        ];
+        let order = order_step_graph(&graph).unwrap();
+        assert_eq!(order, vec![branch_a, branch_b, fan_in]);
+
+        // Missing dependencies and cycles are rejected, never silently dropped.
+        let dangling = vec![(branch_a, vec![Uuid::new_v4()])];
+        assert!(matches!(
+            order_step_graph(&dangling),
+            Err(StepGraphError::UnknownDependency(_))
+        ));
+        let cyclic = vec![(branch_a, vec![branch_b]), (branch_b, vec![branch_a])];
+        assert!(matches!(
+            order_step_graph(&cyclic),
+            Err(StepGraphError::Cycle(_))
+        ));
+        let self_referential = vec![(branch_a, vec![branch_a])];
+        assert!(matches!(
+            order_step_graph(&self_referential),
+            Err(StepGraphError::Cycle(_))
+        ));
     }
 }

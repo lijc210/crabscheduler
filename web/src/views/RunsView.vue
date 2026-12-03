@@ -64,9 +64,27 @@
   </v-card>
 
   <v-card class="surface-card">
+    <div v-if="canWriteWorkspace && selectedIds.length" class="bulk-bar d-flex flex-wrap align-center ga-2 px-5 pt-4">
+      <v-icon icon="mdi-check-circle-outline" color="primary" size="18" />
+      <span class="text-body-2">已选 {{ selectedIds.length }} 条</span>
+      <v-btn size="small" variant="text" @click="clearSelection">取消选择</v-btn>
+      <v-spacer />
+      <v-btn size="small" color="error" variant="tonal" prepend-icon="mdi-delete-sweep-outline"
+        @click="bulkDeleteOpen = true">批量删除</v-btn>
+    </div>
     <ResponsiveTable label="执行记录列表">
       <thead>
         <tr>
+          <th v-if="canWriteWorkspace" class="text-left run-select-cell">
+            <v-checkbox-btn
+              density="compact"
+              :model-value="allSelected"
+              :indeterminate="someSelected"
+              :disabled="selectableRuns.length === 0"
+              aria-label="选择本页可删除的记录"
+              @update:model-value="toggleAll"
+            />
+          </th>
           <th class="text-left">任务</th>
           <th class="text-left">状态</th>
           <th class="text-left">触发</th>
@@ -87,6 +105,15 @@
           @click="openRun(run)"
           @keydown.enter.self="openRun(run)"
         >
+          <td v-if="canWriteWorkspace" role="cell" class="run-select-cell" @click.stop>
+            <v-checkbox-btn
+              density="compact"
+              :model-value="selectedIds.includes(run.id)"
+              :disabled="!isDeletable(run)"
+              :aria-label="`选择执行记录 ${run.id}`"
+              @update:model-value="toggleRow(run)"
+            />
+          </td>
           <td role="cell">
             <router-link
               :to="`/jobs/${run.jobId}`"
@@ -102,8 +129,9 @@
             <div v-if="run.attempt > 1" class="text-caption text-medium-emphasis">第 {{ run.attempt }} 次</div>
           </td>
           <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
-          <td role="cell" data-label="节点" class="mono text-caption text-medium-emphasis">
-            {{ (run.agentId ?? run.targetAgentId)?.slice(0, 8) ?? '—' }}
+          <td role="cell" data-label="节点" class="text-medium-emphasis"
+            :title="run.agentId ?? run.targetAgentId ?? undefined">
+            {{ agentLabel(run) }}
           </td>
           <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
           <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
@@ -125,7 +153,7 @@
           </td>
         </tr>
         <tr v-if="!loading && runs.length === 0" role="row">
-          <td :colspan="canWriteWorkspace ? 8 : 7" role="cell">
+          <td :colspan="canWriteWorkspace ? 9 : 7" role="cell">
             <div class="empty-hint">没有符合条件的{{ recordKindLabel }}记录。</div>
           </td>
         </tr>
@@ -172,6 +200,23 @@
         <v-spacer />
         <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
         <v-btn color="error" variant="tonal" :loading="deleting" @click="confirmDelete">删除</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-dialog v-model="bulkDeleteOpen" max-width="480" :persistent="bulkDeleting">
+    <v-card class="surface-card">
+      <v-card-title class="px-5 pt-5">批量删除 {{ selectedIds.length }} 条执行记录？</v-card-title>
+      <v-card-text class="px-5 text-medium-emphasis">
+        <p class="text-body-2 mb-2">删除后这些记录及其输出日志将永久消失，无法恢复。</p>
+        <p class="text-body-2">排队中或运行中的记录会自动跳过，不会中断正在执行的任务。</p>
+      </v-card-text>
+      <v-card-actions class="px-5 pb-4">
+        <v-spacer />
+        <v-btn variant="text" :disabled="bulkDeleting" @click="bulkDeleteOpen = false">取消</v-btn>
+        <v-btn color="error" variant="tonal" :loading="bulkDeleting" @click="confirmBulkDelete">
+          删除 {{ selectedIds.length }} 条
+        </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -226,6 +271,19 @@ const runDialogOpen = ref(false)
 const runToDelete = ref<JobRun | null>(null)
 const deleteOpen = ref(false)
 const deleting = ref(false)
+
+// Bulk deletion: only finished rows are selectable, and the selection is
+// pruned on every load so an auto-refresh cannot keep a vanished row selected.
+const selectedIds = ref<string[]>([])
+const bulkDeleteOpen = ref(false)
+const bulkDeleting = ref(false)
+const selectableRuns = computed(() => runs.value.filter(isDeletable))
+const allSelected = computed(
+  () => selectableRuns.value.length > 0 && selectableRuns.value.every((run) => selectedIds.value.includes(run.id)),
+)
+const someSelected = computed(
+  () => !allSelected.value && selectableRuns.value.some((run) => selectedIds.value.includes(run.id)),
+)
 const snackbar = reactive({ open: false, message: '', color: 'success' as 'success' | 'error' })
 
 function notify(message: string, color: 'success' | 'error' = 'success') {
@@ -251,6 +309,15 @@ const jobOptions = computed(() => [
     .filter((job) => job.resident === isDaemonView.value)
     .map((job) => ({ title: job.name, value: job.id })),
 ])
+const agentNames = computed(
+  () => new Map(agents.value.map((agent) => [agent.id, agent.name])),
+)
+/** Node name for the assigned (or still targeted) node, else a short id. */
+function agentLabel(run: JobRun) {
+  const id = run.agentId ?? run.targetAgentId
+  if (!id) return '—'
+  return agentNames.value.get(id) ?? id.slice(0, 8)
+}
 const agentOptions = computed(() => {
   const options = [
     { title: '全部节点', value: '' },
@@ -285,6 +352,10 @@ async function load() {
     if (id !== requestId) return
     runs.value = result.items
     total.value = result.total
+    if (selectedIds.value.length) {
+      const deletable = new Set(result.items.filter(isDeletable).map((run) => run.id))
+      selectedIds.value = selectedIds.value.filter((id) => deletable.has(id))
+    }
   } catch (err) {
     if (id === requestId) error.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -303,6 +374,7 @@ async function loadJobs() {
 function goPage(delta: number) {
   const next = offset.value + delta * limit
   if (next < 0) return
+  clearSelection()
   offset.value = next
   void load()
 }
@@ -312,10 +384,65 @@ function openRun(run: JobRun) {
   runDialogOpen.value = true
 }
 
+/// Queued and running rows must not be deleted: the agent still owns them.
+function isDeletable(run: JobRun) {
+  return run.status !== 'queued' && run.status !== 'running'
+}
+
+function toggleRow(run: JobRun) {
+  selectedIds.value = selectedIds.value.includes(run.id)
+    ? selectedIds.value.filter((id) => id !== run.id)
+    : [...selectedIds.value, run.id]
+}
+
+function toggleAll(value: boolean | null) {
+  const pageIds = selectableRuns.value.map((run) => run.id)
+  selectedIds.value = value
+    ? [...new Set([...selectedIds.value, ...pageIds])]
+    : selectedIds.value.filter((id) => !pageIds.includes(id))
+}
+
+function clearSelection() {
+  selectedIds.value = []
+}
+
+async function confirmBulkDelete() {
+  const ids = [...selectedIds.value]
+  if (!ids.length || bulkDeleting.value) return
+  bulkDeleting.value = true
+  try {
+    const result = await runsApi.removeMany(ids)
+    bulkDeleteOpen.value = false
+    clearSelection()
+    const skipped = [
+      result.skippedActive ? `${result.skippedActive} 条排队中或运行中` : '',
+      result.missing ? `${result.missing} 条已不存在` : '',
+    ].filter(Boolean)
+    notify(
+      `已删除 ${result.deleted} 条执行记录${skipped.length ? `；跳过 ${skipped.join('、')}` : ''}`,
+      result.deleted > 0 ? 'success' : 'error',
+    )
+    await reloadAfterDeletion()
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    bulkDeleting.value = false
+  }
+}
+
 function openDelete(run: JobRun) {
   if (!canWriteWorkspace.value) return
   runToDelete.value = run
   deleteOpen.value = true
+}
+
+/// Reload, stepping back one page when the current page was emptied.
+async function reloadAfterDeletion() {
+  await load()
+  if (runs.value.length === 0 && offset.value > 0) {
+    offset.value = Math.max(0, offset.value - limit)
+    await load()
+  }
 }
 
 async function confirmDelete() {
@@ -326,7 +453,7 @@ async function confirmDelete() {
     await runsApi.remove(run.id)
     deleteOpen.value = false
     notify('执行记录已删除')
-    await load()
+    await reloadAfterDeletion()
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
@@ -335,6 +462,7 @@ async function confirmDelete() {
 }
 
 watch([filterJob, filterAgent, filterStatus], () => {
+  clearSelection()
   offset.value = 0
   void load()
 })
@@ -342,6 +470,7 @@ watch([filterJob, filterAgent, filterStatus], () => {
 // 两类记录共用同一个组件实例，切换标签不会重新挂载，因此这里重置分页与任务
 // 筛选（两类任务互不相交）并主动重新拉取，否则列表会停留在上一个标签的数据。
 watch(isDaemonView, () => {
+  clearSelection()
   offset.value = 0
   runDialogOpen.value = false
   const hadJobFilter = filterJob.value !== ''
@@ -361,6 +490,17 @@ const refreshSecs = useAutoRefresh('runs', load, () => !loading.value)
 </script>
 
 <style scoped>
+.run-select-cell {
+  width: 48px;
+  padding-inline: 0 !important;
+}
+
+@media (max-width: 599.98px) {
+  .run-select-cell {
+    width: auto;
+  }
+}
+
 .run-filter {
   flex: 1 1 160px;
   max-width: 200px;

@@ -4,7 +4,10 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use cs_core::api::{Page, RunLogPage, RunLogQuery, MAX_RUN_LOG_ENTRIES};
+use cs_core::api::{
+    DeleteRunsRequest, DeleteRunsResult, Page, RunLogPage, RunLogQuery, MAX_BULK_RUN_DELETES,
+    MAX_RUN_LOG_ENTRIES,
+};
 use cs_core::model::{JobRun, RunStatus};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -121,6 +124,46 @@ pub async fn remove(
     state.store.delete_run(id).await?;
     tracing::info!(%id, "run deleted");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Delete up to [`MAX_BULK_RUN_DELETES`] runs in one request.
+///
+/// Runs that are still queued or running are reported instead of failing the
+/// request, so clearing a page never leaves the operator with nothing deleted.
+#[utoipa::path(
+    post,
+    path = "/api/v1/runs/delete",
+    tag = "Jobs",
+    security(("ConsoleSession" = [])),
+    request_body = DeleteRunsRequest,
+    responses(
+        (status = 200, description = "Bulk deletion summary", body = DeleteRunsResult),
+        (status = 400, description = "No ids, too many ids, or a malformed id"),
+    )
+)]
+pub async fn remove_many(
+    State(state): State<AppState>,
+    Json(request): Json<DeleteRunsRequest>,
+) -> Result<Json<DeleteRunsResult>, ApiError> {
+    let mut ids = request.ids;
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err(ApiError::bad_request("请选择要删除的执行记录"));
+    }
+    if ids.len() > MAX_BULK_RUN_DELETES {
+        return Err(ApiError::bad_request(format!(
+            "一次最多删除 {MAX_BULK_RUN_DELETES} 条执行记录"
+        )));
+    }
+    let result = state.store.delete_runs(&ids).await?;
+    tracing::info!(
+        deleted = result.deleted,
+        skipped_active = result.skipped_active,
+        missing = result.missing,
+        "runs deleted"
+    );
+    Ok(Json(result))
 }
 
 /// Live output of a running execution.

@@ -607,6 +607,9 @@ impl BackupService {
                             .map_err(|error| CsError::validation(error.message()))?;
                         }
                         crate::http::jobs::validate_job(&job)?;
+                        // A restored definition may be edited by hand; only a
+                        // disabled task keeps a server-side disable reason.
+                        job.disable_reason = job.disable_reason.filter(|_| !job.enabled);
                         let exists: bool =
                             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)")
                                 .bind(job.id.to_string())
@@ -665,6 +668,16 @@ impl BackupService {
                 BackupKind::Workflows => {
                     let mut seen = std::collections::HashSet::new();
                     for item in items {
+                        // Workflows written before step DAGs have no `dependsOn` key at all;
+                        // their steps only ever ran as a chain, so restore them that way
+                        // instead of turning every step into a parallel entry point.
+                        let declares_dependencies = item
+                            .get("workflow")
+                            .and_then(|workflow| workflow.get("steps"))
+                            .and_then(Value::as_array)
+                            .is_some_and(|steps| {
+                                steps.iter().any(|step| step.get("dependsOn").is_some())
+                            });
                         let mut workflow: Workflow = serde_json::from_value(
                             item.get("workflow").cloned().ok_or_else(|| {
                                 CsError::validation("工作流条目缺少 workflow 对象")
@@ -677,6 +690,7 @@ impl BackupService {
                         if workflow.steps.is_empty() {
                             if let Some(legacy_steps) = item.get("steps").and_then(Value::as_array)
                             {
+                                let mut previous: Option<Uuid> = None;
                                 for legacy in legacy_steps {
                                     let job: Job = serde_json::from_value(legacy.clone()).map_err(
                                         |error| {
@@ -688,8 +702,9 @@ impl BackupService {
                                     if workflow.notification.is_none() {
                                         workflow.notification = job.notification.clone();
                                     }
+                                    let id = Uuid::new_v4();
                                     workflow.steps.push(WorkflowStep {
-                                        id: Uuid::new_v4(),
+                                        id,
                                         name: job.name,
                                         description: job.description,
                                         command: job.command,
@@ -699,10 +714,22 @@ impl BackupService {
                                         max_concurrency: job.max_concurrency,
                                         timeout_secs: job.timeout_secs,
                                         labels: job.labels,
+                                        // Legacy steps kept their own node targets.
+                                        agent_ids: job.agent_ids,
                                         execution: job.execution,
                                         retry_policy: job.retry_policy,
+                                        // Old workflows ran as a chain.
+                                        depends_on: previous.into_iter().collect(),
                                     });
+                                    previous = Some(id);
                                 }
+                            }
+                        }
+                        if !declares_dependencies {
+                            let mut previous: Option<Uuid> = None;
+                            for step in &mut workflow.steps {
+                                step.depends_on = previous.into_iter().collect();
+                                previous = Some(step.id);
                             }
                         }
                         if workflow.steps.is_empty()
@@ -797,6 +824,29 @@ impl BackupService {
                                 )));
                             }
                         }
+                        let step_order = cs_core::model::order_workflow_steps(&workflow.steps)
+                            .map_err(|error| match error {
+                                cs_core::model::StepGraphError::UnknownDependency(_) => {
+                                    CsError::validation(format!(
+                                        "工作流 {} 的步骤依赖了不存在的前置步骤",
+                                        workflow.name
+                                    ))
+                                }
+                                cs_core::model::StepGraphError::Cycle(_) => CsError::validation(
+                                    format!("工作流 {} 的步骤依赖形成了循环", workflow.name),
+                                ),
+                            })?;
+                        let mut steps_by_id = workflow
+                            .steps
+                            .drain(..)
+                            .map(|step| (step.id, step))
+                            .collect::<std::collections::HashMap<_, _>>();
+                        workflow.steps = step_order
+                            .into_iter()
+                            .filter_map(|id| steps_by_id.remove(&id))
+                            .collect();
+                        workflow.disable_reason =
+                            workflow.disable_reason.filter(|_| !workflow.enabled);
                         workflow.updated_at = Utc::now();
                         state.store.save_workflow(&workflow).await?;
                         imported += 1;
