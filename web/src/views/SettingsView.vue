@@ -155,7 +155,7 @@
       </v-window-item>
     </v-window>
 
-    <v-snackbar v-model="notificationOpen" color="success" timeout="3000" location="bottom right">
+    <v-snackbar v-model="notificationOpen" :color="notificationColor" timeout="3000" location="bottom right">
       {{ notificationMessage }}
     </v-snackbar>
   </div>
@@ -227,9 +227,11 @@ const saving = ref(false)
 const error = ref('')
 const notificationOpen = ref(false)
 const notificationMessage = ref('')
+const notificationColor = ref<'success' | 'error'>('success')
 
-function showNotification(message: string) {
+function showNotification(message: string, color: 'success' | 'error' = 'success') {
   notificationMessage.value = message
+  notificationColor.value = color
   notificationOpen.value = true
 }
 
@@ -329,7 +331,7 @@ async function save() {
     reset()
     showNotification('配置已保存。服务端立即采用新策略，Agent 在下一次上报时收到新的上报间隔。')
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '保存失败'
+    showNotification(err instanceof Error ? err.message : '保存失败', 'error')
   } finally {
     saving.value = false
   }
@@ -344,7 +346,7 @@ async function saveLogCapture() {
     resetLogCapture()
     showNotification('日志配置已保存，Agent 在下次领取任务时采用新配置。')
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '保存日志配置失败'
+    showNotification(err instanceof Error ? err.message : '保存日志配置失败', 'error')
   } finally {
     saving.value = false
   }
@@ -364,7 +366,7 @@ async function saveRetention() {
     resetRetention()
     showNotification('保留配置已保存。服务端自动开始检查，Agent 在下次上报时收到新配置。')
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '保存保留配置失败'
+    showNotification(err instanceof Error ? err.message : '保存保留配置失败', 'error')
   } finally {
     saving.value = false
   }

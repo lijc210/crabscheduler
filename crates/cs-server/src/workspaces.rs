@@ -27,13 +27,15 @@ pub(crate) fn catalog(default_id: String, states: &Workspaces) -> WorkspaceCatal
 }
 
 fn configured_dirs(value: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    let text = value.to_str().context("CS_WORKSPACES must be UTF-8")?;
+    let text = value
+        .to_str()
+        .context("`[workspaces]` in cs-server.toml must be UTF-8")?;
     // Only a JSON object is accepted: `{"default":"scripts","ops":"/srv/ops-scripts"}`.
     // A bare path such as `scripts` is rejected so workspace IDs are always explicit.
     if !text.trim_start().starts_with('{') {
         anyhow::bail!(
-            "CS_WORKSPACES must be a JSON object mapping workspace IDs to directories, \
-             e.g. {{\"default\":\"scripts\"}}"
+            "--scripts-dir / --workspaces must be a JSON object mapping workspace IDs to \
+             directories, e.g. {{\"default\":\"scripts\"}}"
         );
     }
     // Visit entries directly so duplicate IDs are rejected instead of silently overwritten.
@@ -65,7 +67,7 @@ fn configured_dirs(value: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let mut parser = serde_json::Deserializer::from_str(text);
     let dirs = parser
         .deserialize_map(Directories)
-        .context("invalid CS_WORKSPACES")?;
+        .context("invalid --scripts-dir / --workspaces value")?;
     parser.end()?;
     anyhow::ensure!(!dirs.is_empty(), "configure at least one workspace");
     Ok(dirs)
@@ -101,7 +103,7 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     let dirs = configured_dirs(&config.scripts_dir)?;
     anyhow::ensure!(
         config.agent_token != "dev-agent-token-change-me" && config.agent_token.len() >= 16,
-        "CS_AGENT_TOKEN must be non-default and at least 16 characters"
+        "agent_token must be non-default and at least 16 characters"
     );
     let mut roots = BTreeMap::new();
     for (id, dir) in &dirs {
@@ -128,7 +130,7 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
     let releases = tokio::fs::canonicalize(&release_dir).await?;
     anyhow::ensure!(
         !roots.values().any(|root| releases.starts_with(root)),
-        "CS_SERVER_DATA_DIR must be outside all script directories"
+        "data_dir must be outside all script directories"
     );
     tokio::fs::create_dir_all(&config.backup_dir).await?;
     #[cfg(unix)]
@@ -142,20 +144,20 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         !roots
             .values()
             .any(|root| backups.starts_with(root) || root.starts_with(&backups)),
-        "CS_BACKUP_DIR must be outside all script directories"
+        "backup_dir must be outside all script directories"
     );
     anyhow::ensure!(
         !backups.starts_with(&releases) && !releases.starts_with(&backups),
-        "CS_BACKUP_DIR must not overlap CS_SERVER_DATA_DIR"
+        "backup_dir must not overlap data_dir"
     );
     if let Ok(web) = tokio::fs::canonicalize(&config.web_dir).await {
         anyhow::ensure!(
             !releases.starts_with(&web),
-            "CS_SERVER_DATA_DIR must not be served as static content"
+            "data_dir must not be served as static content"
         );
         anyhow::ensure!(
             !backups.starts_with(&web) && !web.starts_with(&backups),
-            "CS_BACKUP_DIR must not be served as static content"
+            "backup_dir must not be served as static content"
         );
     }
     let database_url = config.database_url();
@@ -184,16 +186,16 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces)> {
         let run_logs = crate::run_logs::directory(&primary_path);
         anyhow::ensure!(
             !backups.starts_with(&primary_path) && !primary_path.starts_with(&backups),
-            "CS_BACKUP_DIR must not overlap the primary database"
+            "backup_dir must not overlap the primary database"
         );
         anyhow::ensure!(
             !backups.starts_with(&run_logs) && !run_logs.starts_with(&backups),
-            "CS_BACKUP_DIR must not overlap run logs"
+            "backup_dir must not overlap run logs"
         );
         if let Some(storage) = &storage {
             anyhow::ensure!(
                 !backups.starts_with(storage) && !storage.starts_with(&backups),
-                "CS_BACKUP_DIR must not overlap workspace databases"
+                "backup_dir must not overlap workspace databases"
             );
         }
     }

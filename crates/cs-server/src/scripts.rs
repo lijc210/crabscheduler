@@ -1,6 +1,6 @@
 //! Filesystem-backed script library exposed by the web UI.
 //!
-//! Only regular files and directories under `CS_WORKSPACES` are exposed.
+//! Only regular files and directories under `[workspaces]` roots are exposed.
 //! Hidden entries and symbolic links are not traversed.
 
 use std::io;
@@ -168,6 +168,46 @@ impl ScriptStore {
             .await
             .map_err(|err| creation_error(&name, "创建目录失败", err))?;
         Ok(name)
+    }
+
+    /// Delete one regular script. Symlinks and directories are never followed.
+    pub async fn delete(&self, name: &str) -> CsResult<()> {
+        let name = normalize_path(name)?;
+        let path = self.resolve_path(&name).await?;
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(CsError::not_found(format!("脚本 {name} 不存在")));
+            }
+            Err(err) => return Err(io_error("读取脚本信息失败", err)),
+        };
+        if metadata.is_symlink() || !metadata.is_file() {
+            return Err(CsError::validation(format!("{name} 不是普通文件")));
+        }
+        tokio::fs::remove_file(&path)
+            .await
+            .map_err(|err| io_error("删除脚本失败", err))
+    }
+
+    /// Delete a script directory and everything below it. The leaf itself and
+    /// every parent are checked without following links; `remove_dir_all`
+    /// removes nested symlinks themselves, never their targets.
+    pub async fn delete_directory(&self, name: &str) -> CsResult<()> {
+        let name = normalize_path(name)?;
+        let path = self.resolve_path(&name).await?;
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(CsError::not_found(format!("目录 {name} 不存在")));
+            }
+            Err(err) => return Err(io_error("读取目录信息失败", err)),
+        };
+        if metadata.is_symlink() || !metadata.is_dir() {
+            return Err(CsError::validation(format!("{name} 不是普通目录")));
+        }
+        tokio::fs::remove_dir_all(&path)
+            .await
+            .map_err(|err| io_error("删除目录失败", err))
     }
 
     async fn write_script(&self, name: &str, content: &str, new: bool) -> CsResult<ScriptDetail> {
@@ -389,6 +429,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deletes_scripts_and_non_empty_directories() {
+        let root = temp_dir();
+        let store = ScriptStore::new(&root);
+        store.create_directory("部署").await.unwrap();
+        store.create_directory("部署/子目录").await.unwrap();
+        store.create("部署/一.sh").await.unwrap();
+        store.create("部署/子目录/二.sh").await.unwrap();
+
+        store.delete("部署/一.sh").await.unwrap();
+        assert!(matches!(
+            store.read("部署/一.sh").await,
+            Err(CsError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete("部署/一.sh").await,
+            Err(CsError::NotFound(_))
+        ));
+
+        assert!(matches!(
+            store.delete("部署").await,
+            Err(CsError::Validation(_))
+        ));
+
+        store.delete_directory("部署").await.unwrap();
+        let listed = store.list().await.unwrap();
+        assert!(listed.items.is_empty() && listed.directories.is_empty());
+        assert!(matches!(
+            store.delete_directory("部署").await,
+            Err(CsError::NotFound(_))
+        ));
+
+        for path in ["", "/", "..", "部署/../一.sh"] {
+            assert!(store.delete(path).await.is_err(), "must reject {path:?}");
+            assert!(
+                store.delete_directory(path).await.is_err(),
+                "must reject {path:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn missing_script_is_not_found() {
         let root = temp_dir();
         let store = ScriptStore::new(&root);
@@ -452,7 +534,9 @@ mod tests {
         for name in ["linked-dir/run.sh", "linked.sh"] {
             assert!(store.read(name).await.is_err());
             assert!(store.write(name, "changed").await.is_err());
+            assert!(store.delete(name).await.is_err());
         }
+        assert!(store.delete_directory("linked-dir").await.is_err());
         assert!(store.create_directory("linked-dir/new").await.is_err());
         assert!(!outside.join("new").exists());
         assert_eq!(

@@ -108,6 +108,7 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
             get(jobs::get_one).patch(jobs::update).delete(jobs::remove),
         )
         .route("/jobs/{id}/trigger", post(jobs::trigger))
+        .route("/jobs/{id}/clone", post(jobs::clone_job))
         .route("/jobs/{id}/schedule-preview", get(jobs::schedule_preview))
         .route("/jobs/{id}/runs", get(jobs::runs))
         .route("/workflows", get(workflows::list).post(workflows::create))
@@ -124,15 +125,24 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         )
         .route("/workflows/{id}/trigger", post(workflows::trigger))
         .route("/workflow-runs", get(workflows::list_runs))
-        .route("/workflow-runs/{id}", get(workflows::get_run))
+        .route(
+            "/workflow-runs/{id}",
+            get(workflows::get_run).delete(workflows::remove_run),
+        )
         .route("/runs", get(runs::list))
-        .route("/runs/{id}", get(runs::get_one))
+        .route("/runs/{id}", get(runs::get_one).delete(runs::remove))
         .route("/runs/{id}/logs", get(runs::logs))
         .route("/scripts", get(scripts::list).post(scripts::create))
         .route("/script-directories", post(scripts::create_directory))
         .route(
+            "/script-directories/{*name}",
+            delete(scripts::remove_directory),
+        )
+        .route(
             "/scripts/{*name}",
-            get(scripts::get_one).put(scripts::update),
+            get(scripts::get_one)
+                .put(scripts::update)
+                .delete(scripts::remove),
         )
         .route("/agents", get(agents::list))
         .route("/agents/heartbeat-policy", get(agents::heartbeat_policy))
@@ -235,6 +245,13 @@ pub fn workspace_router(
             get(webhook_settings::list)
                 .put(webhook_settings::save)
                 .layer(DefaultBodyLimit::max(256 * 1024))
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(default.clone()),
+        )
+        .route(
+            "/settings/webhooks/test",
+            post(webhook_settings::test)
+                .layer(DefaultBodyLimit::max(64 * 1024))
                 .layer(middleware::from_fn(console::require_admin))
                 .with_state(default.clone()),
         )

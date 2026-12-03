@@ -12,10 +12,9 @@ pub const CONFIG_FILE: &str = "cs-server.toml";
 
 /// Everything the control plane needs before it can start.
 ///
-/// Values come from, in order of precedence: command-line flags, `CS_*`
-/// environment variables, the TOML configuration file, then built-in defaults.
-/// Environment variables stay supported so container images and service units
-/// can override individual settings without editing the file.
+/// Values come from, in order of precedence: command-line flags, the TOML
+/// configuration file, then built-in defaults. Environment variables are never
+/// read, so the file is the single source of truth for every setting.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Address the HTTP server listens on.
@@ -56,8 +55,7 @@ pub struct Config {
     pub env: Env,
 }
 
-/// Runtime environment, written as `env` in `cs-server.toml` and read from the
-/// `ENV` environment variable.
+/// Runtime environment, written as `env` in `cs-server.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Env {
     /// Normal operation: console login is required.
@@ -67,7 +65,7 @@ pub enum Env {
 }
 
 impl Env {
-    /// Value used when neither the file nor the environment selects one.
+    /// Value used when neither the file nor a flag selects one.
     pub const DEFAULT: Self = Self::Production;
 
     fn parse(raw: &str, source: &str) -> anyhow::Result<Self> {
@@ -84,8 +82,8 @@ impl Env {
 }
 
 impl Config {
-    /// Resolve the configuration from the process arguments and environment,
-    /// then overlay the TOML file they point at.
+    /// Resolve the configuration from the process arguments, then overlay the
+    /// TOML file they point at.
     pub fn load() -> anyhow::Result<Self> {
         Self::resolve(Args::parse())
     }
@@ -110,24 +108,22 @@ impl Config {
         let agent_token = args
             .agent_token
             .or(file.agent_token)
-            .context("set `agent_token` in cs-server.toml (or CS_AGENT_TOKEN)")?;
+            .context("set `agent_token` in cs-server.toml (or pass --agent-token)")?;
         // The template ships an empty string; an empty shared secret would let
         // anyone send `Authorization: Bearer ` and look like an agent.
         anyhow::ensure!(
             !agent_token.trim().is_empty(),
             "`agent_token` in cs-server.toml must not be empty"
         );
-        // `ENV` predates the TOML file; keep it working for scripts and the
-        // container image, where it overrides whatever the file says.
         let env = match args.env.as_deref() {
-            Some(value) => Env::parse(value, "ENV")?,
+            Some(value) => Env::parse(value, "--env")?,
             None => match file.env.as_deref() {
                 Some(value) => Env::parse(value, "`env` in cs-server.toml")?,
                 None => Env::DEFAULT,
             },
         };
         let scripts_dir = match args.scripts_dir {
-            // The environment keeps the historical JSON-object shape.
+            // The flag keeps the historical JSON-object shape.
             Some(value) => PathBuf::from(value),
             None => match file.workspaces {
                 Some(workspaces) => PathBuf::from(
@@ -138,9 +134,22 @@ impl Config {
             },
         };
         let cookie_secure = match args.cookie_secure {
-            Some(raw) => parse_bool(&raw, "CS_AUTH_COOKIE_SECURE")?,
+            Some(raw) => parse_bool(&raw, "--cookie-secure")?,
             None => file.cookie_secure.unwrap_or(false),
         };
+        // Production console login must not hand out a session cookie that the
+        // browser will also send over plaintext HTTP. Refuse to start rather
+        // than silently serve an insecure configuration. Dev mode has no
+        // console login, so the flag is irrelevant there.
+        if env == Env::Production && !cookie_secure {
+            anyhow::bail!(
+                "env = \"production\" requires cookie_secure = true: the console session cookie \
+                 would otherwise be sent over plaintext HTTP, exposing the session token. \
+                 Fix: set `cookie_secure = true` in cs-server.toml (or pass --cookie-secure true) \
+                 and put the console behind an HTTPS reverse proxy. If you intentionally run a \
+                 local plain-HTTP setup without console login, set `env = \"dev\"` instead."
+            );
+        }
 
         Ok(Self {
             bind: args
@@ -191,52 +200,52 @@ impl Config {
 )]
 struct Args {
     /// Path to the TOML configuration file.
-    #[arg(long, env = "CS_SERVER_CONFIG", value_name = "PATH")]
+    #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
     /// Address the HTTP server listens on.
-    #[arg(long, env = "CS_BIND")]
+    #[arg(long)]
     bind: Option<String>,
 
     /// Shared secret agents must present as `Authorization: Bearer <token>`.
-    #[arg(long, env = "CS_AGENT_TOKEN", hide_env_values = true)]
+    #[arg(long)]
     agent_token: Option<String>,
 
     /// Directory containing the built web UI.
-    #[arg(long, env = "CS_WEB_DIR")]
+    #[arg(long)]
     web_dir: Option<PathBuf>,
 
     /// JSON object mapping workspace IDs to script directories.
-    #[arg(long, env = "CS_WORKSPACES")]
+    #[arg(long, visible_alias = "workspaces")]
     scripts_dir: Option<String>,
 
     /// Root directory for persistent server data.
-    #[arg(long, env = "CS_SERVER_DATA_DIR")]
+    #[arg(long)]
     data_dir: Option<PathBuf>,
 
     /// Directory for automatic and manual YAML configuration backups.
-    #[arg(long, env = "CS_BACKUP_DIR")]
+    #[arg(long)]
     backup_dir: Option<PathBuf>,
 
     /// Tracing filter.
-    #[arg(long, env = "CS_LOG")]
+    #[arg(long)]
     log: Option<String>,
 
     /// Built-in administrator username.
-    #[arg(long, env = "CS_ADMIN_USERNAME")]
+    #[arg(long)]
     admin_username: Option<String>,
 
     /// Built-in administrator password.
-    #[arg(long, env = "CS_ADMIN_PASSWORD", hide_env_values = true)]
+    #[arg(long)]
     admin_password: Option<String>,
 
     /// Mark the session cookie `Secure`.
-    #[arg(long, env = "CS_AUTH_COOKIE_SECURE")]
+    #[arg(long)]
     cookie_secure: Option<String>,
 
     /// Runtime environment: `production` (default) or `dev`, which disables
     /// console login.
-    #[arg(long, env = "ENV", value_name = "ENV", hide_env_values = true)]
+    #[arg(long, value_name = "ENV")]
     env: Option<String>,
 }
 
@@ -251,12 +260,12 @@ struct FileConfig {
     data_dir: Option<PathBuf>,
     backup_dir: Option<PathBuf>,
     log: Option<String>,
-    /// Workspace ID → script directory; the file form of `CS_WORKSPACES`.
+    /// Workspace ID → script directory; the `--workspaces` flag takes JSON.
     workspaces: Option<BTreeMap<String, PathBuf>>,
     admin_username: Option<String>,
     admin_password: Option<String>,
     cookie_secure: Option<bool>,
-    /// Runtime environment: `production` or `dev`. The file form of `ENV`.
+    /// Runtime environment: `production` or `dev`.
     env: Option<String>,
 }
 
@@ -360,20 +369,50 @@ ops = "/srv/ops"
     }
 
     #[test]
-    fn env_defaults_to_production_and_the_environment_wins() {
+    fn env_defaults_to_production_and_the_flag_wins() {
         let dir = tempfile::tempdir().unwrap();
-        let defaults = resolve(argv(dir.path(), "agent_token = \"t\"\n")).unwrap();
+        let defaults = resolve(argv(
+            dir.path(),
+            "agent_token = \"t\"\ncookie_secure = true\n",
+        ))
+        .unwrap();
         assert_eq!(defaults.env, Env::Production);
 
         let dir = tempfile::tempdir().unwrap();
-        let from_file = resolve(argv(dir.path(), "agent_token = \"t\"\nenv = \"dev\"\n")).unwrap();
+        let from_file = resolve(argv(
+            dir.path(),
+            "agent_token = \"t\"\ncookie_secure = true\nenv = \"dev\"\n",
+        ))
+        .unwrap();
         assert_eq!(from_file.env, Env::Dev);
         assert!(from_file.env.is_dev());
 
         let dir = tempfile::tempdir().unwrap();
-        let mut values = argv(dir.path(), "agent_token = \"t\"\nenv = \"dev\"\n");
+        let mut values = argv(
+            dir.path(),
+            "agent_token = \"t\"\ncookie_secure = true\nenv = \"dev\"\n",
+        );
         values.extend(["--env".into(), "production".into()]);
         assert_eq!(resolve(values).unwrap().env, Env::Production);
+    }
+
+    #[test]
+    fn environment_variables_are_not_read() {
+        std::env::set_var("CS_BIND", "127.0.0.1:9999");
+        std::env::set_var("CS_LOG", "trace");
+        std::env::set_var("ENV", "dev");
+        let dir = tempfile::tempdir().unwrap();
+        let config = resolve(argv(
+            dir.path(),
+            "agent_token = \"t\"\ncookie_secure = true\n",
+        ))
+        .unwrap();
+        std::env::remove_var("CS_BIND");
+        std::env::remove_var("CS_LOG");
+        std::env::remove_var("ENV");
+        assert_eq!(config.bind, "127.0.0.1:8080");
+        assert_eq!(config.log, "info");
+        assert_eq!(config.env, Env::Production);
     }
 
     #[test]
@@ -408,10 +447,45 @@ ops = "/srv/ops"
     #[test]
     fn scripts_dir_defaults_to_the_default_workspace() {
         let dir = tempfile::tempdir().unwrap();
-        let config = resolve(argv(dir.path(), "agent_token = \"t\"\n")).unwrap();
+        let config = resolve(argv(
+            dir.path(),
+            "agent_token = \"t\"\ncookie_secure = true\n",
+        ))
+        .unwrap();
         assert_eq!(
             config.scripts_dir,
             PathBuf::from(r#"{"default":"scripts"}"#)
         );
+    }
+
+    #[test]
+    fn production_requires_a_secure_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = format!(
+            "{:#}",
+            resolve(argv(
+                dir.path(),
+                "agent_token = \"t\"\ncookie_secure = false\n",
+            ))
+            .unwrap_err()
+        );
+        assert!(error.contains("production"), "{error}");
+        assert!(error.contains("cookie_secure = true"), "{error}");
+        assert!(error.contains("HTTPS"), "{error}");
+        assert!(error.contains("env = \"dev\""), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = argv(dir.path(), "agent_token = \"t\"\ncookie_secure = false\n");
+        values.extend(["--cookie-secure".into(), "true".into()]);
+        assert!(resolve(values).unwrap().cookie_secure);
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = resolve(argv(
+            dir.path(),
+            "agent_token = \"t\"\ncookie_secure = false\nenv = \"dev\"\n",
+        ))
+        .unwrap();
+        assert_eq!(config.env, Env::Dev);
+        assert!(!config.cookie_secure);
     }
 }

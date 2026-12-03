@@ -79,6 +79,8 @@ async fn development_console_accepts_local_requests_without_a_session() {
         json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
         "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
@@ -187,6 +189,8 @@ async fn development_console_on_a_lan_listener_accepts_ip_hosts_only() {
         json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
         "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
@@ -247,6 +251,8 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
         json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
         "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
@@ -623,6 +629,8 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         json!({"default":default,"ops":ops}).to_string(),
         "--agent-token".into(),
         "console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
@@ -1090,6 +1098,301 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
 }
 
 #[tokio::test]
+async fn resident_retry_policy_roundtrip_and_validation() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    // Resident jobs accept a retry policy: maxAttempts 0 means unlimited.
+    let job = json_body(
+        send(
+            &app,
+            "POST",
+            "/jobs",
+            json!({
+                "name":"daemon",
+                "command":"sleep 30",
+                "scheduleKind":"manual",
+                "resident":true,
+                "retryPolicy":{"maxAttempts":0,"delaySecs":30,"backoff":"exponential"}
+            }),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    let job_id = job["id"].as_str().unwrap().to_owned();
+    assert_eq!(job["retryPolicy"]["maxAttempts"], 0);
+    assert_eq!(job["retryPolicy"]["delaySecs"], 30);
+
+    // Null clears the policy; the resident task then stops on failure.
+    let updated = json_body(
+        send(
+            &app,
+            "PATCH",
+            &format!("/jobs/{job_id}"),
+            json!({"retryPolicy":null}),
+            &headers,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert!(updated.get("retryPolicy").is_none());
+
+    // Out-of-range maxAttempts values are rejected.
+    for attempts in [1, 11, -1] {
+        send(
+            &app,
+            "PATCH",
+            &format!("/jobs/{job_id}"),
+            json!({"retryPolicy":{"maxAttempts":attempts,"delaySecs":30,"backoff":"fixed"}}),
+            &headers,
+            S::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    // A finite cap works for resident tasks too.
+    send(
+        &app,
+        "PATCH",
+        &format!("/jobs/{job_id}"),
+        json!({"retryPolicy":{"maxAttempts":3,"delaySecs":30,"backoff":"fixed"}}),
+        &headers,
+        S::OK,
+    )
+    .await;
+    let stored = json_body(
+        send(
+            &app,
+            "GET",
+            &format!("/jobs/{job_id}"),
+            Value::Null,
+            &headers,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(stored["retryPolicy"]["maxAttempts"], 3);
+}
+
+#[tokio::test]
+async fn job_clone_copies_config_and_stays_disabled() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    let source = json!({
+        "name":"nightly-backup",
+        "description":"copy me",
+        "command":"run-backup.sh",
+        "scheduleKind":"cron",
+        "scheduleExpr":"0 2 * * *",
+        "labels":{"env":"prod"},
+        "timeoutSecs":120,
+        "groupName":"Ops",
+        "retryPolicy":{"maxAttempts":3,"delaySecs":10,"backoff":"exponential"}
+    });
+    let source = json_body(send(&app, "POST", "/jobs", source, &headers, S::CREATED).await).await;
+    let source_id = source["id"].as_str().unwrap().to_owned();
+
+    // An empty body falls back to "<name> 副本"; the clone starts disabled.
+    let cloned = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/jobs/{source_id}/clone"),
+            json!({}),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cloned["name"], "nightly-backup 副本");
+    assert_eq!(cloned["description"], "copy me");
+    assert_eq!(cloned["command"], "run-backup.sh");
+    assert_eq!(cloned["scheduleKind"], "cron");
+    assert_eq!(cloned["scheduleExpr"], "0 2 * * *");
+    assert_eq!(cloned["labels"]["env"], "prod");
+    assert_eq!(cloned["timeoutSecs"], 120);
+    assert_eq!(cloned["groupName"], "Ops");
+    assert_eq!(cloned["retryPolicy"]["maxAttempts"], 3);
+    assert_eq!(cloned["enabled"], false);
+    assert_ne!(cloned["id"], source_id.as_str());
+    assert!(cloned.get("nextRunAt").is_none());
+
+    // A custom name wins over the default suffix.
+    let named = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/jobs/{source_id}/clone"),
+            json!({"name":"  staging-backup  "}),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(named["name"], "staging-backup");
+
+    let jobs = json_body(send(&app, "GET", "/jobs", Value::Null, &headers, S::OK).await).await;
+    assert_eq!(jobs.as_array().map(Vec::len), Some(3));
+
+    // Unknown ids still yield 404.
+    send(
+        &app,
+        "POST",
+        "/jobs/00000000-0000-0000-0000-000000000000/clone",
+        json!({}),
+        &headers,
+        S::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn job_names_are_unique_among_live_jobs() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+    let named = |name: &str| json!({"name": name, "command": "echo ok", "scheduleKind": "manual"});
+
+    let first =
+        json_body(send(&app, "POST", "/jobs", named("alpha"), &headers, S::CREATED).await).await;
+    let first_id = first["id"].as_str().unwrap().to_owned();
+
+    // Exact and case-insensitive duplicates are rejected.
+    send(&app, "POST", "/jobs", named("alpha"), &headers, S::CONFLICT).await;
+    send(&app, "POST", "/jobs", named("ALPHA"), &headers, S::CONFLICT).await;
+
+    // Renaming onto a taken name conflicts; keeping one's own name (any case) is fine.
+    send(
+        &app,
+        "PATCH",
+        &format!("/jobs/{first_id}"),
+        json!({"name": "beta"}),
+        &headers,
+        S::OK,
+    )
+    .await;
+    let second =
+        json_body(send(&app, "POST", "/jobs", named("gamma"), &headers, S::CREATED).await).await;
+    let second_id = second["id"].as_str().unwrap().to_owned();
+    send(
+        &app,
+        "PATCH",
+        &format!("/jobs/{second_id}"),
+        json!({"name": "beta"}),
+        &headers,
+        S::CONFLICT,
+    )
+    .await;
+    send(
+        &app,
+        "PATCH",
+        &format!("/jobs/{second_id}"),
+        json!({"name": "GAMMA"}),
+        &headers,
+        S::OK,
+    )
+    .await;
+
+    // Cloning with an explicit taken name conflicts; the default clone name
+    // keeps suffixing ("副本", "副本 2", …) until it is free.
+    send(
+        &app,
+        "POST",
+        &format!("/jobs/{first_id}/clone"),
+        json!({"name": "GAMMA"}),
+        &headers,
+        S::CONFLICT,
+    )
+    .await;
+    let cloned = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/jobs/{first_id}/clone"),
+            json!({}),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cloned["name"], "beta 副本");
+    let cloned_again = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/jobs/{first_id}/clone"),
+            json!({}),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cloned_again["name"], "beta 副本 2");
+}
+
+#[tokio::test]
 async fn job_groups_create_assign_and_delete() {
     use StatusCode as S;
 
@@ -1100,6 +1403,8 @@ async fn job_groups_create_assign_and_delete() {
         json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
         "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
@@ -1196,6 +1501,8 @@ async fn job_groups_validate_names_and_filter_jobs() {
         json!({"default": dir.path().join("scripts")}).to_string(),
         "--agent-token".into(),
         "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
@@ -1324,4 +1631,290 @@ async fn job_groups_validate_names_and_filter_jobs() {
         S::NOT_FOUND,
     )
     .await;
+}
+
+#[tokio::test]
+async fn scripts_and_directories_can_be_deleted() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    send(
+        &app,
+        "POST",
+        "/script-directories",
+        json!({"name":"deploy"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+    send(
+        &app,
+        "POST",
+        "/scripts",
+        json!({"name":"deploy/one.sh"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+    send(
+        &app,
+        "POST",
+        "/scripts",
+        json!({"name":"deploy/two.sh"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+
+    send(
+        &app,
+        "DELETE",
+        "/scripts/deploy/one.sh",
+        Value::Null,
+        &headers,
+        S::NO_CONTENT,
+    )
+    .await;
+    send(
+        &app,
+        "DELETE",
+        "/scripts/deploy/one.sh",
+        Value::Null,
+        &headers,
+        S::NOT_FOUND,
+    )
+    .await;
+    let listing =
+        json_body(send(&app, "GET", "/scripts", Value::Null, &headers, S::OK).await).await;
+    assert_eq!(listing["items"][0]["name"], "deploy/two.sh");
+
+    send(
+        &app,
+        "DELETE",
+        "/script-directories/deploy",
+        Value::Null,
+        &headers,
+        S::NO_CONTENT,
+    )
+    .await;
+    let listing =
+        json_body(send(&app, "GET", "/scripts", Value::Null, &headers, S::OK).await).await;
+    assert_eq!(listing["items"], json!([]));
+    assert_eq!(listing["directories"], json!([]));
+    send(
+        &app,
+        "DELETE",
+        "/script-directories/deploy",
+        Value::Null,
+        &headers,
+        S::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn finished_runs_can_be_deleted_but_active_runs_cannot() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let console = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+    let agent = [("authorization", "Bearer test-console-agent-token")];
+
+    let node = json_body(send(
+        &app,
+        "POST",
+        "/agent/register",
+        json!({"name":"runner","hostname":"test","os":"unix","arch":"test","version":"1","capacity":1}),
+        &agent,
+        S::OK,
+    )
+    .await).await;
+    let agent_id = node["agentId"].as_str().unwrap();
+
+    let job = json_body(
+        send(
+            &app,
+            "POST",
+            "/jobs",
+            json!({"name":"history","command":"echo ok","scheduleKind":"manual"}),
+            &console,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    let run = json_body(
+        send(
+            &app,
+            "POST",
+            &format!("/jobs/{}/trigger", job["id"].as_str().unwrap()),
+            Value::Null,
+            &console,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    let run_id = run["runId"].as_str().unwrap();
+
+    let active = json_body(
+        send(
+            &app,
+            "DELETE",
+            &format!("/runs/{run_id}"),
+            Value::Null,
+            &console,
+            S::CONFLICT,
+        )
+        .await,
+    )
+    .await;
+    assert!(active["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("排队中或运行中的记录不能删除"));
+
+    let leased = json_body(
+        send(
+            &app,
+            "POST",
+            "/agent/poll",
+            json!({"agentId":agent_id,"capacity":1}),
+            &agent,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(leased["tasks"][0]["runId"], run_id);
+    send(
+        &app,
+        "POST",
+        "/agent/runs/result",
+        json!({"runId":run_id,"agentId":agent_id,"status":"succeeded","exitCode":0,"output":"done"}),
+        &agent,
+        S::NO_CONTENT,
+    )
+    .await;
+
+    send(
+        &app,
+        "DELETE",
+        &format!("/runs/{run_id}"),
+        Value::Null,
+        &console,
+        S::NO_CONTENT,
+    )
+    .await;
+    send(
+        &app,
+        "GET",
+        &format!("/runs/{run_id}"),
+        Value::Null,
+        &console,
+        S::NOT_FOUND,
+    )
+    .await;
+    send(
+        &app,
+        "DELETE",
+        &format!("/runs/{run_id}"),
+        Value::Null,
+        &console,
+        S::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn webhook_test_send_validates_destination_and_headers() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    let bad_url = json_body(
+        send(
+            &app,
+            "POST",
+            "/settings/webhooks/test",
+            json!({"url": "http://127.0.0.1:8080/hook"}),
+            &headers,
+            S::BAD_REQUEST,
+        )
+        .await,
+    )
+    .await;
+    assert!(bad_url["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("公网"));
+
+    let bad_headers = json_body(
+        send(
+            &app,
+            "POST",
+            "/settings/webhooks/test",
+            json!({"url": "https://hooks.example.com/receiver",
+               "headers": {"content-type": "application/json"}}),
+            &headers,
+            S::BAD_REQUEST,
+        )
+        .await,
+    )
+    .await;
+    assert!(bad_headers["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("不允许自定义"));
 }

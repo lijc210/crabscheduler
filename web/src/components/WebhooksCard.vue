@@ -26,9 +26,16 @@
                 hint='默认 {}。值须为字符串，例如 {"Authorization":"Bearer …","X-API-Key":"…"}。'
                 persistent-hint rows="3" :disabled="saving" />
             </div>
-            <v-btn color="error" variant="text" :disabled="saving || row.inUse" @click="remove(index)">移除此 Webhook</v-btn>
+            <div class="d-flex flex-wrap align-center ga-1">
+              <v-btn color="error" variant="text" :disabled="saving || row.inUse" @click="remove(index)">移除此 Webhook</v-btn>
+              <v-btn variant="text" prepend-icon="mdi-send-outline" :disabled="saving || !row.url.trim()"
+                :loading="testingKey === row.key" @click="testSend(row)">测试发送</v-btn>
+            </div>
             <div v-if="row.inUse" class="text-caption text-medium-emphasis">
               正被任务、工作流或默认通知使用，先解除引用后才能移除。
+            </div>
+            <div class="text-caption text-medium-emphasis">
+              测试发送用当前填写的地址和请求头直接发一条 test 事件，不必先保存。
             </div>
           </div>
         </v-window-item>
@@ -59,9 +66,6 @@
             :disabled="defaultsSaving" hide-details="auto" class="mb-3" />
           <v-select v-model="defaultsDraft.events" :items="defaultEventOptions" label="默认通知事件"
             multiple chips :disabled="defaultsSaving" hide-details="auto" />
-          <v-alert v-if="defaultsError" type="error" variant="tonal" density="compact" class="mt-3" role="alert">
-            {{ defaultsError }}
-          </v-alert>
         </v-card-text>
         <v-card-actions class="px-6 pb-5">
           <v-spacer />
@@ -81,7 +85,7 @@ import { webhooksApi, type WebhookInput, type WebhookSettingsEntry } from '@/api
 import { settingsApi } from '@/api/settings'
 import type { NotificationEvent, Webhook, WebhookDefaults } from '@/types'
 
-const emit = defineEmits<{ notify: [message: string] }>()
+const emit = defineEmits<{ notify: [message: string, color?: 'success' | 'error'] }>()
 
 interface WebhookDraft {
   key: number
@@ -102,7 +106,7 @@ const loading = ref(false)
 const saving = ref(false)
 const defaultsSaving = ref(false)
 const defaultsDialogOpen = ref(false)
-const defaultsError = ref('')
+const testingKey = ref<number | null>(null)
 const error = ref('')
 let nextKey = 0
 const headersPlaceholder = '{\n  "Authorization": "Bearer …"\n}'
@@ -180,7 +184,6 @@ function reset() {
 }
 
 function openDefaultsDialog() {
-  defaultsError.value = ''
   defaultsDraft.value = {
     webhookId: defaults.value.webhookId,
     events: [...defaults.value.events],
@@ -198,6 +201,21 @@ function remove(index: number) {
   const wasActive = rows.value[index]?.key === activeTab.value
   rows.value.splice(index, 1)
   if (wasActive) activeTab.value = rows.value[Math.min(index, rows.value.length - 1)]?.key ?? null
+}
+
+async function testSend(row: WebhookDraft) {
+  const url = row.url.trim()
+  if (testingKey.value !== null || !url) return
+  testingKey.value = row.key
+  try {
+    const headers = parseHeaders(row.headers)
+    await webhooksApi.test(url, headers)
+    emit('notify', `测试通知已发送到 ${url}，请到接收方确认收到 test 事件。`)
+  } catch (err) {
+    emit('notify', `测试发送失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+  } finally {
+    testingKey.value = null
+  }
 }
 
 async function load() {
@@ -221,11 +239,10 @@ async function load() {
 async function save() {
   const payload = input.value
   if (!payload && hooksDirty.value) {
-    error.value = '请求头须为 JSON 对象，且所有值都必须是字符串。'
+    emit('notify', '请求头须为 JSON 对象，且所有值都必须是字符串。', 'error')
     return
   }
   saving.value = true
-  error.value = ''
   try {
     if (hooksDirty.value && payload) {
       original.value = await webhooksApi.save(payload)
@@ -238,7 +255,7 @@ async function save() {
     }
     emit('notify', '回调通知配置已保存。')
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
+    emit('notify', err instanceof Error ? err.message : String(err), 'error')
   } finally {
     saving.value = false
   }
@@ -247,7 +264,6 @@ async function save() {
 async function saveDefaults() {
   if (!defaultsDirty.value || defaultsSaving.value) return
   defaultsSaving.value = true
-  defaultsError.value = ''
   try {
     originalDefaults.value = await settingsApi.saveWebhookDefaults(defaultsDraft.value)
     defaults.value = {
@@ -261,7 +277,7 @@ async function saveDefaults() {
     defaultsDialogOpen.value = false
     emit('notify', '新建任务与工作流的默认通知已保存。')
   } catch (err) {
-    defaultsError.value = err instanceof Error ? err.message : String(err)
+    emit('notify', err instanceof Error ? err.message : String(err), 'error')
   } finally {
     defaultsSaving.value = false
   }

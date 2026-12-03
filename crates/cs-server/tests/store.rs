@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::Utc;
 use cs_core::api::{AgentRegisterRequest, ExecutionRuntime, TaskResultRequest};
+use cs_core::model::Labels;
 use cs_core::model::{
     Agent, Job, JobExecutionMode, JobGroup, JobNotification, JobRetryPolicy, JobRun,
     NotificationEvent, RetryBackoff, RunStatus, ScheduleKind, TriggerKind, Workflow,
@@ -29,7 +30,7 @@ fn sample_job() -> Job {
         script_path: None,
         working_dir: None,
         agent_ids: Vec::new(),
-        execution_mode: JobExecutionMode::FirstAvailable,
+        execution_mode: JobExecutionMode::RandomOne,
         schedule_kind: ScheduleKind::Manual,
         schedule_expr: String::new(),
         enabled: true,
@@ -92,6 +93,10 @@ async fn queue_runs(
 }
 
 async fn register(store: &Store, name: &str) -> Uuid {
+    register_with_labels(store, name, BTreeMap::new()).await
+}
+
+async fn register_with_labels(store: &Store, name: &str, labels: Labels) -> Uuid {
     store
         .register_agent(&AgentRegisterRequest {
             name: name.into(),
@@ -99,7 +104,7 @@ async fn register(store: &Store, name: &str) -> Uuid {
             os: "linux".into(),
             arch: "arm64".into(),
             version: "test".into(),
-            labels: BTreeMap::new(),
+            labels,
             label: String::new(),
             capacity: 1,
             protocol_version: 0,
@@ -213,32 +218,31 @@ async fn scheduled_jobs_skip_when_matching_agents_are_offline_but_manual_runs_qu
     let stale_at = Utc::now() + chrono::Duration::minutes(5);
     assert_eq!(store.mark_stale_agents(stale_at, 90).await.unwrap(), 1);
 
-    let mut first_available = sample_job();
-    first_available.execution_mode = JobExecutionMode::FirstAvailable;
-    store.insert_job(&first_available).await.unwrap();
+    // With a single-node mode, an offline agent skips scheduled triggers and
+    // fails manual triggers fast.
+    let random_job = sample_job();
+    store.insert_job(&random_job).await.unwrap();
     assert!(store
         .create_runs(
-            first_available.id,
+            random_job.id,
             TriggerKind::Schedule,
             &agent_snapshot(&store).await.unwrap()
         )
         .await
         .unwrap()
         .is_empty());
-    assert_eq!(
-        store
-            .create_runs(
-                first_available.id,
-                TriggerKind::Manual,
-                &agent_snapshot(&store).await.unwrap()
-            )
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let err = store
+        .create_runs(
+            random_job.id,
+            TriggerKind::Manual,
+            &agent_snapshot(&store).await.unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("没有匹配且在线、接收任务的节点"));
 
     let mut all = sample_job();
+    all.name = "all-nodes job".into();
     all.execution_mode = JobExecutionMode::All;
     all.agent_ids = vec![agent_id];
     store.insert_job(&all).await.unwrap();
@@ -252,7 +256,7 @@ async fn scheduled_jobs_skip_when_matching_agents_are_offline_but_manual_runs_qu
         .unwrap()
         .is_empty());
 
-    let first_step = workflow_step(&first_available);
+    let first_step = workflow_step(&random_job);
     let now = Utc::now();
     let workflow = Workflow {
         id: Uuid::new_v4(),
@@ -275,6 +279,101 @@ async fn scheduled_jobs_skip_when_matching_agents_are_offline_but_manual_runs_qu
         .workflow_has_online_first_step_agent(&workflow, &agent_snapshot(&store).await.unwrap())
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn resident_failures_follow_the_retry_policy() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let mut job = sample_job();
+    job.resident = true;
+    // A retry policy keeps the resident task alive across attempts, exactly
+    // like a normal job: the failed attempt is requeued as attempt 2.
+    job.retry_policy = Some(JobRetryPolicy {
+        max_attempts: 0,
+        delay_secs: 0,
+        backoff: RetryBackoff::Fixed,
+    });
+    store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "resident-agent").await;
+
+    let run_id = queue_runs(&store, job.id, TriggerKind::Schedule)
+        .await
+        .unwrap()[0];
+    store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    store
+        .finish_run(&TaskResultRequest {
+            run_id,
+            agent_id,
+            status: RunStatus::Failed,
+            exit_code: Some(9),
+            output: None,
+            stderr: None,
+            error: Some("boom".into()),
+            duration_ms: Some(10),
+        })
+        .await
+        .unwrap();
+    assert!(!store.get_job(job.id).await.unwrap().resident_stopped);
+    let tasks = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    let retry_run = tasks[0].run_id;
+    // Clean exit parks the task as usual.
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: retry_run,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: None,
+            stderr: None,
+            error: None,
+            duration_ms: Some(10),
+        })
+        .await
+        .unwrap();
+    assert!(store.get_job(job.id).await.unwrap().resident_stopped);
+
+    // Without a retry policy the task parks after the failure and a manual
+    // trigger re-arms it.
+    job.retry_policy = None;
+    job.resident_stopped = false;
+    job.updated_at = Utc::now();
+    store.save_job(&job).await.unwrap();
+    let run_id = queue_runs(&store, job.id, TriggerKind::Schedule)
+        .await
+        .unwrap()[0];
+    store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    store
+        .finish_run(&TaskResultRequest {
+            run_id,
+            agent_id,
+            status: RunStatus::Failed,
+            exit_code: Some(9),
+            output: None,
+            stderr: None,
+            error: Some("boom".into()),
+            duration_ms: Some(10),
+        })
+        .await
+        .unwrap();
+    assert!(store.get_job(job.id).await.unwrap().resident_stopped);
+    job.resident_stopped = false;
+    job.updated_at = Utc::now();
+    store.save_job(&job).await.unwrap();
+    assert!(!queue_runs(&store, job.id, TriggerKind::Manual)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -349,7 +448,8 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
     let (url, _dir) = temp_database();
     let store = Store::connect(&url).await.unwrap();
     let first = sample_job();
-    let second = sample_job();
+    let mut second = sample_job();
+    second.name = "second sequential step".into();
     store.insert_job(&first).await.unwrap();
     store.insert_job(&second).await.unwrap();
 
@@ -374,12 +474,16 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         "workflow definitions do not own legacy jobs"
     );
     assert!(!store.is_workflow_job(first.id).await.unwrap());
+    let agent_id = register(&store, "workflow-agent").await;
 
     let workflow_run_id = store
         .create_workflow_run(workflow.id, TriggerKind::Manual)
         .await
         .unwrap();
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
     let run = store.get_workflow_run(workflow_run_id).await.unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Queued);
     assert_eq!(run.steps[0].status, "queued");
@@ -387,7 +491,6 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
     assert!(store.is_workflow_job(run.steps[0].job_id).await.unwrap());
     assert_eq!(store.list_jobs(None, None).await.unwrap().len(), 2);
 
-    let agent_id = register(&store, "workflow-agent").await;
     let assigned = store
         .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
         .await
@@ -406,7 +509,10 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         })
         .await
         .unwrap();
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
 
     let run = store.get_workflow_run(workflow_run_id).await.unwrap();
     assert_eq!(run.steps[0].status, "succeeded");
@@ -430,7 +536,10 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
         })
         .await
         .unwrap();
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         store
             .get_workflow_run(workflow_run_id)
@@ -481,7 +590,10 @@ async fn workflow_ignores_legacy_targets_and_sends_one_workflow_notification() {
         .create_workflow_run(workflow.id, TriggerKind::Manual)
         .await
         .unwrap();
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
     let run = store.get_workflow_run(run_id).await.unwrap();
     let internal_job = store.get_job(run.steps[0].job_id).await.unwrap();
     assert!(internal_job.agent_ids.is_empty());
@@ -584,7 +696,8 @@ async fn failed_workflow_step_skips_downstream_steps() {
     let (url, _dir) = temp_database();
     let store = Store::connect(&url).await.unwrap();
     let first = sample_job();
-    let second = sample_job();
+    let mut second = sample_job();
+    second.name = "second failure step".into();
     store.insert_job(&first).await.unwrap();
     store.insert_job(&second).await.unwrap();
     let now = Utc::now();
@@ -601,13 +714,16 @@ async fn failed_workflow_step_skips_downstream_steps() {
         updated_at: now,
     };
     store.save_workflow(&workflow).await.unwrap();
+    let agent_id = register(&store, "workflow-failure-agent").await;
     let workflow_run_id = store
         .create_workflow_run(workflow.id, TriggerKind::Manual)
         .await
         .unwrap();
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
 
-    let agent_id = register(&store, "workflow-failure-agent").await;
     let assigned = store
         .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
         .await
@@ -625,7 +741,10 @@ async fn failed_workflow_step_skips_downstream_steps() {
         })
         .await
         .unwrap();
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
 
     let run = store.get_workflow_run(workflow_run_id).await.unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Failed);
@@ -831,6 +950,7 @@ async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
         ],
     });
     store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "notifier").await;
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
     create_run(&store, job.id).await.unwrap().unwrap();
     let queued_events: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_outbox")
@@ -841,7 +961,6 @@ async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
     for _ in 0..4 {
         create_run(&store, job.id).await.unwrap().unwrap();
     }
-    let agent_id = register(&store, "notifier").await;
     let tasks = store
         .lease_runs(agent_id, &BTreeMap::new(), 5, false, &[], false)
         .await
@@ -946,14 +1065,6 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
     assert!(store.publications().await.unwrap().is_empty());
     assert!(create_run(&store, job.id).await.is_err());
 
-    let first = store.publish(&package).await.unwrap().commit;
-    let first_run = create_run(&store, job.id).await.unwrap().unwrap();
-    package.version.id = "b".repeat(40);
-    let second = store.publish(&package).await.unwrap().commit;
-    let second_run = create_run(&store, job.id).await.unwrap().unwrap();
-    assert_eq!(first_run.script_commit.as_deref(), Some(first.as_str()));
-    assert_eq!(second_run.script_commit.as_deref(), Some(second.as_str()));
-
     let labels = BTreeMap::new();
     let agent = store
         .register_agent(&AgentRegisterRequest {
@@ -969,6 +1080,15 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
         })
         .await
         .unwrap();
+
+    let first = store.publish(&package).await.unwrap().commit;
+    let first_run = create_run(&store, job.id).await.unwrap().unwrap();
+    package.version.id = "b".repeat(40);
+    let second = store.publish(&package).await.unwrap().commit;
+    let second_run = create_run(&store, job.id).await.unwrap().unwrap();
+    assert_eq!(first_run.script_commit.as_deref(), Some(first.as_str()));
+    assert_eq!(second_run.script_commit.as_deref(), Some(second.as_str()));
+
     assert!(store
         .lease_runs(agent, &labels, 2, false, &[], false)
         .await
@@ -1104,6 +1224,7 @@ async fn job_run_lifecycle() {
     let store = Store::connect(&url).await.expect("store connects");
     let job = sample_job();
     store.insert_job(&job).await.expect("job inserted");
+    let agent_id = register(&store, "agent").await;
 
     let run = create_run(&store, job.id)
         .await
@@ -1116,21 +1237,6 @@ async fn job_run_lifecycle() {
         .await
         .expect("query succeeds")
         .is_none());
-
-    let agent_id = store
-        .register_agent(&AgentRegisterRequest {
-            name: "agent".to_owned(),
-            hostname: "host".to_owned(),
-            os: "test".to_owned(),
-            arch: "test".to_owned(),
-            version: "0".to_owned(),
-            labels: BTreeMap::new(),
-            label: String::new(),
-            capacity: 1,
-            protocol_version: 0,
-        })
-        .await
-        .expect("agent registered");
 
     let tasks = store
         .lease_runs(agent_id, &BTreeMap::new(), 4, false, &[], false)
@@ -1250,11 +1356,11 @@ async fn dashboard_summary_applies_range_to_run_metrics_only() {
     let store = Store::connect(&url).await.unwrap();
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
+    let agent_id = register(&store, "dashboard-agent").await;
     let completed_run = create_run(&store, job.id)
         .await
         .unwrap()
         .expect("first run is queued");
-    let agent_id = register(&store, "dashboard-agent").await;
     let tasks = store
         .lease_runs(agent_id, &BTreeMap::new(), 1, false, &[], false)
         .await
@@ -1374,8 +1480,9 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
     let (url, _temp) = temp_database();
     let store = Store::connect(&url).await.expect("store connects");
 
-    let first = register(&store, "first").await;
-    let second = register(&store, "second").await;
+    let env_labels = BTreeMap::from([("env".to_owned(), "dev".to_owned())]);
+    let first = register_with_labels(&store, "first", env_labels.clone()).await;
+    let second = register_with_labels(&store, "second", env_labels.clone()).await;
     let other = register(&store, "other").await;
     let mut job = sample_job();
     job.agent_ids = vec![first, second];
@@ -1395,28 +1502,29 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
         .await
         .unwrap();
     assert!(tasks.is_empty(), "unselected agents must not claim the job");
-    assert!(
-        store
-            .lease_runs(first, &BTreeMap::new(), 1, false, &[], false)
-            .await
-            .unwrap()
-            .is_empty(),
-        "legacy label filters still apply"
-    );
 
+    // Runs are pinned to their randomly chosen target; only that agent can
+    // claim them, and together the two targets own both runs.
     let first_tasks = store
-        .lease_runs(first, &job.labels, 1, false, &[], false)
+        .lease_runs(first, &env_labels, 2, false, &[], false)
         .await
         .unwrap();
     let second_tasks = store
-        .lease_runs(second, &job.labels, 1, false, &[], false)
+        .lease_runs(second, &env_labels, 2, false, &[], false)
         .await
         .unwrap();
-    assert_eq!(first_tasks.len(), 1);
-    assert_eq!(second_tasks.len(), 1);
-    assert_eq!(first_tasks[0].job_id, job.id);
-    assert_eq!(second_tasks[0].job_id, job.id);
-    assert_ne!(first_tasks[0].run_id, second_tasks[0].run_id);
+    assert_eq!(first_tasks.len() + second_tasks.len(), 2);
+    for (claimer, claimed) in [(first, &first_tasks), (second, &second_tasks)] {
+        for task in claimed {
+            assert_eq!(task.job_id, job.id);
+            let run = store.get_run(task.run_id).await.unwrap();
+            assert_eq!(
+                run.target_agent_id,
+                Some(claimer),
+                "run must be claimed by its pinned target"
+            );
+        }
+    }
 
     job.agent_ids.clear();
     store.save_job(&job).await.unwrap();
@@ -1430,16 +1538,20 @@ async fn ineligible_runs_do_not_block_later_eligible_runs() {
     let (url, _temp) = temp_database();
     let store = Store::connect(&url).await.unwrap();
     let agent = register(&store, "agent").await;
+    let owner = register(&store, "pinned-owner").await;
 
+    // Runs pinned to another agent stay queued and do not block this agent.
     let mut pinned = sample_job();
-    pinned.agent_ids = vec![Uuid::new_v4()];
+    pinned.agent_ids = vec![owner];
     pinned.max_concurrency = 9;
     store.insert_job(&pinned).await.unwrap();
     for _ in 0..9 {
         create_run(&store, pinned.id).await.unwrap().unwrap();
     }
 
-    let eligible = sample_job();
+    let mut eligible = sample_job();
+    eligible.name = "eligible job".into();
+    eligible.agent_ids = vec![agent];
     store.insert_job(&eligible).await.unwrap();
     let run = create_run(&store, eligible.id).await.unwrap().unwrap();
     let tasks = store
@@ -1661,7 +1773,10 @@ async fn workflow_step_retries_keep_the_workflow_running_until_success() {
         .create_workflow_run(workflow.id, TriggerKind::Manual)
         .await
         .unwrap();
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
 
     let first = store
         .lease_runs(agent, &BTreeMap::new(), 1, true, &[], false)
@@ -1675,7 +1790,10 @@ async fn workflow_step_retries_keep_the_workflow_running_until_success() {
     assert_eq!(run.steps[0].status, "queued");
     assert_eq!(run.steps[0].job_run.as_ref().unwrap().attempt, 2);
 
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         store
             .get_workflow_run(workflow_run_id)
@@ -1692,7 +1810,10 @@ async fn workflow_step_retries_keep_the_workflow_running_until_success() {
         .remove(0);
     assert_eq!(second.run_id, run.steps[0].job_run.as_ref().unwrap().id);
     finish_with_status(&store, second.run_id, agent, RunStatus::Succeeded).await;
-    store.advance_workflow_runs(&[]).await.unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
     let run = store.get_workflow_run(workflow_run_id).await.unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Succeeded);
     assert_eq!(run.steps[0].status, "succeeded");
@@ -1798,4 +1919,82 @@ async fn list_runs_separates_resident_and_scheduled_jobs() {
     assert_eq!(scheduled_runs.items[0].job_id, scheduled.id);
 
     assert_eq!(store.list_runs(&only(None)).await.unwrap().total, 2);
+}
+
+#[tokio::test]
+async fn workflow_runs_can_be_deleted_only_after_they_finish() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap();
+    let job = sample_job();
+    store.insert_job(&job).await.unwrap();
+    let now = Utc::now();
+    let workflow = Workflow {
+        id: Uuid::new_v4(),
+        name: "deletable workflow".into(),
+        description: String::new(),
+        schedule_kind: ScheduleKind::Manual,
+        schedule_expr: String::new(),
+        enabled: true,
+        notification: None,
+        steps: vec![workflow_step(&job)],
+        created_at: now,
+        updated_at: now,
+    };
+    store.save_workflow(&workflow).await.unwrap();
+    let agent_id = register(&store, "delete-workflow-agent").await;
+    let run_id = store
+        .create_workflow_run(workflow.id, TriggerKind::Manual)
+        .await
+        .unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+    assert!(store.delete_workflow_run(run_id).await.is_err());
+
+    let assigned = store
+        .lease_runs(agent_id, &BTreeMap::new(), 1, true, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(assigned.len(), 1);
+    store
+        .finish_run(&TaskResultRequest {
+            run_id: assigned[0].run_id,
+            agent_id,
+            status: RunStatus::Succeeded,
+            exit_code: Some(0),
+            output: Some("done".into()),
+            stderr: None,
+            error: None,
+            duration_ms: Some(5),
+        })
+        .await
+        .unwrap();
+    store
+        .advance_workflow_runs(&agent_snapshot(&store).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_workflow_run(run_id).await.unwrap().status,
+        WorkflowRunStatus::Succeeded
+    );
+
+    store.delete_workflow_run(run_id).await.unwrap();
+    assert!(store.get_workflow_run(run_id).await.is_err());
+    assert_eq!(
+        store
+            .list_runs(&RunFilter {
+                job_id: None,
+                agent_id: None,
+                status: None,
+                queued_after: None,
+                resident: Some(false),
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .unwrap()
+            .total,
+        0
+    );
 }

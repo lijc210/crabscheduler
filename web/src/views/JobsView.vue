@@ -164,6 +164,19 @@
                 />
                 <v-list-item
                   v-if="canWriteWorkspace"
+                  prepend-icon="mdi-content-copy"
+                  title="克隆"
+                  :disabled="pendingId === job.id"
+                  @click="cloneJob(job)"
+                />
+                <v-list-item
+                  v-if="canWriteWorkspace"
+                  prepend-icon="mdi-folder-move-outline"
+                  title="移动到分组"
+                  @click="openMoveGroup(job)"
+                />
+                <v-list-item
+                  v-if="canWriteWorkspace"
                   prepend-icon="mdi-delete-outline"
                   title="删除"
                   base-color="error"
@@ -261,6 +274,30 @@
         <v-btn color="error" :loading="deleting" @click="confirmDelete">
           {{ purgeOnDelete ? '彻底删除' : '删除' }}
         </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-dialog v-model="moveGroupOpen" max-width="440">
+    <v-card>
+      <v-card-title class="pt-5 px-6">移动到分组</v-card-title>
+      <v-card-text class="px-6">
+        选择 <strong>{{ moveGroupTarget?.name }}</strong> 的目标分组：
+        <v-select
+          v-model="moveGroupId"
+          class="mt-3"
+          :items="moveGroupOptions"
+          label="目标分组"
+          hide-details="auto"
+        />
+        <div class="text-caption text-medium-emphasis mt-3">
+          选择「未分组」可将任务移出当前分组；需要新建分组请到任务编辑或分组管理中操作。
+        </div>
+      </v-card-text>
+      <v-card-actions class="px-6 pb-5">
+        <v-spacer />
+        <v-btn variant="text" :disabled="movingGroup" @click="moveGroupOpen = false">取消</v-btn>
+        <v-btn color="primary" :loading="movingGroup" @click="confirmMoveGroup">移动</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -466,6 +503,45 @@ const deleting = ref(false)
 /// Opt-in: deleting a job keeps its history unless this is checked.
 const purgeOnDelete = ref(false)
 
+/// 「移动到分组」快捷操作；`none` 表示未分组。
+const moveGroupTarget = ref<JobView | null>(null)
+const moveGroupId = ref<string>('none')
+const movingGroup = ref(false)
+const moveGroupOpen = ref(false)
+const moveGroupOptions = computed(() => [
+  { title: '未分组', value: 'none' },
+  ...groups.value.map((group) => ({ title: group.name, value: group.id })),
+])
+
+function openMoveGroup(job: JobView) {
+  moveGroupTarget.value = job
+  moveGroupId.value = job.groupId ?? 'none'
+  moveGroupOpen.value = true
+}
+
+async function confirmMoveGroup() {
+  const target = moveGroupTarget.value
+  if (!target) return
+  movingGroup.value = true
+  try {
+    const updated = await jobsApi.update(target.id, {
+      groupId: moveGroupId.value === 'none' ? null : moveGroupId.value,
+    })
+    moveGroupOpen.value = false
+    // 分组头部的任务计数来自分组接口，移动后整表刷新一次。
+    await load()
+    notify(
+      updated.groupName
+        ? `「${target.name}」已移动到「${updated.groupName}」分组`
+        : `「${target.name}」已移出分组`,
+    )
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    movingGroup.value = false
+  }
+}
+
 const snackbar = reactive({
   open: false,
   message: '',
@@ -542,6 +618,19 @@ async function trigger(job: JobView) {
   try {
     const { runIds } = await jobsApi.trigger(job.id)
     notify(`已触发「${job.name}」，${runIds?.length ?? 1} 条执行已入队`)
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    pendingId.value = null
+  }
+}
+
+async function cloneJob(job: JobView) {
+  pendingId.value = job.id
+  try {
+    const created = await jobsApi.clone(job.id)
+    await load()
+    notify(`已克隆为「${created.name}」，新任务默认停用，可在编辑后启用`)
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {

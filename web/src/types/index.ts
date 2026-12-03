@@ -1,5 +1,5 @@
 export type ScheduleKind = 'cron' | 'interval' | 'manual'
-export type JobExecutionMode = 'first_available' | 'random_one' | 'all'
+export type JobExecutionMode = 'random_one' | 'all'
 export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'timeout' | 'canceled'
 export type TriggerKind = 'schedule' | 'manual'
 export type AgentStatus = 'online' | 'offline'
@@ -248,7 +248,7 @@ export interface Agent {
   registeredAt: string
 }
 
-export type AgentReleaseStatus = 'ready' | 'not_ready' | 'failed'
+export type AgentReleaseStatus = 'ready' | 'not_ready' | 'failed' | 'unsupported'
 
 export interface AgentOverview extends Agent {
   runningCount: number

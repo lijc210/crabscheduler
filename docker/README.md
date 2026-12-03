@@ -14,8 +14,9 @@ Java / Python 的脚本任务。镜像本身不编译 Rust：`crabscheduler-agen
 | `agent-with-java/`   | `eclipse-temurin:11-jdk-noble` | JDK 11             | 运行或编译 Java，含发布 JAR |
 | `agent-with-python/` | `python:3.12-slim-trixie`      | Python 3.12 + `uv` | 运行 Python 任务            |
 
-两个镜像都以 `/app/agent-data` 作为 Agent 数据目录（通过 `CS_AGENT_DATA_DIR` 设定），并声明
-了对应的卷；运行时用户为 `crabscheduler`（uid/gid 10001），入口统一为 `crabscheduler-agent`。
+两个镜像都以 `/app/agent-data` 作为 Agent 数据目录（请在 `cs-agent.toml` 中设置
+`data_dir = "/app/agent-data"`），并声明了对应的卷；运行时用户为 `crabscheduler`
+（uid/gid 10001），入口统一为 `crabscheduler-agent`。
 
 ## 构建
 
@@ -93,38 +94,24 @@ docker buildx build \
 ## 运行
 
 镜像只是换了个语言环境，Agent 的注册、心跳、领取任务逻辑与官方镜像完全一致：需要一个可达的
-Server，以及与 Server 相同的 `CS_AGENT_TOKEN`。
+Server，以及与 Server 相同的 `token`（写在挂载的 `cs-agent.toml` 中）。
 
 ```bash
 docker run -d --name crabscheduler-agent-python \
   -v "$PWD/cs-agent.toml:/app/cs-agent.toml:ro" \
-  -e CS_SERVER_URL=http://<server-host>:8080 \
   -v crabscheduler-agent-data:/app/agent-data \
   crabscheduler-agent-python:latest
 ```
 
-`cs-agent.toml` 提供令牌、节点名、并发容量与标签；`server_url` 在文件里通常写
-`http://127.0.0.1:8080`，容器内它指向容器自己，所以用 `-e CS_SERVER_URL=...` 覆盖——环境变量
-优先于文件。
-
-### 环境变量
-
-环境变量优先于 `cs-agent.toml`，适合在 `docker run -e` 里覆盖单项；完整配置项见根目录
+镜像入口已固定 `--config /app/cs-agent.toml`，挂载的文件必须放在该路径，不要在镜像名后重复
+传 `--config`。`cs-agent.toml` 提供令牌、节点名、并发容量、标签、`server_url` 和 `data_dir`；
+容器内请把 `server_url` 改成可达的 Server 地址、`data_dir` 改成 `/app/agent-data`。程序不读取
+`CS_*`、`ENV` 或 `RUST_LOG` 等环境变量，所以 `-e` 不会覆盖 TOML；完整配置项见根目录
 `cs-agent.toml.example`。
-
-| 变量                | 说明                               | 默认值                              |
-| ------------------- | ---------------------------------- | ----------------------------------- |
-| `CS_SERVER_URL`     | 控制端地址                         | `http://127.0.0.1:8080`             |
-| `CS_AGENT_TOKEN`    | 与 Server 一致的随机令牌           | `dev-agent-token-change-me`（占位） |
-| `CS_AGENT_DATA_DIR` | Agent 数据根目录，发布缓存位于其下 | 镜像内为 `/app/agent-data`          |
-| `CS_AGENT_NAME`     | 节点名称，控制台按名称+主机名识别  | 容器主机名                          |
-| `CS_AGENT_CAPACITY` | 并发容量，取值 1–256               | `8`                                 |
-| `CS_AGENT_LABELS`   | 调度标签，JSON 字符串数组          | `["env=dev","zone=local"]`          |
-| `CS_LOG`            | 日志级别或过滤规则                 | `info`                              |
 
 运行后可在控制台「执行节点」看到新节点。需要注意，脚本版本同步只允许 HTTPS 或回环地址的明文
 HTTP；如果 Agent 通过容器网络以明文 HTTP 连接 Server，已发布版本不会同步，需要在 Server 前
-配置 TLS 反向代理。
+配置 TLS 反向代理，并把主机加入 `cs-agent.toml` 的 `allow_plaintext_release_hosts`。
 
 ## 相关文件
 

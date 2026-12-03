@@ -57,6 +57,15 @@
           编辑
         </v-btn>
         <v-btn
+          v-if="canWriteWorkspace"
+          variant="tonal"
+          prepend-icon="mdi-content-copy"
+          :loading="cloning"
+          @click="cloneJob"
+        >
+          克隆
+        </v-btn>
+        <v-btn
           variant="tonal"
           prepend-icon="mdi-refresh"
           :loading="loading"
@@ -128,11 +137,11 @@
             </div>
             <div v-else class="info-row">
               <span class="info-label">重启策略</span>
-              <span>异常退出自动重启；正常退出后停止</span>
+              <span>{{ residentRestartText }}</span>
             </div>
             <div class="info-row">
               <span class="info-label">执行方式</span>
-              <span>{{ job.executionMode === 'all' ? '全部匹配节点执行' : job.executionMode === 'random_one' ? '随机一个节点执行' : '由一个候选节点领取' }}</span>
+              <span>{{ job.executionMode === 'all' ? '全部匹配节点执行' : '随机一个节点执行' }}</span>
             </div>
             <div class="info-row">
               <span class="info-label">候选节点</span>
@@ -315,6 +324,14 @@ const router = useRouter()
 const jobId = computed(() => String(route.params.id ?? ''))
 
 const job = ref<JobView | null>(null)
+
+const residentRestartText = computed(() => {
+  const policy = job.value?.retryPolicy
+  if (!policy) return '失败后停止，需手动启用或立即运行'
+  const attempts = policy.maxAttempts > 0 ? `最多 ${policy.maxAttempts} 次` : '不限次数'
+  const backoff = policy.backoff === 'exponential' ? '，指数退避' : ''
+  return `失败后自动重试（${attempts}，间隔 ${policy.delaySecs} 秒${backoff}）；正常退出后停止`
+})
 /// 常驻任务有独立列表页，返回与删除后的跳转都跟随任务类型。
 const listPath = computed(() => (job.value?.resident ? '/daemons' : '/jobs'))
 const agentNames = ref(new Map<string, string>())
@@ -322,6 +339,7 @@ const runs = ref<JobRun[]>([])
 const totalRuns = ref(0)
 const loading = ref(false)
 const triggering = ref(false)
+const cloning = ref(false)
 const error = ref<string | null>(null)
 
 const runLimit = 20
@@ -414,6 +432,19 @@ async function trigger() {
 async function handleSaved() {
   await loadAll()
   notify('任务已保存')
+}
+
+async function cloneJob() {
+  cloning.value = true
+  try {
+    const created = await jobsApi.clone(jobId.value)
+    notify(`已克隆为「${created.name}」，新任务默认停用`)
+    await router.push(`/jobs/${created.id}`)
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    cloning.value = false
+  }
 }
 
 async function confirmDelete() {

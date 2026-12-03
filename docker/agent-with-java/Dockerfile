@@ -15,8 +15,6 @@ RUN groupadd --gid 10001 crabscheduler \
 
 WORKDIR /app
 
-ENV CS_AGENT_DATA_DIR=/app/agent-data
-
 VOLUME ["/app/agent-data"]
 USER crabscheduler
-ENTRYPOINT ["crabscheduler-agent"]
+ENTRYPOINT ["crabscheduler-agent", "--config", "/app/cs-agent.toml"]

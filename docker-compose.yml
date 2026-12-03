@@ -6,11 +6,17 @@
 #   cp cs-agent.toml.example cs-agent.toml
 #   docker compose up -d
 #
-#   两个 TOML 文件只读挂载进容器，提供账号、令牌、日志级别等配置；容器内的
-#   监听地址与数据路径由下面的 environment 固定，会覆盖文件里的同名值。
-#   The two TOML files are mounted read-only and carry credentials and log
-#   settings; container paths and addresses are pinned by `environment` below
-#   and therefore override the same keys in the files.
+#   两个 TOML 文件只读挂载进容器，是应用配置的唯一来源；镜像入口已固定
+#   --config /app/cs-<组件>.toml，Compose 不再传 command，也不设置环境变量。
+#   The two TOML files are mounted read-only and are the only source of app
+#   config. The image entrypoints already pass --config /app/cs-<component>.toml;
+#   there is no command and no environment override here.
+#
+#   容器内请按这些值填写 TOML / Set these values in the mounted TOML files:
+#   cs-server.toml: bind = "0.0.0.0:8080", web_dir = "/app/web/dist",
+#                   data_dir = "/app/data", [workspaces] default = "/app/scripts"
+#   cs-agent.toml:  server_url = "http://crabscheduler-server:8080" (或 TLS 反代地址),
+#                   data_dir = "/app/agent-data", name = "crabscheduler-agent"
 #
 # 说明 / Note:
 #   脚本版本同步只允许 HTTPS 或回环地址的明文 HTTP。这里默认通过容器名走明文
@@ -31,16 +37,6 @@ services:
       context: .
       target: server
     restart: unless-stopped
-    environment:
-      # 运行环境固定为 production，避免误开免登录模式；本机调试请直接跑二进制。
-      # Pin the runtime environment to production; run the binary locally to debug.
-      ENV: production
-      CS_BIND: ${CS_BIND:-0.0.0.0:8080}
-      CS_WEB_DIR: ${CS_WEB_DIR:-/app/web/dist}
-      # 需要额外工作空间时，用容器内 JSON 覆盖本项，并挂载对应目录。
-      # To add workspaces, override this with container JSON and mount the directories.
-      CS_WORKSPACES: ${CS_WORKSPACES:-{"default":"/app/scripts"}}
-      CS_SERVER_DATA_DIR: ${CS_SERVER_DATA_DIR:-/app/data}
     ports:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
     volumes:
@@ -62,22 +58,6 @@ services:
       target: agent
     init: true
     restart: unless-stopped
-    environment:
-      # 容器间通过服务名访问 Server；TLS 部署时改为反向代理的 https 地址。
-      # Reach the server by service name; switch to the https proxy URL with TLS.
-      CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
-      # 发布脚本默认信任 HTTPS、回环地址和本服务名 crabscheduler-server；用其他主机名
-      # 访问 Server 时在这里追加（JSON 数组，`*` 表示任意主机）。
-      # Release sync trusts HTTPS, loopback and crabscheduler-server by default; with a
-      # different server host name, override this with a JSON array (`*` trusts any host).
-      CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS: '["crabscheduler-server"]'
-      # 节点身份取名称；名称默认是容器主机名，容器重建后主机名会变，因此这里固定。
-      # The node identity is its name, which defaults to the container hostname and
-      # would change on every recreate, so pin it here.
-      CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent}
-      # 与 Agent 镜像内的 /app/agent-data 卷保持一致。
-      # Must match the /app/agent-data volume in the agent image.
-      CS_AGENT_DATA_DIR: ${CS_AGENT_DATA_DIR:-/app/agent-data}
     volumes:
       - ./cs-agent.toml:/app/cs-agent.toml:ro
       - crabscheduler-agent-data:/app/agent-data

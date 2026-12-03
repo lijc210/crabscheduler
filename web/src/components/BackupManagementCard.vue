@@ -123,7 +123,7 @@ import { settingsApi } from '@/api/settings'
 import { webhooksApi } from '@/api/webhooks'
 import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings, WebhookDefaults, WorkspaceCatalog } from '@/types'
 
-const emit = defineEmits<{ notify: [message: string] }>()
+const emit = defineEmits<{ notify: [message: string, color?: 'success' | 'error'] }>()
 
 const kinds: { value: BackupKind; label: string }[] = [
   { value: 'tasks', label: '任务' },
@@ -245,7 +245,7 @@ async function savePolicy() {
     }
     emit('notify', '备份策略已保存。')
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    emit('notify', cause instanceof Error ? cause.message : String(cause), 'error')
   } finally {
     savingPolicy.value = false
   }
@@ -271,12 +271,12 @@ async function createAll() {
     await Promise.all([refreshBackupEntries(), backupsApi.policy().then(saved => Object.assign(policy, saved))])
     if (completed !== kinds.length) {
       const failed = results.flatMap((result, index) => result.status === 'rejected' ? [kinds[index].label] : [])
-      error.value = `已完成 ${completed}/${kinds.length} 类备份；失败：${failed.join('、')}。`
+      emit('notify', `立即备份未全部完成：已完成 ${completed}/${kinds.length} 类；失败：${failed.join('、')}。`, 'error')
       return
     }
     emit('notify', '已立即备份全部分类，备份保存在服务端。')
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    emit('notify', cause instanceof Error ? cause.message : String(cause), 'error')
   } finally {
     busy.value = false
   }
@@ -284,13 +284,12 @@ async function createAll() {
 
 async function exportBundle() {
   busy.value = true
-  error.value = ''
   try {
     const file = await backupsApi.bundle()
     saveFile(file.fileName, file.content)
     emit('notify', '已导出所有分类的 YAML 备份文件。')
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    emit('notify', cause instanceof Error ? cause.message : String(cause), 'error')
   } finally {
     busy.value = false
   }
@@ -468,9 +467,9 @@ async function restore() {
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause)
     const completedLabels = completed.map(kind => kinds.find(item => item.value === kind)?.label ?? kind)
-    importError.value = completedLabels.length
-      ? `${message}（已完成：${completedLabels.join('、')}；其余分类未处理）`
-      : message
+    emit('notify', completedLabels.length
+      ? `恢复失败：${message}（已完成：${completedLabels.join('、')}；其余分类未处理）`
+      : `恢复失败：${message}`, 'error')
     progress.value = ''
   } finally {
     restoring.value = false

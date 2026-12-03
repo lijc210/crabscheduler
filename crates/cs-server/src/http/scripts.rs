@@ -105,3 +105,37 @@ pub async fn update(
     tracing::info!(script = %saved.name, size = saved.size, "script saved");
     Ok(Json(saved))
 }
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/scripts/{name}",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    params(("name" = String, Path, description = "Script path relative to the scripts directory")),
+    responses((status = 204, description = "Script deleted"), (status = 404, description = "Script not found"))
+)]
+pub async fn remove(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.scripts.delete(&name).await?;
+    tracing::info!(script = %name, "script deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/script-directories/{name}",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    params(("name" = String, Path, description = "Directory path relative to the scripts directory")),
+    responses((status = 204, description = "Directory and its contents deleted"), (status = 404, description = "Directory not found"))
+)]
+pub async fn remove_directory(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.scripts.delete_directory(&name).await?;
+    tracing::info!(directory = %name, "script directory deleted");
+    Ok(StatusCode::NO_CONTENT)
+}

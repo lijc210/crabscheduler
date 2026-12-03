@@ -11,4 +11,6 @@ export const webhooksApi = {
   options: () => api.get<WebhookOption[]>('/webhooks'),
   list: () => globalApi.get<WebhookSettingsEntry[]>('/settings/webhooks'),
   save: (hooks: WebhookInput[]) => globalApi.put<WebhookSettingsEntry[]>('/settings/webhooks', hooks),
+  test: (url: string, headers: Record<string, string>) =>
+    globalApi.post<{ delivered: boolean }>('/settings/webhooks/test', { url, headers }),
 }

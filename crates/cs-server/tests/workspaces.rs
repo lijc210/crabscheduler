@@ -180,6 +180,8 @@ fn config(base: &Path, roots: &Value) -> Config {
         roots.to_string(),
         "--agent-token".into(),
         TOKEN.into(),
+        "--cookie-secure".into(),
+        "true".into(),
         "--data-dir".into(),
         base.join("data").display().to_string(),
         "--backup-dir".into(),
@@ -225,6 +227,21 @@ async fn post(app: &Router, path: &str, body: Value, status: StatusCode) -> Valu
 }
 
 fn batch(capacity: usize, workspaces: Value) -> Value {
+    // A current agent always reports release state (an empty list when it has
+    // not installed anything yet). Omitting it means release sync is disabled,
+    // which now suspends task dispatch.
+    let workspaces: Vec<_> = workspaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            if entry.get("readyReleases").is_none() {
+                entry["readyReleases"] = json!([]);
+            }
+            entry
+        })
+        .collect();
     json!({"registration":{"name":"shared","hostname":"test","os":"unix","arch":"test","version":"test","capacity":1},
         "protocolVersion":2,"capacity":capacity,"workspaces":workspaces})
 }
@@ -317,6 +334,15 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
         json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"},"inUse":true}])
     );
     assert_eq!(get(&app, &job_path).await["execution"], execution);
+    // Register the leasing node before the trigger: the run is pinned to it,
+    // and later contacts only receive it when they support execution options.
+    post(
+        &app,
+        "/agent/contact",
+        batch(1, json!([{"workspaceId":"ops"}])),
+        S::OK,
+    )
+    .await;
     post(&app, &format!("{job_path}/trigger"), Value::Null, S::OK).await;
     let legacy_payload = batch(1, json!([{"workspaceId":"ops"}]));
     let legacy = post(&app, "/agent/contact", legacy_payload.clone(), S::OK).await;
@@ -459,7 +485,7 @@ async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
         "workspaces":[{"id":"default","items":[{
             "id":job["id"], "name":"restored-name", "description":"", "command":"echo safe",
             "execution":null, "notification":null, "scriptPath":null, "workingDir":null,
-            "agentIds":[], "executionMode":"first_available", "scheduleKind":"manual",
+            "agentIds":[], "executionMode":"random_one", "scheduleKind":"manual",
             "scheduleExpr":"", "enabled":false, "resident":false, "maxConcurrency":1,
             "timeoutSecs":300, "labels":{}, "createdAt":job["createdAt"], "updatedAt":job["updatedAt"]
         }]}]
@@ -1179,6 +1205,33 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     )
     .await;
     let ops_id = ops_job["id"].as_str().unwrap();
+    // Register the leasing node before the triggers and pin both jobs to it:
+    // single-node mode locks a target at trigger time, and the later contacts
+    // come from this same node.
+    let pre_contact = post(
+        &app,
+        "/agent/contact",
+        batch(1, json!([{}, {"workspaceId":"ops"}])),
+        StatusCode::OK,
+    )
+    .await;
+    let shared_id = pre_contact["agentId"].as_str().unwrap().to_owned();
+    call(
+        &app,
+        "PATCH",
+        &format!("/jobs/{old_id}"),
+        json!({"agentIds":[shared_id]}),
+        StatusCode::OK,
+    )
+    .await;
+    call(
+        &app,
+        "PATCH",
+        &format!("/workspaces/ops/jobs/{ops_id}"),
+        json!({"agentIds":[shared_id]}),
+        StatusCode::OK,
+    )
+    .await;
     let old_run = post(
         &app,
         &format!("/jobs/{old_id}/trigger"),
@@ -1711,6 +1764,8 @@ async fn live_run_logs_follow_the_run_lifecycle() {
         S::CREATED,
     )
     .await;
+    // Register the node first so the manual trigger can pin the run to it.
+    post(&app, "/agent/contact", batch(1, json!([{}])), S::OK).await;
     let run_id = post(
         &app,
         &format!("/jobs/{}/trigger", job["id"].as_str().unwrap()),

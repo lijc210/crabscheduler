@@ -228,7 +228,6 @@ impl FromStr for AgentStatus {
 #[serde(rename_all = "snake_case")]
 pub enum JobExecutionMode {
     #[default]
-    FirstAvailable,
     RandomOne,
     All,
 }
@@ -236,7 +235,6 @@ pub enum JobExecutionMode {
 impl JobExecutionMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::FirstAvailable => "first_available",
             Self::RandomOne => "random_one",
             Self::All => "all",
         }
@@ -248,7 +246,9 @@ impl std::str::FromStr for JobExecutionMode {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "first_available" => Ok(Self::FirstAvailable),
+            // Legacy value from before the modes were merged; behaves the
+            // same as a randomly pinned single target now.
+            "first_available" => Ok(Self::RandomOne),
             "random_one" => Ok(Self::RandomOne),
             "all" => Ok(Self::All),
             other => Err(format!("unknown job execution mode `{other}`")),
@@ -279,7 +279,8 @@ pub enum RetryBackoff {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobRetryPolicy {
-    /// Total attempts including the first one. A value of 1 disables retries.
+    /// Total attempts including the first one. `0` (or any non-positive
+    /// value) means unlimited attempts; a value of 1 disables retries.
     pub max_attempts: i64,
     /// Base delay before the second attempt.
     pub delay_secs: i64,
@@ -289,8 +290,9 @@ pub struct JobRetryPolicy {
 
 impl JobRetryPolicy {
     /// Whether another attempt should follow the given attempt number.
+    /// A non-positive `max_attempts` retries forever.
     pub const fn has_retry(self, attempt: i64) -> bool {
-        attempt < self.max_attempts
+        self.max_attempts <= 0 || attempt < self.max_attempts
     }
 
     /// Delay before retrying after `attempt` (1-based).

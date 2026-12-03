@@ -83,18 +83,13 @@
         <th scope="col">执行中</th>
         <th scope="col">Agent 版本</th>
         <th scope="col">标签</th>
+        <th scope="col">日志</th>
         <th v-if="isAdmin" scope="col">操作</th>
       </tr>
     </thead>
     <tbody role="rowgroup">
       <tr v-for="agent in filteredAgents" :key="agent.id" role="row">
-        <td role="cell">
-          <div class="d-flex align-center ga-1">
-            <span class="font-weight-medium">{{ agent.name }}</span>
-            <v-btn icon="mdi-console-line" variant="text" size="x-small"
-              :aria-label="`查看 ${agent.name} 的实时日志`" title="查看实时日志" @click="openLogs(agent)" />
-          </div>
-        </td>
+        <td role="cell">{{ agent.name }}</td>
         <td role="cell" data-label="状态">
           <div class="d-flex align-center flex-wrap ga-1">
             <v-chip :color="agent.status === 'online' ? 'success' : 'error'"
@@ -102,10 +97,11 @@
               size="x-small" variant="tonal" label>
               {{ agent.status === 'online' ? '在线' : '离线' }}
             </v-chip>
-            <v-chip :color="agent.acceptsTasks ? 'info' : 'warning'"
-              :prepend-icon="agent.acceptsTasks ? 'mdi-play-circle-outline' : 'mdi-pause-circle-outline'"
-              size="x-small" variant="tonal" label>
-              {{ agent.acceptsTasks ? '接收任务' : '停止接收' }}
+            <v-chip :color="agent.scriptRelease?.status === 'unsupported' ? 'warning' : (agent.acceptsTasks ? 'info' : 'warning')"
+              :prepend-icon="agent.scriptRelease?.status === 'unsupported' || !agent.acceptsTasks ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
+              size="x-small" variant="tonal" label
+              :title="agent.scriptRelease?.status === 'unsupported' ? '版本同步未启用，服务端不会向该节点派发新任务；恢复同步后自动继续' : '管理员设置的节点接收任务开关'">
+              {{ agent.scriptRelease?.status === 'unsupported' ? '暂停派发' : (agent.acceptsTasks ? '接收任务' : '停止接收') }}
             </v-chip>
           </div>
         </td>
@@ -126,6 +122,10 @@
             :title="releaseReport(agent)?.hint">
             <v-icon v-if="releaseReport(agent)?.stale" icon="mdi-alert-outline" size="x-small" class="mr-1" />
             {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">（状态可能已过期）</template>
+          </div>
+          <div v-if="agent.scriptRelease?.status === 'unsupported'" class="text-caption text-warning release-summary"
+            :title="unsupportedReleaseHint(agent)">
+            未启用版本同步：Agent 未上报版本状态（常见原因：明文 HTTP 主机未授信或 Agent 版本过旧）
           </div>
           <div v-if="agent.localScriptRelease" class="text-caption release-summary">
             {{ agent.localScriptRelease.summary || '—' }}
@@ -156,6 +156,10 @@
           </div>
           <span v-else class="text-medium-emphasis">无</span>
         </td>
+        <td role="cell" data-label="日志">
+          <v-btn icon="mdi-console-line" variant="text" size="x-small"
+            :aria-label="`查看 ${agent.name} 的实时日志`" title="查看实时日志" @click="openLogs(agent)" />
+        </td>
         <td v-if="isAdmin" role="cell" data-label="操作">
           <AgentActionsMenu :agent="agent" @capacity="openCapacity(agent)" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
         </td>
@@ -183,16 +187,17 @@
                 >
                   {{ agent.status === 'online' ? '在线' : '离线' }}
                 </v-chip>
-                <v-chip :color="agent.acceptsTasks ? 'info' : 'warning'"
-                  :prepend-icon="agent.acceptsTasks ? 'mdi-play-circle-outline' : 'mdi-pause-circle-outline'"
-                  size="x-small" variant="tonal" label>
-                  {{ agent.acceptsTasks ? '接收任务' : '停止接收' }}
+                <v-chip :color="agent.scriptRelease?.status === 'unsupported' ? 'warning' : (agent.acceptsTasks ? 'info' : 'warning')"
+                  :prepend-icon="agent.scriptRelease?.status === 'unsupported' || !agent.acceptsTasks ? 'mdi-pause-circle-outline' : 'mdi-play-circle-outline'"
+                  size="x-small" variant="tonal" label
+                  :title="agent.scriptRelease?.status === 'unsupported' ? '版本同步未启用，服务端不会向该节点派发新任务；恢复同步后自动继续' : '管理员设置的节点接收任务开关'">
+                  {{ agent.scriptRelease?.status === 'unsupported' ? '暂停派发' : (agent.acceptsTasks ? '接收任务' : '停止接收') }}
                 </v-chip>
               </div>
             </div>
-            <AgentActionsMenu v-if="isAdmin" :agent="agent" @capacity="openCapacity(agent)" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
             <v-btn icon="mdi-console-line" variant="text" size="small"
               :aria-label="`查看 ${agent.name} 的实时日志`" title="查看实时日志" @click="openLogs(agent)" />
+            <AgentActionsMenu v-if="isAdmin" :agent="agent" @capacity="openCapacity(agent)" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
           </div>
 
           <v-divider class="my-4" />
@@ -215,6 +220,10 @@
                 :class="releaseReport(agent)?.stale ? 'text-warning' : 'text-medium-emphasis'"
                 :title="releaseReport(agent)?.hint">
                 {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">（状态可能已过期）</template>
+              </div>
+              <div v-if="agent.scriptRelease?.status === 'unsupported'" class="text-caption text-warning text-end release-summary"
+                :title="unsupportedReleaseHint(agent)">
+                未启用版本同步：Agent 未上报版本状态（常见原因：明文 HTTP 主机未授信或 Agent 版本过旧）
               </div>
             </div>
           </div>
@@ -301,7 +310,6 @@
           <v-text-field v-model="capacityDraft" label="并发容量" type="number" min="1" :max="maxCapacity" step="1"
             :placeholder="String(capacityTarget.capacity)" clearable persistent-hint
             :hint="`留空则使用 Agent 启动配置（${capacityTarget.capacity}）`" :disabled="updating" />
-          <v-alert v-if="capacityError" type="error" variant="tonal" class="mt-3" role="alert">{{ capacityError }}</v-alert>
         </v-card-text>
         <v-card-actions>
           <v-spacer />
@@ -335,7 +343,6 @@
     <v-card>
       <v-card-title class="pt-5 px-6">清理退役节点</v-card-title>
       <v-card-text class="px-6 break-anywhere">
-        <v-alert v-if="retireError" type="error" variant="tonal" class="mb-3" role="alert">{{ retireError }}</v-alert>
         <p>确认 <strong>{{ retireTarget?.name }}</strong> 已在部署端停止且不会重新上线？</p>
         <p class="mt-2">此操作只清理当前工作空间的注册记录，保留历史执行和日志，不会停止 Agent。</p>
       </v-card-text>
@@ -547,6 +554,9 @@ const staleReportAfterMs = computed(() => Math.max((heartbeatPolicy.value?.pollI
 const releaseReports = computed(() => {
   const reports = new Map<string, ReleaseReport>()
   for (const agent of agents.value) {
+    // An agent that does not report versions has no release snapshot to age;
+    // the unsupported hint explains why instead of showing a stale timestamp.
+    if (agent.scriptRelease?.status === 'unsupported') continue
     const reportedAt = agent.scriptRelease?.reportedAt
     if (!reportedAt) continue
     const at = Date.parse(reportedAt)
@@ -571,6 +581,18 @@ const releaseStates: Record<AgentReleaseStatus, { label: string; color: string; 
   ready: { label: '已就绪', color: 'success', hint: '节点已安装并校验当前发布版本' },
   not_ready: { label: '待拉取', color: 'grey', hint: '节点尚未确认当前发布版本就绪' },
   failed: { label: '拉取失败', color: 'error', hint: '节点最近一次安装或校验当前发布版本失败，将自动重试' },
+  unsupported: {
+    label: '未启用版本同步',
+    color: 'warning',
+    hint: '节点未上报脚本版本状态，无法拉取已发布版本。请查看 Agent 启动日志',
+  },
+}
+
+function unsupportedReleaseHint(agent: AgentOverview) {
+  if (agent.protocolOutdated) {
+    return 'Agent 协议版本过旧，未上报脚本版本状态；请升级 Agent 二进制后重启节点'
+  }
+  return 'Agent 启动时禁用了脚本版本同步，常见原因是 server_url 使用明文 HTTP 且主机未列入 allow_plaintext_release_hosts；请检查 Agent 启动日志中的 script release sync is disabled 警告，必要时改为 HTTPS 或显式授信该主机并重启 Agent'
 }
 const releaseOptions = [
   { title: '全部', value: '' },
@@ -584,13 +606,11 @@ function releaseState(status: AgentReleaseStatus) {
 
 const retireTarget = ref<Agent | null>(null)
 const retiring = ref(false)
-const retireError = ref('')
 const toggleTarget = ref<Agent | null>(null)
 const updating = ref(false)
 const maxCapacity = 256
 const capacityTarget = ref<AgentOverview | null>(null)
 const capacityDraft = ref<string | null>('')
-const capacityError = ref('')
 const capacityOpen = computed({
   get: () => capacityTarget.value !== null,
   set: (value: boolean) => {
@@ -609,14 +629,12 @@ function agentAction(agent: Agent) {
 
 function openRetire(agent: Agent) {
   if (agent.status !== 'offline') return
-  retireError.value = ''
   retireTarget.value = agent
 }
 
 function openCapacity(agent: AgentOverview) {
   capacityTarget.value = agent
   capacityDraft.value = agent.capacityOverride == null ? '' : String(agent.capacityOverride)
-  capacityError.value = ''
 }
 
 const snackbar = reactive({
@@ -668,7 +686,6 @@ async function reload() {
 async function confirmRetire() {
   const target = retireTarget.value
   if (!target || retiring.value || loading.value) return
-  retireError.value = ''
   retiring.value = true
   try {
     await agentsApi.retire(target.id)
@@ -676,7 +693,7 @@ async function confirmRetire() {
     await load()
     notify('退役节点记录已清理')
   } catch (err) {
-    retireError.value = err instanceof Error ? err.message : String(err)
+    notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
     retiring.value = false
   }
@@ -705,14 +722,13 @@ async function saveCapacity() {
   const target = capacityTarget.value
   if (!target || !capacityValid.value || updating.value || loading.value) return
   updating.value = true
-  capacityError.value = ''
   try {
     await agentsApi.setCapacity(target.id, capacityValue.value)
     capacityTarget.value = null
     await load()
     notify('并发容量已保存')
   } catch (err) {
-    capacityError.value = err instanceof Error ? err.message : String(err)
+    notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
     updating.value = false
   }

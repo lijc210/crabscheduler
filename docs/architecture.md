@@ -128,7 +128,7 @@ erDiagram
 ## 5. HTTP 层
 
 - 路由位于 `/api/v1`，未知 API 路径返回 JSON 404，不会落到前端 SPA；
-- Agent 路由通过 `Authorization: Bearer <CS_AGENT_TOKEN>` 中间件保护；
+- Agent 路由通过 `Authorization: Bearer <配置的 agent_token>` 中间件保护；
 - 管理接口当前无认证，生产部署应置于反向代理/内网之后，或补充登录与 RBAC；
 - 统一错误结构：
 

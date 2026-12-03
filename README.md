@@ -11,6 +11,7 @@
 ## 特性
 
 - **调度**：控制台新建任务可选 Cron（5/6 段）或固定间隔（`30s` / `5m` / `2h` / `1d`），也可手动触发
+- **任务克隆**：一键复制任务的完整配置（默认停用），改名即可快速创建相似任务
 - **分发**：Agent 主动长轮询，服务端以租约（lease）方式原子分配任务
 - **常驻任务**：保持一个常驻进程运行，异常退出自动重启；禁用或正常退出后保持停止
 - **节点选择**：按指定节点、标签或全部匹配节点执行；不选择时自动分配
@@ -47,7 +48,7 @@ flowchart LR
 ```
 
 调度循环每秒扫描到期任务并按并发上限入队；Agent 通过长轮询领取任务（`queued → running`），
-在本地执行后回传结果。完整流程与状态机见 [`AGENTS.md`](AGENTS.md#架构与执行流程)。
+在本地执行后回传结果。完整流程与状态机见 [`docs/architecture.md`](docs/architecture.md)。
 
 ## 快速开始
 
@@ -61,7 +62,12 @@ cp cs-agent.toml.example cs-agent.toml
 ```
 
 在 `cs-server.toml` 中填写 `admin_username` 和 `admin_password`，并在两个文件中填写
-**相同的随机** `agent_token`（建议用 `openssl rand -hex 32` 生成）。然后运行：
+**相同的随机** `agent_token`（建议用 `openssl rand -hex 32` 生成）。两个 TOML 是应用配置的
+唯一来源；镜像入口已固定 `--config /app/cs-server.toml` / `--config /app/cs-agent.toml`，
+Compose 不再传 `command`，也不设置环境变量覆盖。
+容器内请把 `cs-server.toml` 的 `bind` 保持为 `0.0.0.0:8080`，并把 `cs-agent.toml` 的
+`server_url` 设为 `http://crabscheduler-server:8080`、`data_dir` 设为 `/app/agent-data`；相对路径
+在容器工作目录 `/app` 下即对应挂载的卷。然后运行：
 
 ```bash
 docker compose up -d --build
@@ -84,16 +90,17 @@ CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 这两个变量是 Compose 插值，不会从 `cs-server.toml` / `cs-agent.toml` 读取。
 
 控制台默认只绑定宿主机回环地址。远程访问请使用 HTTPS 反向代理，保留浏览器访问的
-`Host`，并在 `cs-server.toml` 中设置 `cookie_secure = true`。
+`Host`，并在 `cs-server.toml` 中设置 `cookie_secure = true`。`env = "production"` 时该值必须为
+`true`，否则服务拒绝启动并打印原因与解决方案；仅本机明文 HTTP 体验可改用 `env = "dev"`
+（免控制台登录），此时不需要该设置。
 
-容器部署把 `ENV` 固定为 `production`。设为 `dev`（或 `cs-server.toml` 里 `env = "dev"`）
-会关闭控制台登录，且不要求监听回环地址，但只接受 `localhost` 或 IP 地址形式的 `Host`
+容器部署使用 `cs-server.toml` 的 `env = "production"`（默认），不读取 `ENV` 环境变量。设为
+`dev` 会关闭控制台登录，且不要求监听回环地址，但只接受 `localhost` 或 IP 地址形式的 `Host`
 （拒绝域名，以防 DNS rebinding）；绑定到非回环地址时能访问该端口的任何人都拥有管理员权限。
 分体部署中 Agent 默认通过明文 HTTP 连接 Server，而脚本版本同步默认信任 HTTPS、回环
 地址和主机名 `crabscheduler-server`（Compose 里的服务名）；其余主机需要写进
-`cs-agent.toml` 的 `allow_plaintext_release_hosts`（环境变量
-`CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` 用 JSON 数组，如 `'["host.docker.internal"]'`），
-显式接受这段明文链路，或在 Server 前配置 TLS 反向代理。
+`cs-agent.toml` 的 `allow_plaintext_release_hosts`（JSON 数组，如 `["host.docker.internal"]`），
+显式接受这段明文链路，或在 Server 前配置 TLS 反向代理。未授信时该 Agent 仍能注册、心跳和回传已有任务结果，但不会同步已发布版本，也不会被派发新任务；「执行节点」页会明确标出「未启用版本同步 / 暂停派发」及排查提示，不会只显示「待拉取」。修正配置并重启 Agent、恢复版本上报后即自动重新接收任务。
 
 ### 独立二进制包
 
@@ -145,8 +152,9 @@ Vue Router 的 history 模式可直接工作。
 
 `cs-server` 读取工作目录下的 `cs-server.toml`，`cs-agent` 读取 `cs-agent.toml`（模板为
 `*.toml.example`，复制后去掉后缀即可）。也可用 `--config <路径>` 指定其他文件。取值优先级为
-**命令行参数 > `CS_*` 环境变量 > TOML 文件 > 内置默认值**，因此容器镜像、systemd 单元仍可用
-环境变量覆盖单项，不必改文件。
+**命令行参数 > TOML 文件 > 内置默认值**。所有配置项都不读环境变量，包括 `ENV`、`RUST_LOG`
+和原来的 `CS_*`；日志过滤级别只取 TOML 的 `log` 或 `--log`。这样文件里的值不会被宿主机或
+容器环境悄悄覆盖。 systemd 单元和容器请直接改 TOML 或在启动命令里显式传参。
 
 ```toml
 # cs-server.toml
@@ -167,27 +175,37 @@ token = "与 cs-server.toml 相同的随机令牌"
 capacity = 8
 labels = ["env=dev", "zone=local"]
 allow_plaintext_release_hosts = ["crabscheduler-server"]
+log = "info"
 ```
 
-| TOML 键 | 环境变量 | 归属 | 默认值 | 说明 |
-| --- | --- | --- | --- | --- |
-| `bind` | `CS_BIND` | server | `127.0.0.1:8080` | HTTP 监听地址 |
-| `agent_token` | `CS_AGENT_TOKEN` | 共用 | — | Server 与 Agent 相同的随机令牌 |
-| `admin_username` | `CS_ADMIN_USERNAME` | server | — | 内置管理员用户名 |
-| `admin_password` | `CS_ADMIN_PASSWORD` | server | — | 内置管理员密码，`env = "production"` 时必填 |
-| `cookie_secure` | `CS_AUTH_COOKIE_SECURE` | server | `false` | HTTPS 部署时设为 `true` |
-| `env` | `ENV` | server | `production` | 运行环境，取 `production` 或 `dev`；`dev` 免登录 |
-| `log` | `CS_LOG` | 共用 | `info` | tracing 过滤规则 |
-| `web_dir` | `CS_WEB_DIR` | server | `web/dist` | 前端构建产物目录 |
-| `[workspaces]` | `CS_WORKSPACES` | server | `default = "scripts"` | 工作空间 ID → 脚本目录；环境变量取 JSON 对象 |
-| `data_dir` | `CS_SERVER_DATA_DIR` | server | `data` | 数据目录：数据库、发布文件、备份 |
-| `backup_dir` | `CS_BACKUP_DIR` | server | `data/backups` | YAML 配置备份目录 |
-| `server_url` | `CS_SERVER_URL` | agent | `http://127.0.0.1:8080` | 控制平面地址 |
-| `data_dir` | `CS_AGENT_DATA_DIR` | agent | `data/agent` | Agent 数据目录，发布脚本缓存存放于此 |
-| `name` | `CS_AGENT_NAME` | agent | 主机名 | 节点名称，也是节点身份（同名即同一节点） |
-| `capacity` | `CS_AGENT_CAPACITY` | agent | `8` | 启动并发容量（1–256） |
-| `allow_plaintext_release_hosts` | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | agent | `["crabscheduler-server"]` | 允许用明文 HTTP 同步脚本版本的主机名；环境变量取 JSON 数组，`*` 表示任意主机 |
-| `labels` | `CS_AGENT_LABELS` | agent | `["env=dev","zone=local"]` | 任务匹配标签；环境变量取 JSON 数组 |
+**`cs-server.toml`**
+
+| TOML 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `bind` | `127.0.0.1:8080` | HTTP 监听地址 |
+| `agent_token` | — | 必填；与 `cs-agent.toml` 的 `token` 相同的随机令牌 |
+| `admin_username` | — | 内置管理员用户名 |
+| `admin_password` | — | 内置管理员密码，`env = "production"` 时必填 |
+| `cookie_secure` | `false` | production 必须为 `true`，否则拒绝启动；dev 可保持 `false` |
+| `env` | `production` | 运行环境，取 `production` 或 `dev`；`dev` 免登录 |
+| `log` | `info` | tracing 过滤规则；`RUST_LOG` 不再生效 |
+| `web_dir` | `web/dist` | 前端构建产物目录 |
+| `[workspaces]` | `default = "scripts"` | 工作空间 ID → 脚本目录；`--workspaces` 传 JSON 对象 |
+| `data_dir` | `data` | 数据目录：数据库、发布文件、备份 |
+| `backup_dir` | `data/backups` | YAML 配置备份目录 |
+
+**`cs-agent.toml`**
+
+| TOML 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `server_url` | `http://127.0.0.1:8080` | 控制平面地址 |
+| `token` | `dev-agent-token-change-me` | 务必改为与 `cs-server.toml` 的 `agent_token` 相同的随机令牌 |
+| `data_dir` | `data/agent` | Agent 数据目录，发布脚本缓存存放于此 |
+| `name` | 主机名 | 节点名称，也是节点身份（同名即同一节点） |
+| `capacity` | `8` | 启动并发容量（1–256） |
+| `log` | `info` | tracing 过滤规则；`RUST_LOG` 不再生效 |
+| `allow_plaintext_release_hosts` | `["crabscheduler-server"]` | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机 |
+| `labels` | `["env=dev","zone=local"]` | 任务匹配标签 |
 
 请用 `openssl rand -hex 32` 分别生成管理员密码与Agent 令牌。
 
@@ -197,6 +215,8 @@ allow_plaintext_release_hosts = ["crabscheduler-server"]
   节点、标签授权。空间与节点授权用于筛选可见数据，不构成 Agent 执行沙箱。
 - **多工作空间**：`[workspaces]` 配置多个「ID → 目录」，任务、脚本、运行记录按空间隔离；
   Agent 只注册一个全局节点身份并自动发现所有空间。
+- **脚本管理**：可新建、编辑和删除脚本、目录；删除目录会连同其中的脚本与子目录一起移除，
+  删除前显示数量并二次确认，只有具备写权限的用户可以删除。
 - **脚本版本与发布**：支持 Git 工作区或普通目录，提交版本后按版本发布，Agent 后台增量同步；
   已入队运行锁定版本，回滚只需重新发布旧版本。
 - **任务运行时**：可配置 Python、Java 等全局运行时及默认参数，任务可覆盖参数与环境变量；
@@ -206,7 +226,8 @@ allow_plaintext_release_hosts = ["crabscheduler-server"]
 - **任务分组**：普通任务可归入单级分组，任务列表按分组分段展示并支持筛选；分组可重命名、
   排序和删除，删除非空分组时可将任务移到未分组。分组只影响组织与展示，不影响调度。
 - **回调通知**：任务状态变化可推送到 Webhook（`started` / `succeeded` / `failed`），
-  失败按退避重试，投递结果不影响任务状态。
+  失败按退避重试，投递结果不影响任务状态；参数配置里可用「测试发送」先验证地址和
+  请求头能否正常投递。
 - **工作流与备份**：工作流按步骤串行执行；「管理节点」支持任务、工作流、参数和用户的
   YAML 备份与恢复。
 - **执行日志**：Agent 按配置截断并回传 stdout/stderr，服务端按工作空间落盘；可设置执行记录、
@@ -216,13 +237,14 @@ allow_plaintext_release_hosts = ["crabscheduler-server"]
   结束时立即丢弃，事后仍以「输出」页签的归档结果为准。三处日志面板的时间戳统一为本地时间
   `2026/12/02 15:39:07`。
 - **执行记录**：分「定时任务记录」「常驻任务记录」「工作流任务记录」三个页签，页面标题与顶部标题
-  随页签切换；「管理节点」同样按「用户管理 / 参数配置 / 服务端节点」显示对应标题。
+  随页签切换；有写权限的用户可在「操作」列删除已结束的记录及其归档日志，排队中或运行中的记录
+  需等执行结束或取消后才能删除。「管理节点」同样按「用户管理 / 参数配置 / 服务端节点」显示对应标题。
 - **节点管理**：管理员可全局停止/恢复节点接收任务、调整并发容量、清理已离线退役节点。
 - **服务端节点**：「管理节点 → 服务端节点」按执行节点的样式列出控制平面进程自身——主机名、监听地址、
   运行状态、启动时间与已运行时长、版本、工作空间数、在线执行节点数、执行中与排队任务数，每 30 秒
-  自动刷新。点击节点名旁的图标查看该进程的运行日志（仅存内存，最近 2000 行，重启后清空）。
+  自动刷新。点击「日志」列的图标查看该进程的运行日志（仅存内存，最近 2000 行，重启后清空）。
 
-各项的边界条件、存储位置与升级迁移细节见 [`AGENTS.md`](AGENTS.md#运行时行为)。
+各项的边界条件、存储位置与升级迁移细节见 [`docs/runtime.md`](docs/runtime.md)。
 
 ## API
 
@@ -232,7 +254,7 @@ allow_plaintext_release_hosts = ["crabscheduler-server"]
 - OpenAPI 3.1 规范：`/api-docs/openapi.json`（可导入 Apifox、Postman 等）
 
 多工作空间接口可在路径前加 `/workspaces/{id}`，不加前缀时使用默认空间。
-完整接口表见 [`AGENTS.md`](AGENTS.md#api-概览)。
+完整接口表见 [`docs/api.md`](docs/api.md)。
 
 ## 开发命令
 

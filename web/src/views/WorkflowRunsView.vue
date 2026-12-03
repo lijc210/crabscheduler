@@ -28,6 +28,7 @@
           <th class="text-left">步骤进度</th>
           <th class="text-left">开始时间</th>
           <th class="text-left">耗时</th>
+          <th v-if="canWriteWorkspace" class="text-left">操作</th>
         </tr>
       </thead>
       <tbody role="rowgroup">
@@ -46,9 +47,18 @@
           <td role="cell" data-label="步骤进度" class="text-medium-emphasis">{{ progressLabel(run) }}</td>
           <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt ?? run.queuedAt) }}</td>
           <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ workflowDuration(run) }}</td>
+          <td v-if="canWriteWorkspace" role="cell" data-label="操作">
+            <v-btn icon="mdi-delete-outline" variant="text" size="small" color="error"
+              :disabled="run.status === 'queued' || run.status === 'running'"
+              :aria-label="`删除工作流执行记录 ${run.id}`"
+              :title="run.status === 'queued' || run.status === 'running'
+                ? '请等待执行结束后再删除'
+                : '删除这条工作流记录及其步骤执行记录'"
+              @click.stop="openDelete(run)" />
+          </td>
         </tr>
         <tr v-if="!loading && runs.length === 0" role="row">
-          <td colspan="6" role="cell"><div class="empty-hint">暂无工作流执行记录。</div></td>
+          <td :colspan="canWriteWorkspace ? 7 : 6" role="cell"><div class="empty-hint">暂无工作流执行记录。</div></td>
         </tr>
       </tbody>
     </ResponsiveTable>
@@ -104,14 +114,36 @@
     <v-card v-else-if="detailLoading"><v-card-text class="pa-8"><v-progress-linear indeterminate color="primary" /></v-card-text></v-card>
     <v-card v-else-if="detailError"><v-card-text class="pa-6"><v-alert type="error" variant="tonal">{{ detailError }}</v-alert></v-card-text></v-card>
   </v-dialog>
+  <v-dialog v-model="deleteOpen" max-width="460" :persistent="deleting">
+    <v-card class="surface-card">
+      <v-card-title class="px-5 pt-5">删除工作流执行记录？</v-card-title>
+      <v-card-text class="px-5 text-medium-emphasis">
+        <p class="text-body-2 mb-2">
+          工作流「{{ runToDelete?.workflowName ?? runToDelete?.workflowId }}」· {{ runToDelete?.id.slice(0, 8) }}
+        </p>
+        <p class="text-body-2">删除后该记录、各步骤的执行记录及输出日志将永久消失，无法恢复。</p>
+      </v-card-text>
+      <v-card-actions class="px-5 pb-4">
+        <v-spacer />
+        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
+        <v-btn color="error" variant="tonal" :loading="deleting" @click="confirmDelete">删除</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-snackbar v-model="snackbar.open" :color="snackbar.color" timeout="3000" location="bottom right">
+    {{ snackbar.message }}
+  </v-snackbar>
+
   <RunDetailDialog v-model="runDialogOpen" :run="selectedRun" />
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { useDisplay } from 'vuetify'
 
 import { workflowsApi } from '@/api'
+import { canWriteWorkspace } from '@/api/auth'
 import RefreshIntervalSelect from '@/components/RefreshIntervalSelect.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
@@ -136,6 +168,17 @@ const detailLoading = ref(false)
 const detailError = ref('')
 const selectedRun = ref<JobRun | null>(null)
 const runDialogOpen = ref(false)
+
+const runToDelete = ref<WorkflowRun | null>(null)
+const deleteOpen = ref(false)
+const deleting = ref(false)
+const snackbar = reactive({ open: false, message: '', color: 'success' as 'success' | 'error' })
+
+function notify(message: string, color: 'success' | 'error' = 'success') {
+  snackbar.message = message
+  snackbar.color = color
+  snackbar.open = true
+}
 
 function workflowStatus(status: WorkflowRunStatus) {
   switch (status) {
@@ -190,6 +233,29 @@ async function load() {
 function goPage(direction: number) {
   offset.value = Math.max(0, offset.value + direction * limit)
   void load()
+}
+
+function openDelete(run: WorkflowRun) {
+  if (!canWriteWorkspace.value) return
+  runToDelete.value = run
+  deleteOpen.value = true
+}
+
+async function confirmDelete() {
+  const run = runToDelete.value
+  if (!run || deleting.value) return
+  deleting.value = true
+  try {
+    await workflowsApi.removeRun(run.id)
+    deleteOpen.value = false
+    notify('工作流执行记录已删除')
+    if (detailOpen.value && detail.value?.id === run.id) detailOpen.value = false
+    await load()
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    deleting.value = false
+  }
 }
 
 async function openRun(run: WorkflowRun) {

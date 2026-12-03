@@ -183,6 +183,14 @@ pub struct TriggerJobResponse {
     pub run_ids: Vec<Uuid>,
 }
 
+/// Clone an existing job. An empty body uses `"{name} 副本"` as the new name;
+/// the cloned job always starts disabled.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CloneJobRequest {
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobSchedulePreview {
@@ -253,7 +261,7 @@ impl SaveWorkflowStepRequest {
 }
 
 fn default_workflow_step_execution_mode() -> JobExecutionMode {
-    JobExecutionMode::FirstAvailable
+    JobExecutionMode::RandomOne
 }
 
 fn default_workflow_step_timeout() -> i64 {
@@ -748,6 +756,10 @@ pub enum AgentReleaseStatus {
     Ready,
     NotReady,
     Failed,
+    /// The node does not report script release state at all (for example a
+    /// plain-HTTP agent whose host is not trusted), so it cannot install a
+    /// published version and must not be shown as waiting for one.
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

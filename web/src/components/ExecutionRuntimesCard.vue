@@ -58,7 +58,7 @@ import type { RuntimeSettingsEntry } from '@/api/executionRuntimes'
 import type { ExecutionRuntime } from '@/types'
 import { formatArgs, formatEnv, parseArgs, parseEnv } from '@/utils/executionOptions'
 
-const emit = defineEmits<{ notify: [message: string] }>()
+const emit = defineEmits<{ notify: [message: string, color?: 'success' | 'error'] }>()
 
 interface RuntimeDraft {
   tabId: number
@@ -150,7 +150,7 @@ async function save() {
     originalValue.value = snapshot()
     emit('notify', '运行时配置已保存。')
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
+    emit('notify', err instanceof Error ? err.message : String(err), 'error')
   } finally {
     saving.value = false
   }

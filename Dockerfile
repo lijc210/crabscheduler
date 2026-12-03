@@ -22,9 +22,8 @@ WORKDIR /app
 FROM runtime AS agent
 RUN install -d -o crabscheduler -g crabscheduler /app/agent-data
 COPY --from=rust-build /src/target/release/crabscheduler-agent /usr/local/bin/crabscheduler-agent
-ENV CS_AGENT_DATA_DIR=/app/agent-data
 USER crabscheduler
-ENTRYPOINT ["crabscheduler-agent"]
+ENTRYPOINT ["crabscheduler-agent", "--config", "/app/cs-agent.toml"]
 
 FROM runtime AS server
 RUN apt-get update \
@@ -33,11 +32,6 @@ RUN apt-get update \
     && install -d -o crabscheduler -g crabscheduler /app/data /app/scripts
 COPY --from=rust-build /src/target/release/crabscheduler-server /usr/local/bin/crabscheduler-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
-ENV ENV=production \
-    CS_BIND=0.0.0.0:8080 \
-    CS_WORKSPACES='{"default":"/app/scripts"}' \
-    CS_SERVER_DATA_DIR=/app/data \
-    CS_WEB_DIR=/app/web/dist
 USER crabscheduler
 EXPOSE 8080
-ENTRYPOINT ["crabscheduler-server"]
+ENTRYPOINT ["crabscheduler-server", "--config", "/app/cs-server.toml"]

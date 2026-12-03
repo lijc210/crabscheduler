@@ -22,11 +22,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --no-dev
 
 ENV PATH="/app/.venv/bin:${PATH}" \
-    CS_AGENT_DATA_DIR=/app/agent-data \
     UV_CACHE_DIR=/app/agent-data/uv-cache \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 VOLUME ["/app/agent-data"]
 USER crabscheduler
-ENTRYPOINT ["crabscheduler-agent"]
+ENTRYPOINT ["crabscheduler-agent", "--config", "/app/cs-agent.toml"]

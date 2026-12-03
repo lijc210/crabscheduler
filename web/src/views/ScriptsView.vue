@@ -75,9 +75,9 @@
             <v-list-item
               v-for="entry in visibleEntries"
               :key="entry.name"
-              tag="button"
-              type="button"
+              tag="div"
               role="button"
+              tabindex="0"
               link
               class="w-100 text-left"
               :aria-label="baseName(entry.name)"
@@ -86,6 +86,7 @@
               :style="{ paddingInlineStart: `min(${8 + entry.depth * 12}px, 32%)` }"
               color="primary"
               @click="entry.script ? selectScript(entry.name) : toggleDirectory(entry.name)"
+              @keydown.enter.self="entry.script ? selectScript(entry.name) : toggleDirectory(entry.name)"
             >
               <template #prepend>
                 <v-icon
@@ -103,6 +104,12 @@
               <v-list-item-subtitle v-if="entry.script">
                 {{ formatBytes(entry.script.size) }} · {{ formatRelative(entry.script.modifiedAt) }}
               </v-list-item-subtitle>
+              <template #append>
+                <v-btn v-if="canWriteWorkspace" icon="mdi-delete-outline" variant="text"
+                  size="x-small" color="error" :aria-label="`删除${entry.script ? '脚本' : '目录'} ${entry.name}`"
+                  :title="entry.script ? '删除脚本' : '删除目录及其中的所有内容'"
+                  @click.stop="openDelete(entry)" />
+              </template>
             </v-list-item>
           </v-list>
 
@@ -240,6 +247,24 @@
     </v-card>
   </v-dialog>
 
+  <v-dialog v-model="deleteOpen" max-width="480" :persistent="deleting">
+    <v-card class="surface-card">
+      <v-card-title class="px-5 pt-5">删除{{ deleteTarget?.directory ? '目录' : '脚本' }}？</v-card-title>
+      <v-card-text class="px-5 text-medium-emphasis">
+        <p class="text-body-2 mb-2">{{ deleteDescription }}</p>
+        <p v-if="deleteAffectsOpenFile" class="text-body-2 text-warning mb-2">
+          当前正在编辑的文件也在删除范围内，未保存的修改会一并丢失。
+        </p>
+        <p class="text-caption">此操作不可恢复。</p>
+      </v-card-text>
+      <v-card-actions class="px-5 pb-4">
+        <v-spacer />
+        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
+        <v-btn color="error" variant="tonal" :loading="deleting" @click="confirmDelete">删除</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
   <v-dialog v-model="confirmOpen" max-width="420">
     <v-card class="surface-card">
       <v-card-title class="px-5 pt-5">放弃未保存的修改？</v-card-title>
@@ -291,13 +316,13 @@
     </v-card>
   </v-dialog>
 
-  <v-snackbar v-model="savedSnackbar" color="success" timeout="2200" location="bottom right">
-    {{ savedMessage }}
+  <v-snackbar v-model="snackbar.open" :color="snackbar.color" timeout="3000" location="bottom right">
+    {{ snackbar.message }}
   </v-snackbar>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useDisplay } from 'vuetify'
 
 import { scriptsApi } from '@/api'
@@ -382,8 +407,7 @@ async function commitVersion() {
     })
     commitOpen.value = false
     await refreshChanges()
-    savedMessage.value = `已提交 ${version.id.slice(0, 12)}（未发布）`
-    savedSnackbar.value = true
+    notify(`已提交 ${version.id.slice(0, 12)}（未发布）`)
   } catch (err) {
     commitError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -406,8 +430,16 @@ const createError = ref('')
 const creating = ref(false)
 
 const confirmOpen = ref(false)
-const savedSnackbar = ref(false)
-const savedMessage = ref('')
+const deleteOpen = ref(false)
+const deleteTarget = ref<{ name: string; directory: boolean } | null>(null)
+const deleting = ref(false)
+const snackbar = reactive({ open: false, message: '', color: 'success' as 'success' | 'error' })
+
+function notify(message: string, color: 'success' | 'error' = 'success') {
+  snackbar.message = message
+  snackbar.color = color
+  snackbar.open = true
+}
 
 const filtersOpen = ref(false)
 // Keep in sync with MAX_SCRIPT_HIDE_PATTERNS / MAX_SCRIPT_HIDE_PATTERN_CHARS in cs-core.
@@ -481,8 +513,7 @@ async function saveFilters(): Promise<void> {
     savedPatterns.value = (await settingsApi.saveScriptFilters(draftPatterns.value)).hidePatterns
     filterText.value = savedPatterns.value.join('\n')
     filtersOpen.value = false
-    savedMessage.value = `已保存 ${savedPatterns.value.length} 条隐藏规则`
-    savedSnackbar.value = true
+    notify(`已保存 ${savedPatterns.value.length} 条隐藏规则`)
     await loadList()
   } catch (err) {
     filterError.value = messageOf(err)
@@ -509,6 +540,25 @@ interface TreeEntry {
   name: string
   script?: ScriptSummary
 }
+
+const deleteDescription = computed(() => {
+  const target = deleteTarget.value
+  if (!target) return ''
+  if (!target.directory) return `将删除脚本「${target.name}」。`
+  const prefix = `${target.name}/`
+  const files = scripts.value.filter((script) => script.name.startsWith(prefix)).length
+  const subdirs = directories.value.filter((name) => name.startsWith(prefix)).length
+  return `将删除目录「${target.name}」及其中的 ${files} 个脚本、${subdirs} 个子目录。`
+})
+
+const deleteAffectsOpenFile = computed(() => {
+  const target = deleteTarget.value
+  const active = activeName.value
+  if (!target || !active) return false
+  return target.directory
+    ? active === target.name || active.startsWith(`${target.name}/`)
+    : active === target.name
+})
 
 const entriesByParent = computed(() => {
   const groups = new Map<string, TreeEntry[]>()
@@ -685,8 +735,7 @@ async function save(): Promise<void> {
     content.value = detail.content
     savedContent.value = detail.content
     savedModifiedAt.value = detail.modifiedAt
-    savedMessage.value = `已保存 ${detail.name}`
-    savedSnackbar.value = true
+    notify(`已保存 ${detail.name}`)
     const existing = scripts.value.find((s) => s.name === detail.name)
     if (existing) {
       existing.size = detail.size
@@ -699,7 +748,7 @@ async function save(): Promise<void> {
     }
     if (!commitOpen.value) void refreshChanges()
   } catch (err) {
-    error.value = messageOf(err)
+    notify(messageOf(err), 'error')
   } finally {
     saving.value = false
   }
@@ -739,7 +788,7 @@ async function createEntry(): Promise<void> {
       currentDirectory.value = created.name
       expandPath(parentPath(created.name))
       directoryOpen.value = true
-      savedMessage.value = `已创建目录 ${created.name}`
+      notify(`已创建目录 ${created.name}`)
     } else {
       const detail = await scriptsApi.create(path)
       activeName.value = detail.name
@@ -750,14 +799,46 @@ async function createEntry(): Promise<void> {
       currentDirectory.value = parentPath(detail.name)
       expandPath(currentDirectory.value)
       directoryOpen.value = false
-      savedMessage.value = `已创建脚本 ${detail.name}`
+      notify(`已创建脚本 ${detail.name}`)
     }
     createOpen.value = false
-    savedSnackbar.value = true
   } catch (err) {
-    createError.value = messageOf(err)
+    notify(messageOf(err), 'error')
   } finally {
     creating.value = false
+  }
+}
+
+function openDelete(entry: TreeEntry): void {
+  if (!canWriteWorkspace.value) return
+  deleteTarget.value = { name: entry.name, directory: !entry.script }
+  deleteOpen.value = true
+}
+
+async function confirmDelete(): Promise<void> {
+  const target = deleteTarget.value
+  if (!target || deleting.value) return
+  deleting.value = true
+  try {
+    if (target.directory) await scriptsApi.deleteDirectory(target.name)
+    else await scriptsApi.delete(target.name)
+    const loaded = await loadList()
+    if (!loaded) {
+      notify(error.value ?? '删除后刷新列表失败', 'error')
+      return
+    }
+    if (deleteAffectsOpenFile.value) {
+      activeName.value = null
+      content.value = ''
+      savedContent.value = ''
+      savedModifiedAt.value = ''
+    }
+    deleteOpen.value = false
+    notify(`已删除${target.directory ? '目录' : '脚本'} ${target.name}`)
+  } catch (err) {
+    notify(messageOf(err), 'error')
+  } finally {
+    deleting.value = false
   }
 }
 

@@ -248,6 +248,23 @@ pub async fn get_run(
     Ok(Json(state.store.get_workflow_run(id).await?))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/workflow-runs/{id}",
+    tag = "Workflow Runs",
+    security(("ConsoleSession" = [])),
+    params(("id" = Uuid, Path, description = "Workflow run UUID")),
+    responses((status = 204, description = "Workflow run deleted"), (status = 404, description = "Workflow run not found"), (status = 409, description = "Workflow run is still queued or running"))
+)]
+pub async fn remove_run(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    state.store.delete_workflow_run(id).await?;
+    tracing::info!(%id, "workflow run deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn validate(request: &SaveWorkflowRequest) -> CsResult<()> {
     if request.name.trim().is_empty() || request.name.trim().len() > 120 {
         return Err(CsError::validation("工作流名称必须为 1–120 个字符"));

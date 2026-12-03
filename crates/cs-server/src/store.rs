@@ -445,6 +445,22 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// 任务名称是否已被其他存活任务占用（忽略大小写）。
+    ///
+    /// 软删除的任务不占用名称；工作流运行产生的临时执行任务
+    /// （`workflow_owned = 1`）同样不参与唯一约束。
+    pub async fn job_name_taken(&self, name: &str, exclude_id: Option<Uuid>) -> CsResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE name = ? COLLATE NOCASE \
+             AND deleted_at IS NULL AND workflow_owned = 0 AND id != ?)",
+        )
+        .bind(name)
+        .bind(exclude_id.map(|id| id.to_string()).unwrap_or_default())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
     pub async fn insert_job(&self, job: &Job) -> CsResult<()> {
         let sql = "INSERT INTO jobs (id, name, description, command, working_dir, agent_ids, \
                     schedule_kind, schedule_expr, enabled, max_concurrency, timeout_secs, labels, \
@@ -881,6 +897,52 @@ impl Store {
         tx.commit().await.map_err(db_err)
     }
 
+    /// Delete one finished workflow run together with its step runs and logs.
+    pub async fn delete_workflow_run(&self, id: Uuid) -> CsResult<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let status =
+            status.ok_or_else(|| CsError::not_found(format!("workflow run `{id}` not found")))?;
+        let status = WorkflowRunStatus::from_str(&status)
+            .map_err(|_| CsError::internal(format!("invalid status for workflow run `{id}`")))?;
+        if matches!(
+            status,
+            WorkflowRunStatus::Queued | WorkflowRunStatus::Running
+        ) {
+            return Err(CsError::conflict(
+                "排队中或运行中的工作流记录不能删除，请等待执行结束",
+            ));
+        }
+        let step_runs: Vec<(Option<String>,)> =
+            sqlx::query_as("SELECT job_run_id FROM workflow_run_steps WHERE workflow_run_id = ?")
+                .bind(id.to_string())
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        for run_id in step_runs.into_iter().filter_map(|(run_id,)| run_id) {
+            Self::queue_finished_run_deletion(&mut tx, parse_uuid(&run_id)?).await?;
+        }
+        let result = sqlx::query("DELETE FROM workflow_runs WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(CsError::not_found(format!("workflow run `{id}` not found")));
+        }
+        tx.commit().await.map_err(db_err)?;
+        self.clean_expired_logs().await
+    }
+
     pub async fn list_schedulable_workflows(&self) -> CsResult<Vec<Workflow>> {
         let rows = sqlx::query(
             "SELECT * FROM workflows WHERE enabled = 1 AND schedule_kind IN ('cron', 'interval') ORDER BY created_at",
@@ -1287,6 +1349,67 @@ impl Store {
         Ok(())
     }
 
+    /// Delete one finished run and its archived log file.
+    ///
+    /// Active runs are refused: an agent may still be executing them, and a
+    /// later result report would refer to a missing row. The log file is
+    /// queued for removal in the same transaction as the row, then cleaned up
+    /// through the same path as retention pruning so a restart can retry.
+    pub async fn delete_run(&self, id: Uuid) -> CsResult<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        Self::queue_finished_run_deletion(&mut tx, id).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.clean_expired_logs().await
+    }
+
+    /// Remove one finished run inside an existing transaction and queue its log
+    /// file for cleanup. The caller commits the transaction before files are
+    /// removed, so a restart can retry the filesystem work.
+    async fn queue_finished_run_deletion(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        id: Uuid,
+    ) -> CsResult<()> {
+        let row: Option<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT job_id, status, log_hash FROM job_runs WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        let (job_id, status, hash) =
+            row.ok_or_else(|| CsError::not_found(format!("run `{id}` not found")))?;
+        let status = RunStatus::from_str(&status)
+            .map_err(|_| CsError::internal(format!("invalid status for run `{id}`")))?;
+        if status.is_active() {
+            return Err(CsError::conflict(
+                "排队中或运行中的记录不能删除，请等待执行结束或先取消任务",
+            ));
+        }
+        sqlx::query("UPDATE workflow_run_steps SET job_run_id = NULL WHERE job_run_id = ?")
+            .bind(id.to_string())
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query("DELETE FROM job_runs WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        if let Some(hash) = hash {
+            sqlx::query("INSERT INTO expired_run_logs VALUES (?, ?, ?)")
+                .bind(id.to_string())
+                .bind(job_id)
+                .bind(hash)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     pub async fn clean_expired_logs(&self) -> CsResult<()> {
         let mut after = String::new();
         loop {
@@ -1451,17 +1574,7 @@ impl Store {
         if workflow_step_run_id.is_some() && mode == JobExecutionMode::All {
             return Err(CsError::validation("工作流步骤不能配置为全部节点执行"));
         }
-        if trigger == TriggerKind::Schedule
-            && workflow_step_run_id.is_none()
-            && mode == JobExecutionMode::FirstAvailable
-            && !eligible
-                .iter()
-                .any(|agent| agent.status == AgentStatus::Online && agent.accepts_tasks)
-        {
-            return Ok(Vec::new());
-        }
-        let targets = match mode {
-            JobExecutionMode::FirstAvailable => vec![None],
+        let targets: Vec<Option<String>> = match mode {
             JobExecutionMode::RandomOne | JobExecutionMode::All => {
                 let mut eligible = eligible
                     .into_iter()
@@ -2014,10 +2127,9 @@ impl Store {
             return Ok(None);
         };
 
-        let resident: bool = row.try_get("resident").map_err(db_err)?;
         let enabled: bool = row.try_get("enabled").map_err(db_err)?;
         let deleted_at: Option<String> = row.try_get("deleted_at").map_err(db_err)?;
-        if resident || !enabled || deleted_at.is_some() {
+        if !enabled || deleted_at.is_some() {
             return Ok(None);
         }
         let raw: Option<String> = row.try_get("retry_policy").map_err(db_err)?;
@@ -2206,17 +2318,22 @@ impl Store {
 
         if let Some(job_id) = job_id {
             let finished_at = to_ts(Utc::now());
-            if status == RunStatus::Succeeded {
+            let retry_scheduled = self
+                .schedule_retry(&mut tx, result.run_id, status, Utc::now())
+                .await?
+                .is_some();
+            // Resident tasks share the retry pipeline with normal jobs: a
+            // pending retry keeps the task alive (same trigger batch). It only
+            // parks on a clean exit, or on a failure nothing will retry.
+            if status == RunStatus::Succeeded
+                || (!retry_scheduled && matches!(status, RunStatus::Failed | RunStatus::Timeout))
+            {
                 sqlx::query("UPDATE jobs SET resident_stopped = 1 WHERE id = ? AND resident = 1")
                     .bind(&job_id)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
             }
-            let retry_scheduled = self
-                .schedule_retry(&mut tx, result.run_id, status, Utc::now())
-                .await?
-                .is_some();
             if !retry_scheduled {
                 self.finalize_workflow_step(&mut tx, result.run_id, status, &finished_at)
                     .await?;
@@ -2345,6 +2462,15 @@ impl Store {
             if !retry_scheduled {
                 self.finalize_workflow_step(&mut tx, run_id, RunStatus::Failed, &to_ts(now))
                     .await?;
+                // Resident task with no pending retry stops until re-enabled.
+                sqlx::query(
+                    "UPDATE jobs SET resident_stopped = 1 WHERE resident = 1 \
+                     AND id = (SELECT job_id FROM job_runs WHERE id = ?)",
+                )
+                .bind(&raw_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
             }
             tx.commit().await.map_err(db_err)?;
             expired += 1;
@@ -2475,16 +2601,18 @@ impl Store {
                     .await?;
             }
             sqlx::query(
-                "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release)
-                 VALUES (?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
+                "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release, reports_releases)
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
                     ready_releases = COALESCE(excluded.ready_releases, workspace_agent_releases.ready_releases),
                     failed_releases = COALESCE(excluded.failed_releases, workspace_agent_releases.failed_releases),
-                    local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release)",
+                    local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release),
+                    reports_releases = CASE WHEN excluded.reports_releases = 1 THEN 1 ELSE workspace_agent_releases.reports_releases END",
             )
             .bind(global_agent.id.to_string())
             .bind(row.try_get::<Option<String>, _>("ready_releases").map_err(db_err)?)
             .bind(row.try_get::<Option<String>, _>("failed_releases").map_err(db_err)?)
             .bind(row.try_get::<Option<String>, _>("local_release").map_err(db_err)?)
+            .bind(row.try_get::<Option<String>, _>("ready_releases").map_err(db_err)?.is_some())
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -2670,6 +2798,7 @@ impl Store {
         id: Uuid,
         ready: Option<&[String]>,
         failed: Option<&[String]>,
+        reports: Option<bool>,
     ) -> CsResult<()> {
         let json = |ids: Option<&[String]>| {
             ids.map(serde_json::to_string)
@@ -2678,21 +2807,24 @@ impl Store {
         };
         let reported_at = to_ts(Utc::now());
         sqlx::query(
-            "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release, reported_at)
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
+            "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release, reported_at, reports_releases)
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
                 ready_releases = CASE WHEN ? THEN excluded.ready_releases ELSE workspace_agent_releases.ready_releases END,
                 failed_releases = CASE WHEN ? THEN excluded.failed_releases ELSE workspace_agent_releases.failed_releases END,
                 local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release),
-                reported_at = CASE WHEN ? THEN excluded.reported_at ELSE workspace_agent_releases.reported_at END",
+                reported_at = CASE WHEN ? THEN excluded.reported_at ELSE workspace_agent_releases.reported_at END,
+                reports_releases = COALESCE(?, workspace_agent_releases.reports_releases)",
         )
         .bind(id.to_string())
         .bind(json(ready)?)
         .bind(json(failed)?)
         .bind(ready.and_then(|ids| ids.first()))
         .bind(&reported_at)
+        .bind(reports.unwrap_or(false))
         .bind(ready.is_some())
         .bind(failed.is_some())
         .bind(ready.is_some())
+        .bind(reports)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -2747,6 +2879,7 @@ impl Store {
         let sql = format!(
             "WITH active AS (SELECT commit_id FROM script_publications WHERE scope = ? ORDER BY id DESC LIMIT 1)
              SELECT {AGENT_COLUMNS}, active.commit_id AS release_id, wr.local_release AS local_id,
+                    COALESCE(wr.reports_releases, 0) AS reports_releases,
                     EXISTS (SELECT 1 FROM json_each(wr.ready_releases) WHERE value = active.commit_id) AS is_ready,
                     EXISTS (SELECT 1 FROM json_each(wr.failed_releases) WHERE value = active.commit_id) AS failed,
                     wr.reported_at AS reported_at,
@@ -2768,18 +2901,14 @@ impl Store {
             .map(|row| {
                 let agent = row_to_agent(row)?;
                 let version_id: Option<String> = row.try_get("release_id").map_err(db_err)?;
+                let reports: bool = row.try_get("reports_releases").map_err(db_err)?;
                 let failed: bool = row.try_get("failed").map_err(db_err)?;
                 let ready: bool = row.try_get("is_ready").map_err(db_err)?;
                 let reported_at = parse_optional_ts(row.try_get("reported_at").map_err(db_err)?)?;
+                let status = agent_release_status(reports, ready, failed);
                 let script_release = version_id.map(|version_id| AgentScriptRelease {
                     version_id,
-                    status: if ready {
-                        AgentReleaseStatus::Ready
-                    } else if failed {
-                        AgentReleaseStatus::Failed
-                    } else {
-                        AgentReleaseStatus::NotReady
-                    },
+                    status,
                     reported_at,
                 });
                 let local_id: Option<String> = row.try_get("local_id").map_err(db_err)?;
@@ -2812,6 +2941,7 @@ impl Store {
         let rows = sqlx::query(
             "WITH active AS (SELECT commit_id FROM script_publications WHERE scope = ? ORDER BY id DESC LIMIT 1)
              SELECT wr.agent_id, active.commit_id AS release_id, wr.local_release AS local_id,
+                    COALESCE(wr.reports_releases, 0) AS reports_releases,
                     EXISTS (SELECT 1 FROM json_each(wr.ready_releases) WHERE value = active.commit_id) AS is_ready,
                     EXISTS (SELECT 1 FROM json_each(wr.failed_releases) WHERE value = active.commit_id) AS failed,
                     wr.reported_at AS reported_at,
@@ -2828,18 +2958,14 @@ impl Store {
             .map(|row| {
                 let agent_id = parse_uuid(&row.try_get::<String, _>("agent_id").map_err(db_err)?)?;
                 let release_id: Option<String> = row.try_get("release_id").map_err(db_err)?;
+                let reports: bool = row.try_get("reports_releases").map_err(db_err)?;
                 let failed: bool = row.try_get("failed").map_err(db_err)?;
                 let ready: bool = row.try_get("is_ready").map_err(db_err)?;
                 let reported_at = parse_optional_ts(row.try_get("reported_at").map_err(db_err)?)?;
+                let status = agent_release_status(reports, ready, failed);
                 let script_release = release_id.map(|version_id| AgentScriptRelease {
                     version_id,
-                    status: if ready {
-                        AgentReleaseStatus::Ready
-                    } else if failed {
-                        AgentReleaseStatus::Failed
-                    } else {
-                        AgentReleaseStatus::NotReady
-                    },
+                    status,
                     reported_at,
                 });
                 let local_id: Option<String> = row.try_get("local_id").map_err(db_err)?;
@@ -3393,6 +3519,18 @@ fn parse_ts(raw: &str) -> CsResult<DateTime<Utc>> {
 
 fn parse_optional_ts(raw: Option<String>) -> CsResult<Option<DateTime<Utc>>> {
     raw.map(|value| parse_ts(&value)).transpose()
+}
+
+fn agent_release_status(reports: bool, ready: bool, failed: bool) -> AgentReleaseStatus {
+    if !reports {
+        AgentReleaseStatus::Unsupported
+    } else if ready {
+        AgentReleaseStatus::Ready
+    } else if failed {
+        AgentReleaseStatus::Failed
+    } else {
+        AgentReleaseStatus::NotReady
+    }
 }
 
 fn parse_uuid(raw: &str) -> CsResult<Uuid> {

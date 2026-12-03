@@ -4,7 +4,8 @@ use std::path::Path;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use cs_core::model::TriggerKind;
+use cs_core::api::AgentRegisterRequest;
+use cs_core::model::{Agent, TriggerKind};
 use cs_server::{http, AppState, Config, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -26,6 +27,8 @@ async fn application(store: &Store, root: &Path, data: &Path) -> AppState {
         "cs-server".to_string(),
         "--agent-token".to_string(),
         TOKEN.to_string(),
+        "--cookie-secure".to_string(),
+        "true".to_string(),
         "--web-dir".to_string(),
         data.join("no-web").display().to_string(),
         "--scripts-dir".to_string(),
@@ -312,6 +315,120 @@ async fn agent_contacts_advertise_current_release_and_report_failures() {
 }
 
 #[tokio::test]
+async fn a_node_without_release_reports_is_shown_as_unsupported() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("plain");
+    fs::create_dir_all(&root).unwrap();
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    let state = application(&store, &root, &base.path().join("data")).await;
+    let app = console_app(state.clone()).await;
+    let registered = call(
+        &app,
+        "POST",
+        "/agent/register",
+        json!({"name":"no-release", "hostname":"test", "os":"unix", "arch":"test",
+            "version":"test", "capacity":1}),
+        StatusCode::OK,
+    )
+    .await;
+    let agent = &registered["agentId"];
+    let manifest = cs_core::release::ReleaseManifest {
+        version: cs_core::release::GitVersion {
+            id: "c".repeat(40),
+            summary: "first".into(),
+            author: String::new(),
+            committed_at: chrono::Utc::now(),
+        },
+        files: vec![],
+    };
+    let release = state.store.publish(&manifest).await.unwrap();
+
+    call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[release.commit]}),
+        StatusCode::OK,
+    )
+    .await;
+    let overview = get(&app, "/agents").await;
+    assert_eq!(overview[0]["scriptRelease"]["status"], "ready");
+    let reported_at = overview[0]["scriptRelease"]["reportedAt"].clone();
+
+    // The agent restarts with release sync disabled: its batch contact still
+    // arrives, but without `readyReleases`. The old status must not linger as a
+    // stale "not ready" report.
+    let contact = call(
+        &app,
+        "POST",
+        "/agent/contact",
+        json!({
+            "registration":{"name":"no-release","hostname":"test","os":"unix","arch":"test",
+                "version":"test","capacity":1},
+            "protocolVersion":2,
+            "agentId":agent,
+            "capacity":1,
+            "workspaces":[{}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(contact["workspaces"][0]["currentRelease"].is_null());
+    let overview = get(&app, "/agents").await;
+    assert_eq!(overview[0]["scriptRelease"]["versionId"], release.commit);
+    assert_eq!(overview[0]["scriptRelease"]["status"], "unsupported");
+    assert_eq!(overview[0]["scriptRelease"]["reportedAt"], reported_at);
+
+    // Even an ordinary command job stays queued while the node does not report
+    // release status; re-enabling sync lets the same run be leased normally.
+    let job = call(
+        &app,
+        "POST",
+        "/jobs",
+        json!({"name":"plain", "command":"echo ok", "scheduleKind":"manual"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let job_id = Uuid::parse_str(job["id"].as_str().unwrap()).unwrap();
+    let agents: Vec<cs_core::model::Agent> = store_agents(&state.store).await;
+    state
+        .store
+        .create_runs(job_id, TriggerKind::Manual, &agents)
+        .await
+        .unwrap();
+    let contact = call(
+        &app,
+        "POST",
+        "/agent/contact",
+        json!({
+            "registration":{"name":"no-release","hostname":"test","os":"unix","arch":"test",
+                "version":"test","capacity":1},
+            "protocolVersion":2,
+            "agentId":agent,
+            "capacity":1,
+            "workspaces":[{}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(contact["workspaces"][0]["tasks"], json!([]));
+
+    let poll = call(
+        &app,
+        "POST",
+        "/agent/poll",
+        json!({"agentId":agent,"readyReleases":[release.commit]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(poll["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        get(&app, "/agents").await[0]["scriptRelease"]["status"],
+        "ready"
+    );
+}
+
+#[tokio::test]
 async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     let base = tempfile::tempdir().unwrap();
     git2::Repository::init(base.path()).unwrap();
@@ -372,9 +489,27 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     )
     .await;
     let job_id = Uuid::parse_str(job["id"].as_str().unwrap()).unwrap();
+    // The run is only used to verify script pinning; a registered node gives
+    // the single-node mode an eligible target.
+    state
+        .store
+        .register_agent(&AgentRegisterRequest {
+            name: "pinned".into(),
+            hostname: "test".into(),
+            os: "linux".into(),
+            arch: "arm64".into(),
+            version: "test".into(),
+            labels: Default::default(),
+            label: String::new(),
+            capacity: 1,
+            protocol_version: 0,
+        })
+        .await
+        .unwrap();
+    let agents: Vec<cs_core::model::Agent> = store_agents(&state.store).await;
     let run_id = state
         .store
-        .create_runs(job_id, TriggerKind::Manual, &[])
+        .create_runs(job_id, TriggerKind::Manual, &agents)
         .await
         .unwrap()[0];
 
@@ -502,4 +637,14 @@ async fn an_independent_git_worktree_keeps_the_git_flow() {
     assert_eq!(version["id"], id);
     publish(&app, &id, StatusCode::CREATED).await;
     assert_eq!(get(&app, "/scripts").await["releasedVersion"]["id"], id);
+}
+
+async fn store_agents(store: &Store) -> Vec<Agent> {
+    store
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|overview| overview.agent)
+        .collect()
 }

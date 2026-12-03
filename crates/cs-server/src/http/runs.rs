@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use cs_core::api::{Page, RunLogPage, RunLogQuery, MAX_RUN_LOG_ENTRIES};
@@ -101,6 +102,25 @@ pub async fn get_one(
     let id =
         Uuid::parse_str(&id).map_err(|_| ApiError::bad_request(format!("invalid id `{id}`")))?;
     Ok(Json(state.store.get_run(id).await?))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/runs/{id}",
+    tag = "Jobs",
+    security(("ConsoleSession" = [])),
+    params(("id" = String, Path, description = "Run UUID")),
+    responses((status = 204, description = "Run deleted"), (status = 404, description = "Run not found"), (status = 409, description = "Run is still queued or running"))
+)]
+pub async fn remove(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id =
+        Uuid::parse_str(&id).map_err(|_| ApiError::bad_request(format!("invalid id `{id}`")))?;
+    state.store.delete_run(id).await?;
+    tracing::info!(%id, "run deleted");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Live output of a running execution.

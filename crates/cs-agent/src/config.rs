@@ -18,15 +18,14 @@ use crate::logs::{CaptureLayer, LogBuffer};
 /// Default configuration file, looked up in the working directory.
 pub const CONFIG_FILE: &str = "cs-agent.toml";
 
-/// Concurrency used when neither the file, the environment nor a flag sets it.
+/// Concurrency used when neither the file nor a flag sets it.
 pub const DEFAULT_CAPACITY: usize = 8;
 
 /// Everything the executor needs before it can register.
 ///
-/// Values come from, in order of precedence: command-line flags, `CS_*`
-/// environment variables, the TOML configuration file, then built-in defaults.
-/// Environment variables stay supported so container images and service units
-/// can override individual settings without editing the file.
+/// Values come from, in order of precedence: command-line flags, the TOML
+/// configuration file, then built-in defaults. Environment variables are never
+/// read, so the file is the single source of truth for every setting.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Base URL of the control plane.
@@ -57,8 +56,8 @@ pub struct Config {
 }
 
 impl Config {
-    /// Resolve the configuration from the process arguments and environment,
-    /// then overlay the TOML file they point at.
+    /// Resolve the configuration from the process arguments, then overlay the
+    /// TOML file they point at.
     pub fn load() -> anyhow::Result<Self> {
         Self::resolve(Args::parse())
     }
@@ -80,8 +79,7 @@ impl Config {
         let path = args.config.unwrap_or_else(|| PathBuf::from(CONFIG_FILE));
         let file = FileConfig::read(&path, explicit)?;
 
-        // A JSON array from the environment wins over the TOML list, so images
-        // and service units can keep setting CS_AGENT_LABELS.
+        // A JSON array from the flag wins over the TOML list.
         let labels = match args.labels {
             Some(raw) => parse_labels(&raw)?,
             None => match file.labels {
@@ -136,44 +134,39 @@ impl Config {
 )]
 struct Args {
     /// Path to the TOML configuration file.
-    #[arg(long, env = "CS_AGENT_CONFIG", value_name = "PATH")]
+    #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
     /// Base URL of the control plane.
-    #[arg(long, env = "CS_SERVER_URL")]
+    #[arg(long)]
     server_url: Option<String>,
 
     /// Root directory for persistent agent data.
-    #[arg(long, env = "CS_AGENT_DATA_DIR")]
+    #[arg(long)]
     data_dir: Option<PathBuf>,
 
     /// Shared secret configured on the server.
-    #[arg(long, env = "CS_AGENT_TOKEN", hide_env_values = true)]
+    #[arg(long)]
     token: Option<String>,
 
     /// Stable name for this node.
-    #[arg(long, env = "CS_AGENT_NAME")]
+    #[arg(long)]
     name: Option<String>,
 
     /// JSON array of scheduling labels.
-    #[arg(long, env = "CS_AGENT_LABELS", hide_env_values = true)]
+    #[arg(long)]
     labels: Option<String>,
 
     /// Concurrency capacity, 1–256.
-    #[arg(long, env = "CS_AGENT_CAPACITY")]
+    #[arg(long)]
     capacity: Option<usize>,
 
     /// JSON array of hosts trusted to serve script releases over plaintext HTTP.
-    #[arg(
-        long = "allow-plaintext-release-hosts",
-        env = "CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS",
-        value_name = "JSON",
-        hide_env_values = true
-    )]
+    #[arg(long = "allow-plaintext-release-hosts", value_name = "JSON")]
     allow_plaintext_release_hosts: Option<String>,
 
     /// Tracing filter.
-    #[arg(long, env = "CS_LOG")]
+    #[arg(long)]
     log: Option<String>,
 }
 
@@ -227,16 +220,16 @@ pub fn hostname() -> String {
         .unwrap_or_else(|_| "unknown".to_owned())
 }
 
-/// Hosts trusted for plaintext release sync when no file, flag or environment
-/// value overrides it. Matches the server service name in `docker-compose.yml`.
+/// Hosts trusted for plaintext release sync when neither the file nor a flag
+/// overrides it. Matches the server service name in `docker-compose.yml`.
 pub fn default_plaintext_release_hosts() -> Vec<String> {
     vec!["crabscheduler-server".to_owned()]
 }
 
-/// Parse the JSON array form used by `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS`.
+/// Parse the JSON array form used by `--allow-plaintext-release-hosts`.
 pub fn parse_host_list(raw: &str) -> anyhow::Result<Vec<String>> {
     let entries: Vec<String> = serde_json::from_str(raw).context(
-        "CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS must be a JSON array of strings, \
+        "--allow-plaintext-release-hosts must be a JSON array of strings, \
          e.g. [\"crabscheduler-server\"]",
     )?;
     Ok(normalize_hosts(entries))
@@ -252,9 +245,8 @@ pub fn normalize_hosts(entries: Vec<String>) -> Vec<String> {
 }
 
 pub fn parse_labels(raw: &str) -> anyhow::Result<Labels> {
-    let entries: Vec<String> = serde_json::from_str(raw).context(
-        "CS_AGENT_LABELS must be a JSON array of strings, e.g. [\"env=dev\",\"zone=local\"]",
-    )?;
+    let entries: Vec<String> = serde_json::from_str(raw)
+        .context("--labels must be a JSON array of strings, e.g. [\"env=dev\",\"zone=local\"]")?;
     labels_from_list(entries)
 }
 
@@ -278,7 +270,7 @@ pub fn labels_from_list(entries: Vec<String>) -> anyhow::Result<Labels> {
 /// Install the console + stdout subscriber and return the buffer that mirrors
 /// every captured line for the control console.
 pub fn init_tracing(level: &str) -> Arc<LogBuffer> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let filter = EnvFilter::new(level);
     let buffer = Arc::new(LogBuffer::new());
     tracing_subscriber::registry()
         .with(filter)
@@ -417,6 +409,24 @@ labels = ["env=prod", "zone=cn-north"]
         ]);
         let error = format!("{:#}", resolve(values).unwrap_err());
         assert!(error.contains("JSON array"), "{error}");
+    }
+
+    #[test]
+    fn environment_variables_are_not_read() {
+        std::env::set_var("CS_SERVER_URL", "http://example.invalid:9999");
+        std::env::set_var("CS_AGENT_CAPACITY", "200");
+        std::env::set_var("CS_LOG", "trace");
+        std::env::set_var("CS_AGENT_LABELS", r#"["env=prod"]"#);
+        let dir = tempfile::tempdir().unwrap();
+        let config = resolve(argv(dir.path(), "")).unwrap();
+        std::env::remove_var("CS_SERVER_URL");
+        std::env::remove_var("CS_AGENT_CAPACITY");
+        std::env::remove_var("CS_LOG");
+        std::env::remove_var("CS_AGENT_LABELS");
+        assert_eq!(config.server_url, "http://127.0.0.1:8080");
+        assert_eq!(config.capacity, DEFAULT_CAPACITY);
+        assert_eq!(config.log, "info");
+        assert_eq!(config.labels.get("env").map(String::as_str), Some("dev"));
     }
 
     #[test]

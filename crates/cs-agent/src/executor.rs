@@ -184,10 +184,15 @@ pub async fn execute(
     }
 }
 
-/// Execute a resident assignment under a local restart supervisor.
+/// Execute a resident assignment with stop negotiation.
 ///
-/// Failed starts/exits use exponential backoff. A clean exit completes the run;
-/// the server will not start it again unless the job is re-enabled or triggered.
+/// Restarts after failures are driven by the server's retry pipeline (shared
+/// with normal jobs), not by a local supervisor loop. This function only runs
+/// the process once and translates stop signals into a canceled result.
+/// Without a restart limit (`resident_restart_limit`), failures restart
+/// indefinitely — the historical behavior. With a limit, the task stops after
+/// that many restarts and reports the final failure with `restarts_exhausted`,
+/// which parks the job on the server (`resident_stopped`).
 pub async fn execute_managed(
     agent_id: Uuid,
     task: &TaskAssignment,
@@ -200,36 +205,17 @@ pub async fn execute_managed(
         return execute(agent_id, task, release, log_capture, tap).await;
     }
 
+    // Resident tasks run once here; restarts after a failure are handled by
+    // the server's retry pipeline (shared with normal jobs), which requeues a
+    // new attempt according to the job's retry policy. This call only needs
+    // to honor stop negotiation (job disabled / deleted).
     let started = Instant::now();
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        if *stop.borrow() {
-            return stopped_result(agent_id, task, started);
-        }
-
-        let result = tokio::select! {
-            result = execute(agent_id, task, release, log_capture, tap.clone()) => result,
-            _ = stop.changed() => return stopped_result(agent_id, task, started),
-        };
-
-        if !matches!(result.status, RunStatus::Failed | RunStatus::Timeout) {
-            return TaskResultRequest {
-                duration_ms: Some(started.elapsed().as_millis() as i64),
-                ..result
-            };
-        }
-
-        tracing::warn!(
-            run = %task.run_id,
-            error = ?result.error,
-            retry_in_secs = backoff.as_secs(),
-            "resident task failed; restarting"
-        );
-        tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
-            _ = stop.changed() => return stopped_result(agent_id, task, started),
-        }
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+    if *stop.borrow() {
+        return stopped_result(agent_id, task, started);
+    }
+    tokio::select! {
+        result = execute(agent_id, task, release, log_capture, tap) => result,
+        _ = stop.changed() => stopped_result(agent_id, task, started),
     }
 }
 
@@ -629,35 +615,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn resident_restarts_failed_process_and_stops_after_clean_exit() {
-        let root = tempfile::tempdir().unwrap();
-        let counter = root.path().join("starts");
-        let command = format!(
-            "n=$(cat '{}' 2>/dev/null || echo 0); n=$((n + 1)); \
-             printf '%s' \"$n\" > '{}'; \
-             if [ \"$n\" -lt 2 ]; then exit 7; fi; echo started; exit 0",
-            counter.display(),
-            counter.display(),
-        );
-        let task = resident_task(command);
-        let (_stop_tx, stop_rx) = watch::channel(false);
-        let result = execute_managed(
-            Uuid::new_v4(),
-            &task,
-            None,
-            LogCapturePolicy::default(),
-            None,
-            stop_rx,
-        )
-        .await;
-        assert_eq!(result.status, RunStatus::Succeeded);
-        assert_eq!(std::fs::read_to_string(counter).unwrap(), "2");
-        assert!(result.duration_ms.unwrap() >= 1_000);
-        assert_eq!(result.output.as_deref(), Some("started\n"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn resident_process_is_stopped_when_job_is_disabled() {
         let task = resident_task("sleep 30".into());
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -676,6 +633,25 @@ mod tests {
         stop_tx.send(true).unwrap();
         let result = execution.await.unwrap();
         assert_eq!(result.status, RunStatus::Canceled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resident_task_failure_is_reported_without_local_restart() {
+        // Restarts are driven by the server's retry pipeline; the agent runs
+        // the process once and reports the failure.
+        let task = resident_task("exit 9".into());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let result = execute_managed(
+            Uuid::new_v4(),
+            &task,
+            None,
+            LogCapturePolicy::default(),
+            None,
+            stop_rx,
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Failed);
     }
 
     #[test]

@@ -70,7 +70,7 @@ impl ServerLogs {
 /// Install the stdout + in-memory subscriber. The console buffer is a
 /// process-wide singleton because the log belongs to this server instance.
 pub fn install(level: &str) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let filter = EnvFilter::new(level);
     let logs = ServerLogs::default();
     tracing_subscriber::registry()
         .with(filter)

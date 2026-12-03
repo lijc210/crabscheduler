@@ -12,11 +12,11 @@ async fn main() -> anyhow::Result<()> {
             config
                 .admin_username
                 .clone()
-                .context("set `admin_username` in cs-server.toml (or CS_ADMIN_USERNAME)")?,
+                .context("set `admin_username` in cs-server.toml (or pass --admin-username)")?,
             config
                 .admin_password
                 .clone()
-                .context("set `admin_password` in cs-server.toml (or CS_ADMIN_PASSWORD)")?,
+                .context("set `admin_password` in cs-server.toml (or pass --admin-password)")?,
             config.cookie_secure,
         ))
     };

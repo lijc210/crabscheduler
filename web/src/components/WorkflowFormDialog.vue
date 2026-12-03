@@ -10,6 +10,7 @@
 
         <v-tabs v-model="activeTab" color="primary" grow class="mb-3">
           <v-tab value="basic">基本</v-tab>
+          <v-tab value="steps">工作流步骤{{ steps.length ? `（${steps.length}）` : '' }}</v-tab>
           <v-tab value="notifications">回调通知</v-tab>
         </v-tabs>
 
@@ -26,13 +27,21 @@
               :placeholder="scheduleKind === 'cron' ? '0 0 2 * * *' : '5m'"
               :hint="scheduleKind === 'cron' ? '支持 5 或 6 段 Cron' : '例如 30s、5m、2h、1d'" persistent-hint />
           </v-col>
-          <v-col cols="12" class="d-flex align-center justify-space-between mt-2">
-            <div>
-              <div class="text-subtitle-1">工作流步骤</div>
-              <div class="text-caption text-medium-emphasis">步骤默认折叠；每步可配置执行方式、匹配标签和脚本参数，回调通知在对应标签页设置。</div>
-            </div>
-            <v-btn prepend-icon="mdi-plus" variant="tonal" @click="addStep">添加步骤</v-btn>
+          <v-col cols="12" class="mt-2">
+            <v-switch v-model="enabled" color="primary" label="启用工作流" density="compact" hide-details />
           </v-col>
+        </v-row>
+          </v-window-item>
+
+          <v-window-item value="steps">
+            <v-row dense>
+              <v-col cols="12" class="d-flex align-center justify-space-between mb-2">
+                <div>
+                  <div class="text-subtitle-1">工作流步骤</div>
+                  <div class="text-caption text-medium-emphasis">步骤按顺序串行执行；默认折叠，每步可配置执行方式、匹配标签和脚本参数，回调通知在对应标签页设置。</div>
+                </div>
+                <v-btn prepend-icon="mdi-plus" variant="tonal" @click="addStep">添加步骤</v-btn>
+              </v-col>
           <v-col v-for="(step, index) in steps" :key="step.id" cols="12">
             <v-card variant="outlined" class="pa-3 pa-sm-4">
               <div class="d-flex align-center ga-2 mb-2">
@@ -126,8 +135,7 @@
           <v-col v-if="!steps.length" cols="12">
             <div class="empty-hint">至少添加一个步骤。</div>
           </v-col>
-          <v-col cols="12"><v-switch v-model="enabled" color="primary" label="启用工作流" density="compact" hide-details /></v-col>
-        </v-row>
+            </v-row>
           </v-window-item>
 
           <v-window-item value="notifications">
@@ -228,7 +236,6 @@ const runtimeOptions = computed(() => [
 ])
 const executionOptions: Array<{ title: string; value: JobExecutionMode }> = [
   { title: '随机一个节点执行', value: 'random_one' },
-  { title: '由一个候选节点领取', value: 'first_available' },
 ]
 const notificationOptions: Array<{ title: string; value: NotificationEvent }> = [
   { title: '步骤开始', value: 'started' },
@@ -415,10 +422,12 @@ async function submit() {
   error.value = ''
   if (!name.value.trim()) {
     error.value = '请填写工作流名称'
+    activeTab.value = 'basic'
     return
   }
   if (!steps.value.length) {
     error.value = '至少添加一个步骤'
+    activeTab.value = 'steps'
     return
   }
   let payloadSteps: SaveWorkflowInput['steps']
@@ -448,10 +457,12 @@ async function submit() {
     })
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
+    activeTab.value = 'steps'
     return
   }
   if (notification.value && !notification.value.events.length) {
     error.value = '请选择至少一个工作流通知事件，或关闭回调通知。'
+    activeTab.value = 'notifications'
     return
   }
   const payload: SaveWorkflowInput = {

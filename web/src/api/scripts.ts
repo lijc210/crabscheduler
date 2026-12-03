@@ -12,6 +12,8 @@ export const scriptsApi = {
   save: (name: string, content: string) => api.put<ScriptDetail>(scriptUrl(name), { content }),
   create: (name: string) => api.post<ScriptDetail>('/scripts', { name }),
   createDirectory: (name: string) => api.post<{ name: string }>('/script-directories', { name }),
+  delete: (name: string) => api.delete(scriptUrl(name)),
+  deleteDirectory: (name: string) => api.delete(`/script-directories/${name.split('/').map(encodeURIComponent).join('/')}`),
   history: (path?: string, before?: string) => {
     const query = new URLSearchParams()
     if (path) query.set('path', path)

@@ -82,6 +82,9 @@ pub async fn heartbeat(
             request.agent_id,
             report.ready_releases.as_deref(),
             report.failed_releases.as_deref(),
+            // Legacy heartbeats that omit the arrays must not erase the last
+            // known state; they simply do not carry a release report.
+            report.ready_releases.as_ref().map(|_| true),
         )
         .await?;
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -139,7 +142,7 @@ pub async fn poll(
     Json(request): Json<PollRequest>,
 ) -> Result<Response, ApiError> {
     let capacity = request.capacity.clamp(1, 64);
-    let poll = poll_node(&state, request, capacity, false, false).await?;
+    let poll = poll_node(&state, request, capacity, None, false, false).await?;
     Ok(with_poll_interval(&state, Json(poll).into_response()))
 }
 
@@ -147,13 +150,19 @@ async fn poll_node(
     state: &AppState,
     request: PollRequest,
     capacity: i64,
+    reports: Option<bool>,
     reports_runs: bool,
     supports_execution_options: bool,
 ) -> Result<PollResponse, ApiError> {
     let agent = state.primary_store.get_agent(request.agent_id).await?;
     let can_take_tasks = capacity > 0 && agent.accepts_tasks;
+    let legacy_reported = request.releases.ready_releases.is_some();
     let report = valid_report(request.releases);
     let supports_releases = report.ready_releases.is_some();
+    // Batch contacts clearly state whether the node reports versions. Legacy
+    // routes only carry the arrays when they do, and omitting them must keep
+    // the last known state instead of flagging the node as unsupported.
+    let reports = reports.or(legacy_reported.then_some(true));
     state.primary_store.record_agent_contact(agent.id).await?;
     state
         .store
@@ -161,6 +170,7 @@ async fn poll_node(
             agent.id,
             report.ready_releases.as_deref(),
             report.failed_releases.as_deref(),
+            reports,
         )
         .await?;
     let ready = if supports_releases {
@@ -555,12 +565,17 @@ async fn contact_once(
             error: None,
         };
         if let Some(state) = batch.states.get(&reply.workspace_id) {
+            // Batch agents are protocol v2 by this point. An absent
+            // `readyReleases` means the node deliberately disabled release
+            // sync, not that an older client omitted an unknown field.
+            let reports = Some(entry.releases.ready_releases.is_some());
             if let Err(err) = contact_workspace(
                 state,
                 &agent,
                 entry,
                 &mut reply,
                 capacity,
+                reports,
                 request.supports_execution_options,
             )
             .await
@@ -631,6 +646,7 @@ async fn contact_workspace(
     entry: WorkspaceContact,
     reply: &mut WorkspaceContactResponse,
     capacity: usize,
+    reports: Option<bool>,
     supports_execution_options: bool,
 ) -> Result<(), ApiError> {
     if entry
@@ -673,14 +689,20 @@ async fn contact_workspace(
             },
         });
     }
+    // A node that deliberately does not report script release state cannot be
+    // trusted with published-version jobs, and the operator has chosen not to
+    // give it ordinary jobs either. Keep heartbeats, results and cancellations
+    // flowing, but never lease a new run to it.
+    let lease_capacity = if reports == Some(false) { 0 } else { capacity };
     reply.poll = poll_node(
         state,
         PollRequest {
             agent_id: agent.id,
-            capacity: capacity as i64,
+            capacity: lease_capacity as i64,
             releases: entry.releases,
         },
-        capacity as i64,
+        lease_capacity as i64,
+        reports,
         entry.active_run_ids.is_some(),
         supports_execution_options,
     )

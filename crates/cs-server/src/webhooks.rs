@@ -117,6 +117,26 @@ async fn send(
     Ok(())
 }
 
+/// One-off delivery from the console: sends a synthetic "test" event so the
+/// operator can verify a destination before saving it. Validation errors keep
+/// their real message (unlike queued deliveries) so the reason is actionable.
+pub(crate) async fn test_send(
+    url: String,
+    headers: BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    validate_url(&url)?;
+    let payload = serde_json::json!({
+        "eventId": format!("test:{}", Uuid::new_v4()),
+        "workspaceId": serde_json::Value::Null,
+        "runId": serde_json::Value::Null,
+        "event": "test",
+        "status": serde_json::Value::Null,
+        "message": "CrabScheduler Webhook 测试通知",
+        "sentAt": chrono::Utc::now().to_rfc3339(),
+    });
+    send(url, headers, payload).await
+}
+
 /// Run one delivery worker per workspace. A timed lease also recovers claims after a restart.
 pub fn spawn(state: AppState, workspace: String) {
     tokio::spawn(async move {

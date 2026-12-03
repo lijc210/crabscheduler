@@ -14,4 +14,5 @@ export const workflowsApi = {
   runs: (limit = 25, offset = 0) =>
     api.get<Page<WorkflowRun>>(`/workflow-runs?limit=${limit}&offset=${offset}`),
   getRun: (id: string) => api.get<WorkflowRun>(`/workflow-runs/${id}`),
+  removeRun: (id: string) => api.delete(`/workflow-runs/${encodeURIComponent(id)}`),
 }

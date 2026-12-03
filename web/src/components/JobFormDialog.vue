@@ -43,9 +43,9 @@
                   persistent-hint clearable no-data-text="输入名称即可新建分组" />
               </v-col>
               <v-col cols="12">
-                <v-switch v-model="form.resident" color="primary" label="常驻任务" density="compact" hide-details />
+                <v-switch v-if="!residentOnly" v-model="form.resident" color="primary" label="常驻任务" density="compact" hide-details />
                 <div v-if="form.resident" class="text-caption text-medium-emphasis">
-                  Agent 会持续运行此任务；异常退出后自动退避重启，正常退出后停止。禁用任务会停止进程。
+                  Agent 会持续运行此任务；失败后按下方失败自动重试的配置重新运行（默认无限次），正常退出后停止。禁用任务会停止进程。
                 </div>
               </v-col>
               <v-col v-if="!form.resident" cols="12" md="6">
@@ -88,13 +88,13 @@
                 <v-switch v-model="form.retryEnabled" color="primary" density="compact" hide-details
                   label="失败自动重试" />
                 <div class="text-caption text-medium-emphasis">
-                  失败或超时后由服务端重新排队；已取消的运行不会重试。常驻任务由 Agent 自动重启。
+                  失败或超时后由服务端重新排队；已取消的运行不会重试。常驻任务的失败自动重启也使用此配置。
                 </div>
               </v-col>
-              <template v-if="!form.resident && form.retryEnabled">
+              <template v-if="form.retryEnabled">
                 <v-col cols="12" sm="4">
-                  <v-text-field v-model="form.retryMaxAttempts" type="number" min="2" max="10"
-                    label="最多尝试次数（含首次）" hide-details="auto" />
+                  <v-text-field v-model="form.retryMaxAttempts" type="number" min="2" max="10" clearable
+                    label="最多尝试次数（含首次）" hint="留空表示无限重试" persistent-hint hide-details="auto" />
                 </v-col>
                 <v-col cols="12" sm="4">
                   <v-text-field v-model="form.retryDelaySecs" type="number" min="0" max="86400"
@@ -230,7 +230,7 @@ const { xs } = useDisplay()
 const props = defineProps<{
   modelValue: boolean
   job: JobView | null
-  /// Pre-selects 常驻任务 when creating; ignored while editing.
+  /// 新建时固定为常驻任务（隐藏“常驻任务”开关，重试默认无限次）；编辑时忽略。
   presetResident?: boolean
 }>()
 
@@ -287,7 +287,7 @@ function emptyForm(): JobFormState {
     intervalExpr: '5m',
     maxConcurrency: '1',
     timeoutSecs: '300',
-    retryEnabled: false,
+    retryEnabled: true,
     retryMaxAttempts: '3',
     retryDelaySecs: '30',
     retryBackoff: 'fixed',
@@ -298,6 +298,9 @@ function emptyForm(): JobFormState {
 const form = reactive<JobFormState>(emptyForm())
 watch(() => form.resident, (resident) => {
   if (!resident && form.scheduleKind === 'manual') form.scheduleKind = 'interval'
+  // 常驻任务默认无限次重启（留空），定时任务默认 3 次。
+  if (resident && form.retryMaxAttempts === '3') form.retryMaxAttempts = ''
+  if (!resident && !form.retryMaxAttempts.trim()) form.retryMaxAttempts = '3'
 })
 const saving = ref(false)
 const activeTab = ref('basic')
@@ -305,6 +308,9 @@ const error = ref<string | null>(null)
 const legacyCronExpr = ref('')
 
 const isEditing = computed(() => props.job !== null)
+
+// 从「常驻任务」页新建时表单只支持常驻运行，隐藏“常驻任务”开关。
+const residentOnly = computed(() => !isEditing.value && Boolean(props.presetResident))
 
 const groups = ref<JobGroupView[]>([])
 const groupsLoading = ref(false)
@@ -419,13 +425,10 @@ const targetOptions = computed(() => [
 const executionOptions = computed(() => [
   { title: '随机一个节点执行', value: 'random_one' },
   { title: '全部匹配节点执行', value: 'all' },
-  ...(props.job?.executionMode === 'first_available'
-    ? [{ title: '由一个候选节点领取', value: 'first_available' }] : []),
 ])
 const executionHint = computed(() => {
   if (form.executionMode === 'all') return '每个匹配节点各执行一次；离线或停止接收的节点会排队等待。'
-  if (form.executionMode === 'random_one') return '每次触发时，从在线且接收任务的候选节点中随机选一个。'
-  return '由符合条件的节点领取，每次仅执行一次。'
+  return '每次触发时，从在线且接收任务的候选节点中随机选一个执行；候选节点全部离线时定时触发跳过本轮，手动触发直接报错。'
 })
 const labelOptions = computed(() => {
   const values = new Set(form.labelIds)
@@ -547,7 +550,11 @@ watch(
     legacyCommand.value = job?.command ?? ''
     legacyCronExpr.value = ''
     const defaults = emptyForm()
-    if (!job && props.presetResident) defaults.resident = true
+    if (!job && props.presetResident) {
+      // 新建常驻任务：固定常驻运行，最多尝试次数默认留空（无限重试）。
+      defaults.resident = true
+      defaults.retryMaxAttempts = ''
+    }
     if (job?.scheduleKind === 'cron') {
       const parts = job.scheduleExpr.trim().split(/\s+/)
       if (parts.length === 5) defaults.cronParts = ['0', ...parts]
@@ -574,7 +581,11 @@ watch(
             maxConcurrency: String(job.maxConcurrency),
             timeoutSecs: String(job.timeoutSecs),
             retryEnabled: Boolean(job.retryPolicy),
-            retryMaxAttempts: String(job.retryPolicy?.maxAttempts ?? 3),
+            // maxAttempts 0 = 无限次，输入框留空展示。
+            retryMaxAttempts:
+              job.retryPolicy && job.retryPolicy.maxAttempts > 0
+                ? String(job.retryPolicy.maxAttempts)
+                : '',
             retryDelaySecs: String(job.retryPolicy?.delaySecs ?? 30),
             retryBackoff: job.retryPolicy?.backoff ?? 'fixed',
             enabled: job.enabled,
@@ -663,11 +674,13 @@ async function submit() {
   }
 
   let retryPolicy: JobRetryPolicy | null = null
-  if (!form.resident && form.retryEnabled) {
-    const maxAttempts = Number(form.retryMaxAttempts)
+  if (form.retryEnabled) {
+    // 留空表示无限次（maxAttempts 0），常驻任务同样适用。
+    const rawAttempts = form.retryMaxAttempts.trim()
+    const maxAttempts = rawAttempts ? Number(rawAttempts) : 0
     const delaySecs = Number(form.retryDelaySecs)
-    if (!Number.isInteger(maxAttempts) || maxAttempts < 2 || maxAttempts > 10) {
-      error.value = '最多尝试次数必须是 2–10 的整数'
+    if (!Number.isInteger(maxAttempts) || (maxAttempts !== 0 && (maxAttempts < 2 || maxAttempts > 10))) {
+      error.value = '最多尝试次数留空表示无限次，或填写 2–10 的整数'
       return
     }
     if (!Number.isInteger(delaySecs) || delaySecs < 0 || delaySecs > 86400) {

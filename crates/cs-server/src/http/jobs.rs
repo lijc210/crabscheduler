@@ -3,7 +3,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use cs_core::api::{
-    CreateJobRequest, JobSchedulePreview, JobView, TriggerJobResponse, UpdateJobRequest,
+    CloneJobRequest, CreateJobRequest, JobSchedulePreview, JobView, TriggerJobResponse,
+    UpdateJobRequest,
 };
 use cs_core::model::{
     Job, JobExecution, JobExecutionMode, JobRetryPolicy, ScheduleKind, TriggerKind,
@@ -81,7 +82,7 @@ pub async fn list(
     path = "/api/v1/jobs",
     tag = "Jobs",
     request_body = CreateJobRequest,
-    responses((status = 201, description = "Job created", body = JobView), (status = 400, description = "Invalid job configuration"))
+    responses((status = 201, description = "Job created", body = JobView), (status = 400, description = "Invalid job configuration"), (status = 409, description = "Job name already in use"))
 )]
 pub async fn create(
     State(state): State<AppState>,
@@ -121,6 +122,7 @@ pub async fn create(
     };
 
     validate_job(&job)?;
+    ensure_name_available(&state, &job.name, None).await?;
     state.store.insert_job(&job).await?;
     tracing::info!(job = %job.name, id = %job.id, "job created");
 
@@ -150,7 +152,7 @@ pub async fn get_one(
     tag = "Jobs",
     params(("id" = String, Path, description = "Job UUID")),
     request_body = UpdateJobRequest,
-    responses((status = 200, description = "Updated job", body = JobView), (status = 400, description = "Invalid job configuration"))
+    responses((status = 200, description = "Updated job", body = JobView), (status = 400, description = "Invalid job configuration"), (status = 409, description = "Job name already in use"))
 )]
 pub async fn update(
     State(state): State<AppState>,
@@ -240,6 +242,7 @@ pub async fn update(
     }
 
     validate_job(&job)?;
+    ensure_name_available(&state, &job.name, Some(job.id)).await?;
     job.updated_at = Utc::now();
     state.store.save_job(&job).await?;
     tracing::info!(job = %job.name, id = %job.id, "job updated");
@@ -319,6 +322,83 @@ pub async fn trigger(
 
     tracing::info!(job = %job.name, runs = run_ids.len(), "manual runs queued");
     Ok(Json(TriggerJobResponse { run_id, run_ids }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/jobs/{id}/clone",
+    tag = "Jobs",
+    params(("id" = String, Path, description = "Job UUID")),
+    request_body = CloneJobRequest,
+    responses(
+        (status = 201, description = "Cloned job (disabled by default)", body = JobView),
+        (status = 404, description = "Job not found"),
+        (status = 409, description = "The job belongs to a workflow, or the requested name is already in use"),
+    )
+)]
+pub async fn clone_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    request: Option<Json<CloneJobRequest>>,
+) -> Result<(StatusCode, Json<JobView>), ApiError> {
+    let job = state.store.get_job(parse_id(&id)?).await?;
+    if state.store.is_workflow_job(job.id).await? {
+        return Err(CsError::conflict("此任务属于工作流，请在工作流管理中复制整个流程").into());
+    }
+    let request = request.map(|Json(request)| request).unwrap_or_default();
+    let name = match request.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            ensure_name_available(&state, name, None).await?;
+            name.to_owned()
+        }
+        // Names are unique, so keep suffixing until the default clone name is free.
+        _ => {
+            let base = format!("{} 副本", job.name);
+            let mut name = base.clone();
+            let mut counter = 1;
+            while state.store.job_name_taken(&name, None).await? {
+                counter += 1;
+                name = format!("{base} {counter}");
+            }
+            name
+        }
+    };
+    let now = Utc::now();
+    let new_job = Job {
+        id: Uuid::new_v4(),
+        name,
+        description: job.description.clone(),
+        command: job.command.clone(),
+        group_id: job.group_id,
+        execution: job.execution.clone(),
+        notification: job.notification.clone(),
+        script_path: job.script_path.clone(),
+        working_dir: job.working_dir.clone(),
+        agent_ids: job.agent_ids.clone(),
+        execution_mode: job.execution_mode,
+        schedule_kind: job.schedule_kind,
+        schedule_expr: job.schedule_expr.clone(),
+        // Clones start disabled so a cron job does not fire before review.
+        enabled: false,
+        resident: job.resident,
+        resident_stopped: false,
+        retry_policy: job.retry_policy,
+        max_concurrency: job.max_concurrency,
+        timeout_secs: job.timeout_secs,
+        labels: job.labels.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Some(notification) = &new_job.notification {
+        super::webhook_settings::validate_job_notification(&state, notification).await?;
+    }
+    validate_job(&new_job)?;
+    state.store.insert_job(&new_job).await?;
+    tracing::info!(source = %job.name, job = %new_job.name, id = %new_job.id, "job cloned");
+
+    let group_name = state.store.job_group_name(new_job.group_id).await?;
+    Ok((StatusCode::CREATED, Json(to_view(new_job, group_name))))
 }
 
 #[utoipa::path(
@@ -435,6 +515,18 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// 任务名称按存活任务唯一（忽略大小写）；`exclude` 传入当前任务 id 以允许保留原名。
+async fn ensure_name_available(
+    state: &AppState,
+    name: &str,
+    exclude: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if state.store.job_name_taken(name, exclude).await? {
+        return Err(CsError::conflict(format!("任务名称「{name}」已被其他任务使用")).into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_job(job: &Job) -> CsResult<()> {
     if job.name.trim().is_empty() {
         return Err(CsError::validation("job name must not be empty"));
@@ -472,12 +564,9 @@ pub(crate) fn validate_job(job: &Job) -> CsResult<()> {
     if job.resident && job.max_concurrency != 1 {
         return Err(CsError::validation("常驻任务的最大并发批次必须为 1"));
     }
+    // The retry policy now drives resident restarts as well: an empty
+    // maxAttempts (0) keeps restarting forever, no policy stops on failure.
     validate_retry_policy(job.retry_policy)?;
-    if job.resident && job.retry_policy.is_some() {
-        return Err(CsError::validation(
-            "常驻任务由 Agent 自动重启，不能配置失败重试策略",
-        ));
-    }
     schedule::validate(job.schedule_kind, &job.schedule_expr)
 }
 
@@ -485,9 +574,9 @@ pub(crate) fn validate_retry_policy(policy: Option<JobRetryPolicy>) -> CsResult<
     let Some(policy) = policy else {
         return Ok(());
     };
-    if !(1..=MAX_RETRY_ATTEMPTS).contains(&policy.max_attempts) {
+    if !(policy.max_attempts == 0 || (2..=MAX_RETRY_ATTEMPTS).contains(&policy.max_attempts)) {
         return Err(CsError::validation(format!(
-            "retryPolicy.maxAttempts must be between 1 and {MAX_RETRY_ATTEMPTS}"
+            "retryPolicy.maxAttempts must be 0 (unlimited) or between 2 and {MAX_RETRY_ATTEMPTS}"
         )));
     }
     if !(0..=MAX_RETRY_DELAY_SECS).contains(&policy.delay_secs) {
@@ -499,7 +588,8 @@ pub(crate) fn validate_retry_policy(policy: Option<JobRetryPolicy>) -> CsResult<
 }
 
 pub(crate) fn normalize_retry_policy(policy: Option<JobRetryPolicy>) -> Option<JobRetryPolicy> {
-    policy.filter(|policy| policy.max_attempts > 1)
+    // `0` means unlimited attempts and is kept; a single attempt disables retries.
+    policy.filter(|policy| policy.max_attempts == 0 || policy.max_attempts > 1)
 }
 
 pub(crate) async fn normalized_execution(

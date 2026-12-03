@@ -26,16 +26,13 @@
           <th scope="col">工作空间</th>
           <th scope="col">执行节点</th>
           <th scope="col">执行中</th>
+          <th scope="col">日志</th>
         </tr>
       </thead>
       <tbody role="rowgroup">
         <tr role="row">
           <td role="cell">
-            <div class="d-flex align-center ga-1">
-              <span class="font-weight-medium text-truncate">{{ node.name }}</span>
-              <v-btn icon="mdi-console-line" variant="text" size="x-small"
-                :aria-label="`查看服务端节点 ${node.name} 的日志`" title="查看服务端日志" @click="logsOpen = true" />
-            </div>
+            <span class="font-weight-medium text-truncate">{{ node.name }}</span>
             <div class="text-caption text-medium-emphasis mono">{{ node.bind }}</div>
           </td>
           <td role="cell" data-label="状态">
@@ -61,12 +58,16 @@
               </v-chip>
             </div>
           </td>
+          <td role="cell" data-label="日志">
+            <v-btn icon="mdi-console-line" variant="text" size="x-small"
+              :aria-label="`查看服务端节点 ${node.name} 的日志`" title="查看服务端日志" @click="logsOpen = true" />
+          </td>
         </tr>
       </tbody>
     </ResponsiveTable>
 
     <p class="text-caption text-medium-emphasis mt-3 mb-0">
-      「查看日志」显示该进程自身的运行日志（最近 2000 行，仅存于内存），点击节点名旁的图标即可打开。数据每 30 秒刷新一次。
+      「查看日志」显示该进程自身的运行日志（最近 2000 行，仅存于内存），点击「日志」列的图标即可打开。数据每 30 秒刷新一次。
     </p>
 
     <ServerLogsDialog v-model="logsOpen" :node="node" />

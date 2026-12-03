@@ -268,6 +268,40 @@ pub(super) async fn save(
     ))
 }
 
+#[derive(Deserialize, utoipa::ToSchema)]
+pub(super) struct WebhookTestRequest {
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/settings/webhooks/test",
+    tag = "Settings",
+    security(("ConsoleSession" = [])),
+    request_body = WebhookTestRequest,
+    responses(
+        (status = 200, description = "Test notification delivered to the destination"),
+        (status = 400, description = "Invalid destination or headers, or the receiver rejected the delivery")
+    )
+)]
+pub(super) async fn test(
+    Json(request): Json<WebhookTestRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let url = request.url.trim().to_owned();
+    if url.len() > 4096 || webhooks::validate_url(&url).is_err() {
+        return Err(ApiError::bad_request(
+            "请输入有效的公网 HTTP(S) 地址（不能包含登录凭据或片段）",
+        ));
+    }
+    let headers = validate_headers(&request.headers)?;
+    webhooks::test_send(url, headers)
+        .await
+        .map_err(|err| ApiError::bad_request(format!("测试发送失败：{err}")))?;
+    Ok(Json(serde_json::json!({ "delivered": true })))
+}
+
 async fn webhook_usage(
     state: &AppState,
     workspaces: &Workspaces,

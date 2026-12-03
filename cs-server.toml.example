@@ -2,11 +2,12 @@
 # 复制为同级目录下的 cs-server.toml。 / Copy to cs-server.toml next to this file.
 # 相对路径以启动时的工作目录为准；也可用 --config 指定其他文件。
 # Relative paths resolve from the working directory; pass --config to use
-# another file. CS_* environment variables still override every key below.
+# another file. Environment variables are never read.
 #
-# 值按「命令行 > 环境变量 > 本文件 > 内置默认」的顺序生效。
-# Precedence: command-line flags, then CS_* environment variables, then this
-# file, then the built-in defaults.
+# 值按「命令行 > 本文件 > 内置默认」的顺序生效。
+# Precedence: command-line flags, then this file, then the built-in defaults.
+# 容器工作目录为 /app，下面这些相对路径在容器内即 /app/web/dist、/app/data、/app/scripts。
+# With /app as the container workdir, the relative paths below resolve to those locations.
 
 # HTTP 服务监听地址。 / HTTP listen address.
 bind = "0.0.0.0:8080"
@@ -20,7 +21,11 @@ agent_token = ""
 admin_username = "admin"
 admin_password = ""
 
-# 使用 HTTPS 对外服务时设为 true。 / Set to true when serving over HTTPS.
+# env = "production"（默认）时必须为 true，否则服务拒绝启动；控制台需经 HTTPS 反向代理访问。
+# 仅本机明文 HTTP 体验可设 env = "dev"（免登录），此时该值无效，可保持 false。
+# Must be true when env = "production" (the default), or startup is refused; serve the console
+# through an HTTPS reverse proxy. For local plain HTTP only, set env = "dev" (no login) and
+# leave this false.
 cookie_secure = false
 
 # 日志级别或过滤规则，例如 info、debug、cs_server=debug,tower_http=debug。
@@ -39,9 +44,9 @@ data_dir = "data"
 backup_dir = "data/backups"
 
 # 运行环境，取值 production 或 dev。dev 免控制台登录，仅限本机开发，不可通过代理或
-# 隧道对外暴露；等价于环境变量 ENV。默认为 production。
+# 隧道对外暴露；默认为 production。
 # Runtime environment: `production` (default) or `dev`. Dev mode disables console
-# login and must stay on a trusted machine; it is the same knob as `ENV`.
+# login and must stay on a trusted machine.
 env = "production"
 
 # 可通过网页查看和编辑的脚本目录，只接受「工作空间 ID → 目录」。
