@@ -88,8 +88,6 @@ services:
     # 收到 SIGTERM 后 Agent 最多排空 30 秒，默认 10 秒会把它 SIGKILL 掉。
     stop_grace_period: 45s
     restart: unless-stopped
-    # 不写 user:，用镜像里的 USER crabscheduler（10001）：Agent 只写自己的命名卷，身份不该跟着
-    # 部署者走 —— 部署者是 root 时它依然不是 root，用户脚本永远以 10001 执行。
     environment:
       CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
       CS_AGENT_TOKEN: ${CS_AGENT_TOKEN:?set CS_AGENT_TOKEN in .env}
