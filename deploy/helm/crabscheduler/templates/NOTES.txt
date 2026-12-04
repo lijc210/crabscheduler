@@ -1,5 +1,5 @@
 {{- $fullname := include "crabscheduler.fullname" . -}}
-{{- $secretName := include "crabscheduler.configSecretName" . -}}
+{{- $secretName := include "crabscheduler.serverConfigSecretName" . -}}
 Crabscheduler {{ .Chart.AppVersion }} 已部署到命名空间 {{ .Release.Namespace }}。
 
 控制平面 / 控制台
@@ -13,7 +13,7 @@ Crabscheduler {{ .Chart.AppVersion }} 已部署到命名空间 {{ .Release.Names
 {{- end }}
 
   管理员账号：{{ .Values.server.adminUsername }}
-{{- if not .Values.config.existingSecret }}
+{{- if not .Values.config.existingServerSecret }}
   管理员密码：
     kubectl -n {{ .Release.Namespace }} get secret {{ $secretName }} \
       -o jsonpath='{.data.admin-password}' | base64 -d

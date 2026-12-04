@@ -2,44 +2,50 @@
 # Split deployment: the server and the agent run in separate containers.
 #
 # 用法 / Usage:
-#   cp cs-server.toml.example cs-server.toml
-#   cp cs-agent.toml.example cs-agent.toml
-#   docker compose up -d
+#   cp .env.example .env      # 填 CS_AGENT_TOKEN、CS_ADMIN_PASSWORD，CS_UID / CS_GID 用 id -u / id -g
+#   mkdir -p data/crabscheduler-server data/scripts
+#   docker compose up -d --build
+#   docker compose down       # 停止（docker compose logs -f 跟踪日志）
 #
-#   两个 TOML 文件只读挂载进容器，是应用配置的唯一来源；镜像入口已固定
-#   --config /app/cs-<组件>.toml，Compose 不再传 command，也不设置环境变量。
-#   The two TOML files are mounted read-only and are the only source of app
-#   config. The image entrypoints already pass --config /app/cs-<component>.toml;
-#   there is no command and no environment override here.
+# 配置来源 / Configuration:
+#   两个容器都**不挂载任何配置文件**，所有设置走 CS_* 环境变量（优先级：
+#   命令行 > CS_* > 内置默认值）。改 .env 后 `docker compose up -d` 重建容器即生效。
+#   Neither container mounts a config file: every setting comes from CS_* environment
+#   variables. Edit .env and `docker compose up -d` to apply.
 #
-#   容器内请按这些值填写 TOML / Set these values in the mounted TOML files:
-#   cs-server.toml: bind = "0.0.0.0:8080", web_dir = "/app/web/dist",
-#                   data_dir = "/data/crabscheduler-server", [workspaces] default = "/app/scripts"
-#   cs-agent.toml:  server_url = "http://crabscheduler-server:8080" (或 TLS 反代地址),
-#                   data_dir = "/data/crabscheduler-agent", name = "crabscheduler-agent"
+#   变量清单、取值与 JSON 格式见 .env.example —— 容器、Helm、独立二进制、本机开发用的是
+#   同一套键，没有别的配置来源。
+#   See .env.example for the full list: containers, Helm, bare-metal binaries and local
+#   development all use the same keys, and there is no other configuration source.
+#
+# 运行身份 / Runtime user:
+#   Server 以 ${CS_UID:-1000}:${CS_GID:-1000} 运行，跟随执行 make 的账号，因此 ./data、
+#   ./data/scripts 属主天然一致，不需要 chown / chgrp / ACL。Agent 不设 user:，固定用镜像里的
+#   10001，只写自己的命名卷 —— 部署者是 root 时它也不是 root。
+#   The server follows the invoking user; the agent always runs as the image's 10001.
+#
+# 数据目录 / Data directories:
+#   ./data/crabscheduler-server、./data/scripts 是宿主机目录（bind mount），备份就是打包 ./data；
+#   Agent 用命名卷 crabscheduler-agent-data（只有发布缓存）。从旧的命名卷升级 Server 时先迁数据：
+#     docker run --rm -v crabscheduler-server-data:/from \
+#       -v "$PWD/data/crabscheduler-server":/to alpine sh -c 'cp -a /from/. /to/'
+#   Host directories for the server, a named volume for the agent cache. Upgrading the
+#   server from an older named volume: copy it into ./data first (command above).
 #
 # 说明 / Note:
-#   脚本版本同步只允许 HTTPS 或回环地址的明文 HTTP。这里默认通过容器名走明文
-#   HTTP，因此不会同步已发布版本；如需使用发布脚本，请在 Server 前配置 TLS
-#   反向代理，并把 cs-agent.toml 的 server_url 改为对应的 https 地址。
-#   Script release sync requires HTTPS (or loopback HTTP). The default
-#   container-name URL is plain HTTP, so published versions are not synced.
-#   Configure a TLS reverse proxy and use that https URL in cs-agent.toml.
+#   脚本版本同步只允许 HTTPS 或回环地址的明文 HTTP。这里默认通过容器名走明文 HTTP，
+#   所以 Agent 的 CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS 默认包含 crabscheduler-server；
+#   改成外网地址时请用 HTTPS。
+#   Script release sync requires HTTPS (or loopback HTTP); the container-name URL is
+#   whitelisted for that reason. Use HTTPS when pointing at a public host.
+#
+#   用「脚本发布」前，Git 需要 user.name / user.email：在宿主上创建
+#   data/crabscheduler-server/home/.gitconfig，写入 [user] name / email。
+#   Before script releases work, create data/crabscheduler-server/home/.gitconfig
+#   with a [user] section.
 #
 # 镜像版本 / Image versions:
-#   默认使用 latest，可用 CS_SERVER_TAG / CS_AGENT_TAG 固定版本：
-#   CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
-#
-# 数据卷 / Data volumes:
-#   数据目录默认挂载在 /data/crabscheduler-server、/data/crabscheduler-agent，
-#   镜像内已预置为运行用户（uid 10001）属主，新创建的卷可直接写入。
-#   若卷是用旧版镜像创建的（属主为 root），需重建：docker compose down &&
-#   docker volume rm crabscheduler-server-data crabscheduler-agent-data（仅缓存与
-#   数据库所在卷，重建前请自行备份）。
-#   The data directories mount at /data/crabscheduler-server and
-#   /data/crabscheduler-agent, pre-created in the image with the runtime user
-#   (uid 10001) as owner, so freshly created volumes are writable. Volumes
-#   created by older images may be root-owned; recreate them (back up first).
+#   默认 latest，可用 CS_SERVER_TAG / CS_AGENT_TAG 固定版本（见 .env.example）。
 services:
   crabscheduler-server:
     image: ghcr.io/lijc210/crabscheduler-server:${CS_SERVER_TAG:-latest}
@@ -48,12 +54,23 @@ services:
       context: .
       target: server
     restart: unless-stopped
+    user: "${CS_UID:-1000}:${CS_GID:-1000}"
+    environment:
+      CS_BIND: ${CS_BIND:-0.0.0.0:8080}
+      CS_LOG: ${CS_LOG:-info}
+      CS_ENV: ${CS_ENV:?set CS_ENV in .env (production or dev)}
+      CS_COOKIE_SECURE: ${CS_COOKIE_SECURE:?set CS_COOKIE_SECURE in .env}
+      CS_WEB_DIR: /app/web/dist
+      CS_DATA_DIR: /data/crabscheduler-server
+      CS_WORKSPACES: '${CS_WORKSPACES:?set CS_WORKSPACES in .env as a JSON object}'
+      CS_AGENT_TOKEN: ${CS_AGENT_TOKEN:?set CS_AGENT_TOKEN in .env}
+      CS_ADMIN_USERNAME: ${CS_ADMIN_USERNAME:?set CS_ADMIN_USERNAME in .env}
+      CS_ADMIN_PASSWORD: ${CS_ADMIN_PASSWORD:?set CS_ADMIN_PASSWORD in .env}
     ports:
       - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
     volumes:
-      - ./cs-server.toml:/app/cs-server.toml:ro
-      - crabscheduler-server-data:/data/crabscheduler-server
-      - crabscheduler-scripts:/app/scripts
+      - ./data/crabscheduler-server:/data/crabscheduler-server
+      - ./scripts:/app/scripts
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/api/v1/health"]
       interval: 5s
@@ -67,13 +84,22 @@ services:
     build:
       context: .
       target: agent
-    init: true
+    # 收到 SIGTERM 后 Agent 最多排空 30 秒，默认 10 秒会把它 SIGKILL 掉。
+    stop_grace_period: 45s
     restart: unless-stopped
+    # 不写 user:，用镜像里的 USER crabscheduler（10001）：Agent 只写自己的命名卷，身份不该跟着
+    # 部署者走 —— 部署者是 root 时它依然不是 root，用户脚本永远以 10001 执行。
+    environment:
+      CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
+      CS_AGENT_TOKEN: ${CS_AGENT_TOKEN:?set CS_AGENT_TOKEN in .env}
+      CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent}
+      CS_AGENT_CAPACITY: ${CS_AGENT_CAPACITY:-8}
+      CS_AGENT_LABELS: '${CS_AGENT_LABELS:-["env=dev","zone=local"]}'
+      CS_LOG: ${CS_LOG:-info}
+      HOME: /data/crabscheduler-agent/home
     volumes:
-      - ./cs-agent.toml:/app/cs-agent.toml:ro
       - crabscheduler-agent-data:/data/crabscheduler-agent
 
 volumes:
-  crabscheduler-server-data:
-  crabscheduler-scripts:
+  # Agent 的发布缓存；属主由镜像预置为 10001，新建即可写，完全不涉及宿主权限。
   crabscheduler-agent-data:

@@ -1,7 +1,7 @@
 # Crabscheduler Helm values。
 #
-# 应用配置只有一份来源：chart 生成的 Secret 里的 cs-server.toml / cs-agent.toml。
-# 两个进程都不读环境变量，所以可调项全部在这里，通过 TOML 下发。
+# 应用配置只有一份来源：CS_* 环境变量。chart 把它们写进两个 Secret（控制平面一份、
+# 执行节点一份），容器用 envFrom 注入，所以可调项全部在这里，没有配置文件挂载。
 
 nameOverride: ""
 fullnameOverride: ""
@@ -16,11 +16,12 @@ serviceAccount:
   # 两个进程都不访问 Kubernetes API，默认不注入 ServiceAccount token。
   automountServiceAccountToken: false
 
-# 复用已有的配置 Secret。
-# 设置后 chart 不再生成配置，Secret 中必须同时含有 `cs-server.toml` 和 `cs-agent.toml`
-# 两个键；升级时也不会自动滚动 Pod，需在 podAnnotations 里自行加 checksum 或手动重启。
+# 复用已有的配置 Secret。留空时由 chart 生成 <release>-server-config / <release>-agent-config。
+# 设置后对应组件不再生成 Secret，Secret 里必须是 CS_* 键（见 .env.example 的键名）；
+# 升级时也不会自动滚动 Pod，需在 podAnnotations 里自行加 checksum 或手动重启。
 config:
-  existingSecret: ""
+  existingServerSecret: ""
+  existingAgentSecret: ""
 
 auth:
   # Agent 与服务端共享的令牌，至少 16 字符。留空时随机生成，
@@ -62,9 +63,9 @@ server:
   dataDir: "/data/crabscheduler-server"
   # 留空时由程序取 <dataDir>/backups。
   backupDir: ""
-  # 在 [workspaces] 之前原样追加的 TOML 片段，用于本 chart 未覆盖的键。
-  # 不要重复已有键，也不要自己写 [workspaces]（由下面的列表生成）。
-  extraConfig: ""
+  # 追加环境变量，用于本 chart 未覆盖的键（格式同容器的 env 列表）。
+  # 不要重复上面已生成的 CS_* 键：同名的显式 env 会覆盖 envFrom 的值。
+  extraEnv: []
 
   # 主数据库、执行日志、发布文件、YAML 备份都在这一个卷里，必须持久化。
   persistence:
@@ -153,7 +154,8 @@ agent:
 
   # 发布脚本缓存，建议持久化；关闭后 Pod 重建需重新拉取。
   dataDir: "/data/crabscheduler-agent"
-  extraConfig: ""
+  # 追加环境变量，用于本 chart 未覆盖的键（格式同容器的 env 列表）。
+  extraEnv: []
 
   persistence:
     enabled: true

@@ -28,8 +28,7 @@ crabscheduler/
 ├── deploy/helm/crabscheduler/  # Kubernetes 部署 chart（server Deployment + agent StatefulSet）
 ├── docker/                     # Agent 增强镜像（Java / Python）
 ├── docs/                       # architecture / runtime / api 参考文档
-├── cs-server.toml.example     # 服务端配置模板
-├── cs-agent.toml.example      # 执行端配置模板
+├── .env.example                # 全部配置项（CS_* 环境变量）
 ├── Makefile
 └── AGENTS.md
 ```
@@ -47,6 +46,7 @@ make helm-lint   # 校验 Helm chart（lint + 渲染）
 make run         # 启动 cs-server
 make agent       # 启动 cs-agent
 make web-dev     # 前端开发服务器（代理 /api 到 8080）
+docker compose up -d --build   # 容器部署（先 cp .env.example .env 并建好 data 目录）
 ```
 
 不要用 `cargo run` 同时启动多个进程；联调时分终端运行 `make run` / `make agent` /
@@ -68,13 +68,20 @@ make web-dev     # 前端开发服务器（代理 /api 到 8080）
   `emit('notify', message, color?)` 上抛，由页面统一展示。例外仅三类：加载失败等
   **持续状态**用页面顶部 inline alert（可带重试入口）；对话框内的**本地表单校验**留在
   对话框内；`hiddenCount` 之类属于页面内容的**状态说明**不算通知。
+- 配置只有两条通道：`Args`（命令行）与 `EnvVars`（`CS_*` 环境变量），优先级「命令行 > 环境变量 >
+  内置默认」；**不要引入配置文件**。新增配置键时同步 `EnvVars::from_process`、`Args` 里的同名
+  参数、`.env.example`、README 的配置表和 `docs/runtime.md` 的「配置」小节。
 - 同步要求：新增或修改 API 后，同步更新 OpenAPI 定义、`web/src/api/` 和
   [`docs/api.md`](docs/api.md)；运行时行为变化时更新 [`docs/runtime.md`](docs/runtime.md)
-  和对应 `*.toml.example`；用户可见行为变化时更新 `README.md` 与 `README.en.md`。
-  新增配置键时同步 `deploy/helm/crabscheduler`（两份 TOML 由 chart 渲染）与
+  和 `.env.example`；用户可见行为变化时更新 `README.md` 与 `README.en.md`。
+  新增配置键时同步 `deploy/helm/crabscheduler`（values → 两个配置 Secret）与
   [`docs/kubernetes.md`](docs/kubernetes.md)。
 - `.dockerignore` 采用白名单（首行 `**`），新增进入构建上下文的文件/目录时必须补
   `!path` 规则，否则 `docker build` 报 `not found`。
+- 容器运行身份：Compose 用 `user: "${CS_UID:-1000}:${CS_GID:-1000}"` 跟随宿主机用户（`.env`
+  提供 `CS_UID` / `CS_GID`，默认 1000），`./data` 与 `./data/scripts` 都由部署者同一 uid 创建持有，
+  不做 chown / chgrp；镜像里的 `USER crabscheduler`（10001）只服务直接 `docker run` 与 Helm。
+  这些目录必须在 `up` 之前 `mkdir`，Docker 代建的属主是 root、与容器 uid 不一致。
 
 ## 关键不变量
 

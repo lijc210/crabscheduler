@@ -29,7 +29,7 @@ pub(crate) fn catalog(default_id: String, states: &Workspaces) -> WorkspaceCatal
 fn configured_dirs(value: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let text = value
         .to_str()
-        .context("`[workspaces]` in cs-server.toml must be UTF-8")?;
+        .context("the workspaces setting must be UTF-8")?;
     // Only a JSON object is accepted: `{"default":"scripts","ops":"/srv/ops-scripts"}`.
     // A bare path such as `scripts` is rejected so workspace IDs are always explicit.
     if !text.trim_start().starts_with('{') {

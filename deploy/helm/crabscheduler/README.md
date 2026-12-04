@@ -18,5 +18,6 @@ helm upgrade --install crabscheduler . \
 几个不能改的前提：
 
 - `server.replicas` 只能是 1：SQLite 单写、调度循环在进程内。
-- 应用只读 TOML，不读环境变量；配置由 chart 渲染进 Secret 后挂到 `/app/cs-*.toml`。
+- 配置是 `CS_*` 环境变量：chart 写进两个 Secret（`<release>-server-config`、
+  `<release>-agent-config`），容器用 `envFrom` 注入，值不会出现在 `kubectl describe pod` 里。
 - `agent.replicas > 1` 时不能固定 `agent.name`，否则多个 Pod 会被合并成一个节点。

@@ -20,10 +20,17 @@ RUN apt-get update \
 WORKDIR /app
 
 FROM runtime AS agent
-RUN install -d -o crabscheduler -g crabscheduler /data/crabscheduler-agent
+# tini 作为 PID 1 回收脚本派生的孤儿进程：任务脚本常把辅助进程放到后台，父进程退出后
+# 它们会被挂到 PID 1，没人 wait 就会一直是僵尸。Docker 有 `init: true`，Kubernetes 没有，
+# 所以内置到镜像里，两种部署方式行为一致。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o crabscheduler -g crabscheduler /data/crabscheduler-agent
 COPY --from=rust-build /src/target/release/crabscheduler-agent /usr/local/bin/crabscheduler-agent
 USER crabscheduler
-ENTRYPOINT ["crabscheduler-agent", "--config", "/app/cs-agent.toml"]
+# 配置全部来自 CS_* 环境变量（见 .env.example），镜像不含也不读任何配置文件。
+ENTRYPOINT ["tini", "--", "crabscheduler-agent"]
 
 FROM runtime AS server
 RUN apt-get update \
@@ -33,5 +40,6 @@ RUN apt-get update \
 COPY --from=rust-build /src/target/release/crabscheduler-server /usr/local/bin/crabscheduler-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
 USER crabscheduler
+# 同上：配置全部来自 CS_* 环境变量。
 EXPOSE 8080
-ENTRYPOINT ["crabscheduler-server", "--config", "/app/cs-server.toml"]
+ENTRYPOINT ["crabscheduler-server"]

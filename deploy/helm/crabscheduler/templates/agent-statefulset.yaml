@@ -54,24 +54,21 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          # 配置全部来自 CS_* 环境变量；envFrom 只引用键名，值不会出现在 describe 输出里。
+          envFrom:
+            - secretRef:
+                name: {{ include "crabscheduler.agentConfigSecretName" . }}
+          {{- with .Values.agent.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
-            - name: config
-              mountPath: /app/cs-agent.toml
-              subPath: cs-agent.toml
-              readOnly: true
             - name: data
               mountPath: {{ .Values.agent.dataDir }}
             {{- with .Values.agent.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
-        - name: config
-          secret:
-            secretName: {{ include "crabscheduler.configSecretName" . }}
-            defaultMode: 0440
-            items:
-              - key: cs-agent.toml
-                path: cs-agent.toml
         {{- if not .Values.agent.persistence.enabled }}
         # 未持久化：Pod 重建后脚本版本缓存需重新拉取。
         - name: data

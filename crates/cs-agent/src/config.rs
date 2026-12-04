@@ -1,31 +1,26 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
 use cs_core::api::MAX_AGENT_ACTIVE_RUNS;
 use cs_core::model::Labels;
-use serde::Deserialize;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::logs::{CaptureLayer, LogBuffer};
 
-/// Default configuration file, looked up in the working directory.
-pub const CONFIG_FILE: &str = "cs-agent.toml";
-
-/// Concurrency used when neither the file nor a flag sets it.
+/// Concurrency used when neither the environment nor a flag sets it.
 pub const DEFAULT_CAPACITY: usize = 8;
 
 /// Everything the executor needs before it can register.
 ///
-/// Values come from, in order of precedence: command-line flags, the TOML
-/// configuration file, then built-in defaults. Environment variables are never
-/// read, so the file is the single source of truth for every setting.
+/// Values come from, in order of precedence: command-line flags, `CS_*`
+/// environment variables, then built-in defaults. There is deliberately no
+/// configuration file: container, Helm and bare-metal deployments all set the
+/// same environment variables, so one set of docs and one code path cover them.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Base URL of the control plane.
@@ -56,10 +51,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// Resolve the configuration from the process arguments, then overlay the
-    /// TOML file they point at.
+    /// Resolve the configuration from the process arguments and environment.
     pub fn load() -> anyhow::Result<Self> {
-        Self::resolve(Args::parse())
+        Self::resolve(Args::parse(), EnvVars::from_process())
     }
 
     /// Same as [`Config::load`], from an explicit argument list.
@@ -71,52 +65,51 @@ impl Config {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        Self::resolve(Args::parse_from(args)).expect("invalid configuration")
+        Self::resolve(Args::parse_from(args), EnvVars::default()).expect("invalid configuration")
     }
 
-    fn resolve(args: Args) -> anyhow::Result<Self> {
-        let explicit = args.config.is_some();
-        let path = args.config.unwrap_or_else(|| PathBuf::from(CONFIG_FILE));
-        let file = FileConfig::read(&path, explicit)?;
-
-        // A JSON array from the flag wins over the TOML list.
-        let labels = match args.labels {
-            Some(raw) => parse_labels(&raw)?,
-            None => match file.labels {
-                Some(labels) => labels_from_list(labels)?,
-                None => labels_from_list(default_labels())?,
-            },
+    fn resolve(args: Args, vars: EnvVars) -> anyhow::Result<Self> {
+        // 两个来源都是 JSON 数组，与 `--labels` 同形；命令行优先。
+        let labels = if let Some(raw) = args.labels.or(vars.labels) {
+            parse_labels(&raw)?
+        } else {
+            labels_from_list(default_labels())?
         };
-        let capacity = args
-            .capacity
-            .or(file.capacity)
-            .unwrap_or(DEFAULT_CAPACITY)
-            .clamp(1, MAX_AGENT_ACTIVE_RUNS);
+        let capacity = match (args.capacity, vars.capacity.as_deref()) {
+            (Some(value), _) => value,
+            (None, Some(raw)) => raw
+                .trim()
+                .parse::<usize>()
+                .with_context(|| format!("CS_AGENT_CAPACITY must be an integer, got `{raw}`"))?,
+            (None, None) => DEFAULT_CAPACITY,
+        }
+        .clamp(1, MAX_AGENT_ACTIVE_RUNS);
+        let allow_plaintext_release_hosts = match args
+            .allow_plaintext_release_hosts
+            .or(vars.allow_plaintext_release_hosts)
+        {
+            Some(raw) => parse_host_list(&raw)?,
+            None => default_plaintext_release_hosts(),
+        };
 
         Ok(Self {
             server_url: args
                 .server_url
-                .or(file.server_url)
+                .or(vars.server_url)
                 .unwrap_or_else(|| "http://127.0.0.1:8080".into()),
             data_dir: args
                 .data_dir
-                .or(file.data_dir)
+                .or(vars.data_dir)
                 .unwrap_or_else(|| PathBuf::from("/data/crabscheduler-agent")),
             token: args
                 .token
-                .or(file.token)
+                .or(vars.token)
                 .unwrap_or_else(|| "dev-agent-token-change-me".into()),
-            name: args.name.or(file.name).unwrap_or_else(default_agent_name),
+            name: args.name.or(vars.name).unwrap_or_else(default_agent_name),
             labels,
             capacity,
-            allow_plaintext_release_hosts: match args.allow_plaintext_release_hosts {
-                Some(raw) => parse_host_list(&raw)?,
-                None => match file.allow_plaintext_release_hosts {
-                    Some(hosts) => normalize_hosts(hosts),
-                    None => default_plaintext_release_hosts(),
-                },
-            },
-            log: args.log.or(file.log).unwrap_or_else(|| "info".into()),
+            allow_plaintext_release_hosts,
+            log: args.log.or(vars.log).unwrap_or_else(|| "info".into()),
         })
     }
 
@@ -126,6 +119,51 @@ impl Config {
     }
 }
 
+/// Settings read from `CS_*` environment variables.
+///
+/// This is the only configuration source for container and Helm deployments.
+/// Only [`Config::load`] reads the process environment; [`Config::from_argv`]
+/// passes an empty set, so tests and embedders stay independent of whatever the
+/// caller has exported.
+#[derive(Debug, Default)]
+struct EnvVars {
+    server_url: Option<String>,
+    data_dir: Option<PathBuf>,
+    token: Option<String>,
+    name: Option<String>,
+    /// JSON array, the same shape as `--labels`.
+    labels: Option<String>,
+    /// Raw integer; parsed and clamped with the flag values.
+    capacity: Option<String>,
+    /// JSON array, the same shape as `--allow-plaintext-release-hosts`.
+    allow_plaintext_release_hosts: Option<String>,
+    log: Option<String>,
+}
+
+impl EnvVars {
+    fn from_process() -> Self {
+        Self {
+            server_url: var("CS_SERVER_URL"),
+            data_dir: var("CS_DATA_DIR").map(PathBuf::from),
+            token: var("CS_AGENT_TOKEN"),
+            name: var("CS_AGENT_NAME"),
+            labels: var("CS_AGENT_LABELS"),
+            capacity: var("CS_AGENT_CAPACITY"),
+            allow_plaintext_release_hosts: var("CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS"),
+            log: var("CS_LOG"),
+        }
+    }
+}
+
+/// Read one variable, treating an empty value as unset: compose interpolations
+/// such as `${CS_LOG:-}` easily produce empty strings, and an empty `server_url`
+/// would be worse than falling back to the default.
+fn var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "crabscheduler-agent",
@@ -133,75 +171,38 @@ impl Config {
     about = "Crabscheduler executor node"
 )]
 struct Args {
-    /// Path to the TOML configuration file.
-    #[arg(long, value_name = "PATH")]
-    config: Option<PathBuf>,
-
-    /// Base URL of the control plane.
+    /// Base URL of the control plane (`CS_SERVER_URL`).
     #[arg(long)]
     server_url: Option<String>,
 
-    /// Root directory for persistent agent data.
+    /// Root directory for persistent agent data (`CS_DATA_DIR`).
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Shared secret configured on the server.
+    /// Shared secret configured on the server (`CS_AGENT_TOKEN`).
     #[arg(long)]
     token: Option<String>,
 
-    /// Stable name for this node.
+    /// Stable name for this node (`CS_AGENT_NAME`).
     #[arg(long)]
     name: Option<String>,
 
-    /// JSON array of scheduling labels.
+    /// JSON array of scheduling labels (`CS_AGENT_LABELS`).
     #[arg(long)]
     labels: Option<String>,
 
-    /// Concurrency capacity, 1–256.
+    /// Concurrency capacity, 1–256 (`CS_AGENT_CAPACITY`).
     #[arg(long)]
     capacity: Option<usize>,
 
-    /// JSON array of hosts trusted to serve script releases over plaintext HTTP.
+    /// JSON array of hosts trusted to serve script releases over plaintext HTTP
+    /// (`CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS`).
     #[arg(long = "allow-plaintext-release-hosts", value_name = "JSON")]
     allow_plaintext_release_hosts: Option<String>,
 
-    /// Tracing filter.
+    /// Tracing filter (`CS_LOG`).
     #[arg(long)]
     log: Option<String>,
-}
-
-/// Shape of `cs-agent.toml`. Every key is optional so the file can carry only
-/// what differs from the defaults.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileConfig {
-    server_url: Option<String>,
-    data_dir: Option<PathBuf>,
-    token: Option<String>,
-    name: Option<String>,
-    labels: Option<Vec<String>>,
-    capacity: Option<usize>,
-    allow_plaintext_release_hosts: Option<Vec<String>>,
-    log: Option<String>,
-}
-
-impl FileConfig {
-    /// Read the file; a missing default is fine, a missing explicit path is not.
-    fn read(path: &Path, explicit: bool) -> anyhow::Result<Self> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound && !explicit => {
-                return Ok(Self::default())
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                anyhow::bail!("configuration file {} not found", path.display())
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not read {}", path.display()));
-            }
-        };
-        toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))
-    }
 }
 
 fn default_labels() -> Vec<String> {
@@ -220,8 +221,8 @@ pub fn hostname() -> String {
         .unwrap_or_else(|_| "unknown".to_owned())
 }
 
-/// Hosts trusted for plaintext release sync when neither the file nor a flag
-/// overrides it. Matches the server service name in `docker-compose.yml`.
+/// Hosts trusted for plaintext release sync when neither the environment nor a
+/// flag overrides it. Matches the server service name in `docker-compose.yml`.
 pub fn default_plaintext_release_hosts() -> Vec<String> {
     vec!["crabscheduler-server".to_owned()]
 }
@@ -284,18 +285,10 @@ pub fn init_tracing(level: &str) -> Arc<LogBuffer> {
 mod tests {
     use super::*;
 
-    fn argv(dir: &Path, body: &str) -> Vec<String> {
-        let path = dir.join("cs-agent.toml");
-        fs::write(&path, body).unwrap();
-        vec![
-            "cs-agent".to_string(),
-            "--config".to_string(),
-            path.display().to_string(),
-        ]
-    }
-
-    fn resolve(values: Vec<String>) -> anyhow::Result<Config> {
-        Config::resolve(Args::parse_from(values))
+    fn resolve(values: &[&str]) -> anyhow::Result<Config> {
+        let mut argv = vec!["cs-agent".to_string()];
+        argv.extend(values.iter().map(|value| value.to_string()));
+        Config::resolve(Args::parse_from(argv), EnvVars::default())
     }
 
     #[test]
@@ -311,29 +304,24 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_defaults_to_the_dedicated_data_volume() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = resolve(argv(dir.path(), "token = \"t\"\n")).unwrap();
-        assert_eq!(config.data_dir, PathBuf::from("/data/crabscheduler-agent"));
-    }
-
-    #[test]
-    fn toml_supplies_values_and_labels() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = resolve(argv(
-            dir.path(),
-            r#"
-server_url = "https://scheduler.example.com"
-token = "from-file-token"
-name = "node-a"
-capacity = 8
-log = "debug"
-labels = ["env=prod", "zone=cn-north"]
-"#,
-        ))
+    fn flags_supply_values() {
+        let config = resolve(&[
+            "--server-url",
+            "https://scheduler.example.com",
+            "--token",
+            "from-flag-token",
+            "--name",
+            "node-a",
+            "--capacity",
+            "8",
+            "--log",
+            "debug",
+            "--labels",
+            r#"["env=prod","zone=cn-north"]"#,
+        ])
         .unwrap();
         assert_eq!(config.server_url, "https://scheduler.example.com");
-        assert_eq!(config.token, "from-file-token");
+        assert_eq!(config.token, "from-flag-token");
         assert_eq!(config.name, "node-a");
         assert_eq!(config.capacity, 8);
         assert_eq!(config.log, "debug");
@@ -345,113 +333,118 @@ labels = ["env=prod", "zone=cn-north"]
     }
 
     #[test]
-    fn flags_win_over_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut values = argv(dir.path(), "token = \"file\"\ncapacity = 8\n");
-        values.extend(["--capacity".into(), "2".into()]);
-        let config = resolve(values).unwrap();
-        assert_eq!(config.capacity, 2);
-        assert_eq!(config.token, "file");
-    }
-
-    #[test]
-    fn capacity_defaults_to_eight() {
-        let dir = tempfile::tempdir().unwrap();
+    fn defaults_apply_when_nothing_is_set() {
+        let config = resolve(&[]).unwrap();
+        assert_eq!(config.server_url, "http://127.0.0.1:8080");
+        assert_eq!(config.data_dir, PathBuf::from("/data/crabscheduler-agent"));
+        assert_eq!(config.capacity, DEFAULT_CAPACITY);
+        assert_eq!(config.log, "info");
+        assert_eq!(config.labels.get("env").map(String::as_str), Some("dev"));
         assert_eq!(
-            resolve(argv(dir.path(), "")).unwrap().capacity,
-            DEFAULT_CAPACITY
-        );
-    }
-
-    #[test]
-    fn capacity_is_clamped() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut values = argv(dir.path(), "");
-        values.extend(["--capacity".into(), "9999".into()]);
-        assert_eq!(resolve(values).unwrap().capacity, MAX_AGENT_ACTIVE_RUNS);
-    }
-
-    #[test]
-    fn plaintext_release_hosts_default_to_the_compose_service_name() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            resolve(argv(dir.path(), ""))
-                .unwrap()
-                .allow_plaintext_release_hosts,
+            config.allow_plaintext_release_hosts,
             vec!["crabscheduler-server"]
         );
     }
 
     #[test]
-    fn plaintext_release_hosts_are_normalised_and_flags_win() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = resolve(argv(
-            dir.path(),
-            "allow_plaintext_release_hosts = [\" Host.Docker.Internal \", \"\"]\n",
-        ))
+    fn environment_supplies_values() {
+        let vars = EnvVars {
+            server_url: Some("http://crabscheduler-server:8080".into()),
+            token: Some("env-token-0123456789".into()),
+            name: Some("agent-a".into()),
+            capacity: Some("9999".into()),
+            labels: Some(r#"["env=prod"]"#.into()),
+            allow_plaintext_release_hosts: Some(r#"[" Control.Plane "]"#.into()),
+            log: Some("debug".into()),
+            ..Default::default()
+        };
+        let config = Config::resolve(Args::parse_from(["cs-agent".to_string()]), vars).unwrap();
+        assert_eq!(config.server_url, "http://crabscheduler-server:8080");
+        assert_eq!(config.token, "env-token-0123456789");
+        assert_eq!(config.name, "agent-a");
+        assert_eq!(config.log, "debug");
+        // 越界容量与命令行一样被夹到上限。
+        assert_eq!(config.capacity, MAX_AGENT_ACTIVE_RUNS);
+        assert_eq!(config.labels.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(config.allow_plaintext_release_hosts, vec!["control.plane"]);
+    }
+
+    #[test]
+    fn flags_win_over_the_environment() {
+        let vars = EnvVars {
+            server_url: Some("http://example.invalid:9999".into()),
+            capacity: Some("2".into()),
+            log: Some("trace".into()),
+            ..Default::default()
+        };
+        let config = Config::resolve(
+            Args::parse_from([
+                "cs-agent".to_string(),
+                "--server-url".into(),
+                "http://flag.invalid:8080".into(),
+            ]),
+            vars,
+        )
+        .unwrap();
+        assert_eq!(config.server_url, "http://flag.invalid:8080");
+        assert_eq!(config.capacity, 2);
+        assert_eq!(config.log, "trace");
+    }
+
+    #[test]
+    fn capacity_is_clamped() {
+        assert_eq!(
+            resolve(&["--capacity", "9999"]).unwrap().capacity,
+            MAX_AGENT_ACTIVE_RUNS
+        );
+        assert_eq!(resolve(&["--capacity", "0"]).unwrap().capacity, 1);
+    }
+
+    #[test]
+    fn capacity_from_the_environment_must_be_a_number() {
+        let vars = EnvVars {
+            capacity: Some("lots".into()),
+            ..Default::default()
+        };
+        let error = format!(
+            "{:#}",
+            Config::resolve(Args::parse_from(["cs-agent".to_string()]), vars).unwrap_err()
+        );
+        assert!(error.contains("CS_AGENT_CAPACITY"), "{error}");
+    }
+
+    #[test]
+    fn plaintext_release_hosts_are_normalised() {
+        let config = resolve(&[
+            "--allow-plaintext-release-hosts",
+            r#"[" Host.Docker.Internal ", ""]"#,
+        ])
         .unwrap();
         assert_eq!(
             config.allow_plaintext_release_hosts,
             vec!["host.docker.internal"]
         );
-
-        let mut values = argv(dir.path(), "allow_plaintext_release_hosts = [\"file\"]\n");
-        values.extend([
-            "--allow-plaintext-release-hosts".into(),
-            r#"["a.example","b.example"]"#.into(),
-        ]);
-        assert_eq!(
-            resolve(values).unwrap().allow_plaintext_release_hosts,
-            vec!["a.example", "b.example"]
-        );
     }
 
     #[test]
     fn plaintext_release_hosts_must_be_a_json_array() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut values = argv(dir.path(), "");
-        values.extend([
-            "--allow-plaintext-release-hosts".into(),
-            "crabscheduler-server".into(),
-        ]);
-        let error = format!("{:#}", resolve(values).unwrap_err());
+        let error = format!(
+            "{:#}",
+            resolve(&["--allow-plaintext-release-hosts", "crabscheduler-server"]).unwrap_err()
+        );
         assert!(error.contains("JSON array"), "{error}");
     }
 
     #[test]
-    fn environment_variables_are_not_read() {
-        std::env::set_var("CS_SERVER_URL", "http://example.invalid:9999");
-        std::env::set_var("CS_AGENT_CAPACITY", "200");
-        std::env::set_var("CS_LOG", "trace");
-        std::env::set_var("CS_AGENT_LABELS", r#"["env=prod"]"#);
-        let dir = tempfile::tempdir().unwrap();
-        let config = resolve(argv(dir.path(), "")).unwrap();
-        std::env::remove_var("CS_SERVER_URL");
-        std::env::remove_var("CS_AGENT_CAPACITY");
-        std::env::remove_var("CS_LOG");
-        std::env::remove_var("CS_AGENT_LABELS");
-        assert_eq!(config.server_url, "http://127.0.0.1:8080");
-        assert_eq!(config.capacity, DEFAULT_CAPACITY);
-        assert_eq!(config.log, "info");
-        assert_eq!(config.labels.get("env").map(String::as_str), Some("dev"));
-    }
-
-    #[test]
-    fn missing_default_file_is_not_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("absent.toml");
-        assert!(FileConfig::read(&missing, false).unwrap().token.is_none());
-        let error = FileConfig::read(&missing, true).unwrap_err().to_string();
-        assert!(error.contains("not found"), "{error}");
-    }
-
-    #[test]
-    fn unknown_keys_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
+    fn invalid_label_in_the_environment_is_rejected() {
+        let vars = EnvVars {
+            labels: Some(r#"["env"]"#.into()),
+            ..Default::default()
+        };
         let error = format!(
             "{:#}",
-            resolve(argv(dir.path(), "tokn = \"typo\"\n")).unwrap_err()
+            Config::resolve(Args::parse_from(["cs-agent".to_string()]), vars).unwrap_err()
         );
-        assert!(error.contains("tokn"), "{error}");
+        assert!(error.contains("expected key=value"), "{error}");
     }
 }

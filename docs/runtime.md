@@ -10,16 +10,19 @@
 
 失败后的重启与普通任务共用同一套失败重试管线：开启「失败自动重试」后，每次失败（含 Agent 离线导致的租约过期）都会由服务端按重试间隔和退避方式重新排队，产生独立的执行记录。默认不限重启次数（尝试次数留空）；填写次数后达到上限即把任务置为「已停止」，需手动启用或立即运行才会再次启动。关闭「失败自动重试」时任务失败后直接停止。克隆任务会一并复制该设置。
 
-## 配置文件
+## 配置
 
-两个进程各读一份 TOML：`cs-server.toml`（控制平面）与 `cs-agent.toml`（执行节点），默认在工作目录下查找，`--config <路径>` 可改。模板是同名的 `*.toml.example`，两文件都含凭据，已加入 `.gitignore`。
+配置只有两个来源，优先级从高到低：**命令行参数 > `CS_*` 环境变量 > 内置默认值**。没有配置文件：
+Docker Compose、Helm、独立二进制和本机开发都用同一套变量，完整清单见项目根 `.env.example`，
+每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、`--workspaces` 等，见 `--help`）。
 
-- 优先级：命令行参数 > TOML 文件 > 内置默认值。**所有配置项都不读取环境变量**，包括原来的 `CS_*`、`ENV` 和 `RUST_LOG`；日志过滤规则只取 `log` 键或 `--log`。CLI 参数显式覆盖文件，容器/systemd 需要改值时改 TOML 或在启动命令里传参，不要依赖环境。
-- 服务端 `[workspaces]` 表在加载时转成内部的「工作空间 ID → 目录」映射；`--workspaces` 接受同样的 JSON 对象（旧名 `CS_SCRIPTS_DIR` 已不再读取）。表必须写在文件末尾，因为 TOML 中表头之后的键都属于该表。
-- 两文件都用 `deny_unknown_fields` 解析：拼错键名会直接启动失败并指出位置，不会被静默忽略。
-- `.env.server` / `.env.agent` 不再读取（`dotenvy` 已移除），`.env` 也不再作为应用配置。升级时必须把旧环境变量里的值搬进 TOML（或改成显式启动参数）；Compose 部署把 TOML 只读挂载到 `/app`。项目根 `.env` 仅用于 Compose 插值（镜像标签、宿主机端口）。
-- 运行环境用 `env` 键（取值 `production` 或 `dev`），默认 `production`，不受 `ENV` 环境变量影响。其他取值会在启动时报错，不会被当作生产环境静默忽略。旧键 `dev = true` 已移除，遗留的 `dev` 会因 `deny_unknown_fields` 直接启动失败。
-- `env = "production"` 时 `cookie_secure` 必须为 `true`，否则服务拒绝启动，并在错误输出里给出原因和解决方案（配 HTTPS 反代并设 `true`，或本机明文 HTTP 改用 `env = "dev"`）。`dev` 模式免控制台登录，不需要该设置。
+- 环境变量以 `CS_*` 为前缀，映射关系直接看 `crates/*/src/config.rs` 里的 `EnvVars`。空值视为未设置，所以 compose 里 `${CS_LOG:-}` 这类插值不会把默认值冲掉。
+- 工作空间用 `CS_WORKSPACES`（或 `--workspaces`）传 JSON 对象，加载时转成内部的「工作空间 ID → 目录」映射，例如 `{"default":"/app/scripts","ops":"/srv/ops"}`。只接受 JSON 对象，裸路径会被拒绝，这样 ID 永远显式。
+- 标签用 `CS_AGENT_LABELS`（或 `--labels`）传 JSON 数组，如 `["env=prod","zone=cn-north"]`。
+- 环境变量拼错**不会报错**，只会表现为该值没生效；以 `.env.example` 的键名为准。取值非法（`CS_ENV=staging`、`CS_AGENT_CAPACITY=lots`、标签不是 `key=value`）会在启动时报错。
+- `.env.server` / `.env.agent` 文件本身不被程序读取（`dotenvy` 已移除）；项目根 `.env` 由 Compose 读取并插值，或通过 `environment:` 传成容器内的 `CS_*`。
+- 运行环境用 `CS_ENV`（取值 `production` 或 `dev`），默认 `production`；裸 `ENV` 环境变量不会被读取。其他取值会在启动时报错，不会被当作生产环境静默忽略。
+- `CS_ENV=production` 时 `CS_COOKIE_SECURE` 必须为 `true`，否则服务拒绝启动，并在错误输出里给出原因和解决方案（配 HTTPS 反代并设 `true`，或本机明文 HTTP 改用 `CS_ENV=dev`）。`dev` 模式免控制台登录，不需要该设置。
 
 ## 心跳、租约与离线判定
 
@@ -31,26 +34,24 @@
 
 在「执行节点 → 更多操作」中，管理员可停止或恢复全局节点接收新任务。这个设置在所有工作空间生效，与在线／离线状态独立；节点重连、重新注册（同一名称）及服务重启均不会重置。停用后节点仍上报心跳并回传已领取任务的结果。仅绑定该节点的待执行任务继续排队，恢复后可正常领取。
 
-节点身份只看名称：`name`（`cs-agent.toml` 的 `name` 或 `--name`，未配置时取主机名）相同即视为同一节点，重新注册会刷新原记录，不会新建。`hostname` 仅作展示，容器重建后随之变化也不会产生重复节点。因此同一部署里不要给两个节点取相同名称，它们会合并为一个节点，共用在线状态、接收任务开关和并发容量。升级到该规则前遗留的同名多行会在启动时合并到最近在线的记录，任务绑定与执行记录一并转移，唯一索引随后改为只约束名称。
+节点身份只看名称：`name`（`CS_AGENT_NAME` 或 `--name`，未配置时取主机名）相同即视为同一节点，重新注册会刷新原记录，不会新建。`hostname` 仅作展示，容器重建后随之变化也不会产生重复节点。因此同一部署里不要给两个节点取相同名称，它们会合并为一个节点，共用在线状态、接收任务开关和并发容量。升级到该规则前遗留的同名多行会在启动时合并到最近在线的记录，任务绑定与执行记录一并转移，唯一索引随后改为只约束名称。
 
 永久退役时，请先在部署端停止 Agent，等节点在控制台显示离线，再从「更多操作」选择「清理退役节点」。节点还有未完成的执行或任务绑定时，服务端会拒绝清理；清理成功后仍保留历史执行与日志。此操作不会停止或阻止 Agent 重新注册。
 
-Agent 收到 Ctrl+C（SIGINT）或 SIGTERM 后停止领取新任务，先排空仍在执行的运行与待回传结果，最多 30 秒；再按一次 Ctrl+C 立即退出（正在执行的任务随进程终止，服务端在租约超时后把运行标记为失败）。容器与 Kubernetes 停止进程用的都是 SIGTERM，两者走同一条排空路径，因此 `terminationGracePeriodSeconds` 要留出 30 秒以上的余量。注销长轮询中的上报请求不会丢结果：结果只在服务端返回最终确认后才出队，未确认的会在下一轮重发。信号由一个常驻任务监听并通过通道唤醒主循环，不能改回在循环里临时 `ctrl_c()`——长轮询期间没有活跃的信号 future 时，信号会被丢弃，表现为 Ctrl+C 无响应。
+Agent 收到 Ctrl+C（SIGINT）或 SIGTERM 后停止领取新任务，先排空仍在执行的运行与待回传结果，最多 30 秒；再按一次 Ctrl+C 立即退出（正在执行的任务随进程终止，服务端在租约超时后把运行标记为失败）。容器与 Kubernetes 停止进程用的都是 SIGTERM，两者走同一条排空路径，因此 `terminationGracePeriodSeconds` 要留出 30 秒以上的余量（`docker-compose.yml` 对应设置 `stop_grace_period: 45s`，Docker 默认的 10 秒会在排空完成前发 SIGKILL）。每个任务以独立进程组启动，超时或停止时向整组发送 SIGKILL，脚本放到后台的辅助进程不会残留并继续占用端口；Agent 镜像的入口是 `tini`，由它作为 PID 1 回收脚本派生的孤儿进程（Kubernetes 没有 Docker 的 `init: true`，所以内置到镜像里）。注销长轮询中的上报请求不会丢结果：结果只在服务端返回最终确认后才出队，未确认的会在下一轮重发。信号由一个常驻任务监听并通过通道唤醒主循环，不能改回在循环里临时 `ctrl_c()`——长轮询期间没有活跃的信号 future 时，信号会被丢弃，表现为 Ctrl+C 无响应。
 
 ## 并发容量与节点选择
 
-节点启动时读取 `cs-agent.toml` 的 `capacity`（或 `--capacity`），有效范围为 1–256，未配置时默认 8。管理员也可以在「执行节点 → 更多操作 → 修改并发容量」调高或调低新版 Agent 的容量。页面配置保存在主数据库，按节点名称识别，所有工作空间共享；留空保存后恢复启动配置。Agent 通过上报接收变更，无需重启；调低容量时已在执行的任务继续完成。
+节点启动时读取 `CS_AGENT_CAPACITY`（或 `--capacity`），有效范围为 1–256，未配置时默认 8。管理员也可以在「执行节点 → 更多操作 → 修改并发容量」调高或调低新版 Agent 的容量。页面配置保存在主数据库，按节点名称识别，所有工作空间共享；留空保存后恢复启动配置。Agent 通过上报接收变更，无需重启；调低容量时已在执行的任务继续完成。
 
-新建任务可按节点或按任务匹配标签选择候选节点（标签由 `cs-agent.toml` 的 `labels` 上报）。多个标签需全部匹配。定时触发只会为在线且接收任务的匹配节点排队；没有可用节点时跳过本次触发，不在节点恢复后补跑。随机执行从可用节点中选一个；定时的全部执行只为可用节点各建一条记录。手动触发保留排队语义，指定节点离线时可在恢复后领取。最大并发按批次计算，每次触发算一个批次，批次内还有排队或运行中的记录就占用一个名额。
+新建任务可按节点或按任务匹配标签选择候选节点（标签由 `CS_AGENT_LABELS` 上报）。多个标签需全部匹配。定时触发只会为在线且接收任务的匹配节点排队；没有可用节点时跳过本次触发，不在节点恢复后补跑。随机执行从可用节点中选一个；定时的全部执行只为可用节点各建一条记录。手动触发保留排队语义，指定节点离线时可在恢复后领取。最大并发按批次计算，每次触发算一个批次，批次内还有排队或运行中的记录就占用一个名额。
 
 任务接口使用 `agentIds`（节点 UUID 数组）和 `labels`（键值对象）限制候选节点，传空数组或空对象可解除相应限制；两项同时设置时须同时满足。`executionMode` 可设为 `random_one`（默认，触发时从在线且接收任务的候选节点中随机指定一个）或 `all`（要求至少一个节点或标签）；省略时新建取 `random_one`，更新则保留原值。历史值 `first_available` 读取时等同 `random_one`。手动触发响应的 `runIds` 包含本批次全部执行记录，`runId` 仍指向其中第一条。分配到指定节点的排队记录通过 `targetAgentId` 标识目标。
 
 ## 多工作空间
 
-```toml
-[workspaces]
-default = "scripts"
-ops = "/srv/ops-scripts"
+```bash
+export CS_WORKSPACES='{"default":"scripts","ops":"/srv/ops-scripts"}'
 ```
 
 Agent 只注册一个全局节点身份；启动时自动发现服务端配置的工作空间（最多 32 个），无需单独配置空间列表。节点 ID、在线状态、标签和接收任务设置在所有空间相同，任务、脚本、运行记录及其发布状态仍按空间隔离。
@@ -135,7 +136,7 @@ Agent 用单一节点身份进行批量上报，为各空间提交版本状态�
 空间和节点授权用于筛选控制台可访问空间及可见节点，不构成 Agent 执行沙箱；读写用户仍可配置任务命令。请只向可信人员授予读写权限。
 普通用户的权限和 Argon2id 密码哈希保存在主 SQLite 数据库。退出、停用、删除、重置密码或修改权限会注销相应会话；会话最长 8 小时，服务重启后需重新登录。
 
-本机开发时，在 `cs-server.toml` 中设 `env = "dev"` 并重启后端，可直接以管理员身份打开控制台，无需密码或会话 Cookie。dev 模式不再强制监听回环地址：`bind` 可以是 `0.0.0.0:8080` 或局域网地址，但控制台只接受 `localhost` 或 IP 地址形式的 `Host`，域名一律拒绝，以免 DNS rebinding 借道浏览器。绑定到非回环地址时，能访问该端口的任何人都拥有管理员权限，启动日志会打一条 WARN 提示。Agent 的 Bearer Token 不受影响。把 `env` 改回 `production` 并重启后恢复正常登录，此时必须提供内置管理员密码。Docker Compose 部署会在 `environment` 中把 `ENV` 覆盖为 `production`，这不是限制，只是避免镜像默认开启免登录。
+本机开发时用 `CS_ENV=dev`（`make run` 已默认）启动后端，可直接以管理员身份打开控制台，无需密码或会话 Cookie。dev 模式不再强制监听回环地址：`bind` 可以是 `0.0.0.0:8080` 或局域网地址，但控制台只接受 `localhost` 或 IP 地址形式的 `Host`，域名一律拒绝，以免 DNS rebinding 借道浏览器。绑定到非回环地址时，能访问该端口的任何人都拥有管理员权限，启动日志会打一条 WARN 提示。Agent 的 Bearer Token 不受影响。把 `CS_ENV` 改回 `production` 并重启后恢复正常登录，此时必须提供内置管理员密码。Docker Compose 部署会在 `environment` 中把 `ENV` 覆盖为 `production`，这不是限制，只是避免镜像默认开启免登录。
 
 ## 脚本路径与隐藏规则
 
@@ -160,8 +161,8 @@ macos/*.log
 
 「脚本管理」的目录树可对脚本和目录执行删除，只有具备写权限的用户可见；删除前列出目录内脚本/子目录数量并二次确认，删除后刷新列表并清理编辑器中已删除的文件。文件系统侧只删除普通文件和普通目录，拒绝根目录、路径穿越与符号链接，删除目录使用 `remove_dir_all`（不会跟随嵌套符号链接）。删除只影响当前工作目录，已发布版本中的文件仍在旧版本清单中；需要让发布版本同步变更时必须提交并重新发布。
 
-1. **管理端**：在 `cs-server.toml` 的 `[workspaces]` 中为各工作空间指定独立 Git 工作区根目录或普通目录。服务启动时只检查该目录本身，不向父目录查找仓库。升级时旧环境变量 `CS_SCRIPT_RELEASE_ENABLED` / `CS_SCRIPT_PUBLISH_TOKEN` 均不再读取，只需确认服务端与 Agent 的 TOML 中 `agent_token` / `token` 是同一个随机值。将 `data_dir` 放在脚本目录和 Web 静态目录之外并持久化，数据库与发布文件都存放在其中；`backup_dir` 由服务定期创建 YAML 备份。数据库、发布文件和 YAML 备份仍应纳入服务端主机的离线备份。
-2. **执行端**：在 `cs-agent.toml` 中设置 `server_url = "https://管理端域名"` 和匹配的 `token`。在管理端前配置 TLS 反向代理；明文 HTTP 默认只信任回环地址和主机名 `crabscheduler-server`（Compose 服务名），其余主机需写进 `cs-agent.toml` 的 `allow_plaintext_release_hosts`（JSON 数组，如 `["host.docker.internal"]`），显式接受这段明文链路；主机不在信任列表时 Agent 启动会打一条 WARN 说明原因。给每个 Agent 配置私有且可写、可执行的 `data_dir`，建议持久化。Agent 不需要挂载 Git 工作区，不需要 Git、SSH 或仓库凭据，也不用开放入站端口。
+1. **管理端**：用 `CS_WORKSPACES`（JSON 对象）为各工作空间指定独立 Git 工作区根目录或普通目录。服务启动时只检查该目录本身，不向父目录查找仓库。升级时旧环境变量 `CS_SCRIPT_RELEASE_ENABLED` / `CS_SCRIPT_PUBLISH_TOKEN` 均不再读取，只需确认服务端与 Agent 的 `CS_AGENT_TOKEN` 是同一个随机值。将 `data_dir` 放在脚本目录和 Web 静态目录之外并持久化，数据库与发布文件都存放在其中；`backup_dir` 由服务定期创建 YAML 备份。数据库、发布文件和 YAML 备份仍应纳入服务端主机的离线备份。
+2. **执行端**：用 `CS_SERVER_URL=https://管理端域名` 和匹配的 `CS_AGENT_TOKEN`。在管理端前配置 TLS 反向代理；明文 HTTP 默认只信任回环地址和主机名 `crabscheduler-server`（Compose 服务名），其余主机需写进 `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS`（JSON 数组，如 `["host.docker.internal"]`），显式接受这段明文链路；主机不在信任列表时 Agent 启动会打一条 WARN 说明原因。给每个 Agent 配置私有且可写、可执行的 `data_dir`，建议持久化。Agent 不需要挂载 Git 工作区，不需要 Git、SSH 或仓库凭据，也不用开放入站端口。
 3. **提交与发布**：编辑脚本后先保存，再点击「刷新」旁的「提交版本」，确认新增、修改和删除清单并填写说明。提交不推送、不自动发布。发布时在「版本与发布」选择已保存版本，无需输入令牌。当前发布版本不可重复发布；重新发布旧版本即可回滚，不会还原工作目录中的文件。
     - **Git**：本地提交包含暂存和工作区改动，不含 Git 忽略的未跟踪文件。管理进程需要对工作区及 `.git` 有写权限，并能读取 Git 的 `user.name` 和 `user.email`。合并、变基、冲突、拉取和推送仍由宿主机处理。单脚本历史沿当前 `HEAD` 的第一父链查找，不追踪重命名前的路径。
     - **普通目录**：SQLite 保存版本清单及说明，文件内容按 SHA-256 存储；不包含隐藏条目、空目录，也不支持嵌套 Git 仓库。「脚本版本」按路径显示新增、修改和删除历史；已删除的脚本可在「版本与发布」中输入原路径查询。发布旧快照不读取当前目录。快照历史每页最多 100 条。
@@ -182,7 +183,7 @@ macos/*.log
 
 历史和当前发布按脚本目录隔离。升级前的发布记录未记录来源，不会自动成为任何目录的当前发布。升级后在原 Git 目录重新发布所需提交即可；已入队运行仍可下载它们原先锁定的版本。
 
-管理员和获授权的读写用户可以提交和发布对应空间的脚本。反向代理须保留页面访问的 `Host`。Agent 下载接口仍使用 `cs-agent.toml` 中配置的 `token`（`Authorization: Bearer`）。Agent 只执行可信脚本，其缓存不是沙箱；脚本不要修改发布目录，需要生成的文件应写到独立可写目录。
+管理员和获授权的读写用户可以提交和发布对应空间的脚本。反向代理须保留页面访问的 `Host`。Agent 下载接口仍使用 `CS_AGENT_TOKEN`（`Authorization: Bearer`）。Agent 只执行可信脚本，其缓存不是沙箱；脚本不要修改发布目录，需要生成的文件应写到独立可写目录。
 
 示例：
 
@@ -200,20 +201,40 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/jobs \
 
 ## Docker Compose 配置
 
-- `cs-server.toml` / `cs-agent.toml` 以只读方式挂载到 `/app`，是应用配置的唯一来源；环境变量
-  不再读取。镜像入口固定 `--config /app/<文件>.toml`，Compose 不设 `command:`，也不用启动参数
-  覆盖文件里的任何值；挂载路径必须是 `/app/cs-server.toml` / `/app/cs-agent.toml`。
-- 容器内需要写进 TOML 的值：`bind = "0.0.0.0:8080"`、`web_dir = "/app/web/dist"`、
-  `[workspaces] default = "/app/scripts"`；Agent 侧
-  `server_url = "http://crabscheduler-server:8080"`。数据目录默认值
-  `/data/crabscheduler-server` / `/data/crabscheduler-agent` 与 Compose 卷挂载一致，
-  无需再写 `data_dir`。示例中的相对路径在容器工作目录 `/app` 下解析。
-- Compose 的 `${VAR:-default}` 是宿主机侧插值，只读取 shell 和项目根 `.env`，不读取挂载的 TOML。
-- 不要把宿主机的配置导出成环境变量后再执行 compose：程序不会读取，只会让人误以为生效。
-- 宿主机端口用 `CS_HOST_PORT` 调整；容器内监听地址由 `cs-server.toml` 的 `bind` 决定。`env`
-  来自 `cs-server.toml`，默认 `production`；dev 模式本身已允许非回环监听，但仍只接受 IP 形式的 `Host`。
-- 镜像版本用 `CS_SERVER_TAG` / `CS_AGENT_TAG` 指定，默认 `latest`；它们与 `CS_HOST_PORT`
-  一样属于 Compose 插值，只能在 shell 或项目根 `.env` 设置，不读取挂载的 TOML。
+- **不挂任何配置文件**：两个容器都通过 `CS_*` 环境变量取值，`.env` + `docker compose` 就是全部
+  部署输入。`docker-compose.yml` 用 `${VAR:?}` 声明必填项（令牌、管理员密码、`CS_ENV`、
+  `CS_COOKIE_SECURE`、`CS_WORKSPACES`），缺了直接报错，不会带着默认令牌启动。
+- 变量清单与取值说明见项目根 `.env.example`，语义见上文「配置」小节。
+- `docker compose` 的 `${VAR:-default}` 是宿主机侧插值：只读 shell 和项目根 `.env`，再把结果
+  传成容器内的 `CS_*`。改 `.env` 后 `docker compose up -d` 会重建容器使新值生效。
+- 容器内需要固定的几个值由 Compose 直接写死：`CS_WEB_DIR=/app/web/dist`、
+  `CS_DATA_DIR=/data/crabscheduler-server`（对应 bind mount 路径）。工作空间用
+  `CS_WORKSPACES`（JSON 对象，路径必须在 `/app/scripts` 内）。
+- 唯一的非 `CS_*` 环境变量是 `HOME`：指向 `data/crabscheduler-server/home`（Agent 是
+  `data/crabscheduler-agent/home`），给 Git 找 `$HOME/.gitconfig` 用，不是应用配置。
+- **运行身份（Server）**：`user: "${CS_UID:-1000}:${CS_GID:-1000}"`，默认 `1000:1000`。Docker
+  自己拿不到调用者的 uid，所以要在项目根 `.env` 里把 `CS_UID` / `CS_GID` 填成 `id -u` / `id -g`，
+  并且**先用这个账号** `mkdir -p data/crabscheduler-server data/scripts` 再
+  `docker compose up -d --build`；这样 `./data`、`./data/scripts` 与容器是同一个身份，
+  **不需要 chown / chgrp / ACL**。目录若由 Docker 代建，属主是守护进程（root），容器写不进去。
+  为什么只有 Server 跟随宿主：它必须读写这两个宿主目录，跟着宿主身份走就无须改权限。
+- **运行身份（Agent）**：不设 `user:`，固定用镜像里的 `USER crabscheduler`（10001）。Agent 没有
+  任何宿主挂载 —— 配置来自环境变量，数据只写命名卷 `crabscheduler-agent-data`（属主由镜像预置
+  为 10001），所以它的身份不该跟着部署者走：部署者是 root 时它也不是 root，用户脚本永远以
+  10001 执行。
+- **目录要先建**：`mkdir -p data/crabscheduler-server data/scripts` 之后再
+  `up`。由 Docker 代建的目录属主是守护进程（root），与 `CS_UID` 不一致，容器会写不进去；
+  同理，用哪个账号建目录，`CS_UID` 就填哪个。
+- **Server 的数据与脚本目录是 bind mount**：`./data/crabscheduler-server`、`./data/scripts`
+  直接就是宿主机目录，备份即打包 `./data`。两者都在 `./data` 下，避免和源码目录混在一起。
+  脚本目录不能只读挂载 —— 服务端要在里面建目录、写脚本、跑 git。从旧的命名卷升级时先把数据
+  `cp -a` 进来（命令见 `docker-compose.yml` 注释）。
+- **脚本发布需要 Git 身份**：在 `data/crabscheduler-server/home/.gitconfig` 写
+  `[user] name / email`，否则发布时提示先配置 `user.name` 和 `user.email`。
+- 宿主机端口用 `CS_HOST_PORT` 调整；容器内监听地址由 `CS_BIND` 决定。`CS_ENV` 默认
+  `production`；dev 模式本身已允许非回环监听，但仍只接受 IP 形式的 `Host`。
+- 镜像版本用 `CS_SERVER_TAG` / `CS_AGENT_TAG` 指定，默认 `latest`；它们与 `CS_HOST_PORT` 一样
+  只用于 Compose 插值，与容器内的 `CS_*` 应用配置无关。
 
 ## Kubernetes（Helm）配置
 
@@ -221,12 +242,13 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/jobs \
   [`kubernetes.md`](kubernetes.md)。
 - 控制平面固定 1 副本（`Deployment` + `Recreate`）：SQLite 单写，调度循环与若干状态在进程内，
   多副本会重复触发任务；chart 对 `server.replicas > 1` 直接渲染失败。
-- 配置同样以 TOML 为唯一来源：chart 把 `cs-server.toml` / `cs-agent.toml` 渲染进同一个 Secret，
-  用 `subPath` 挂到 `/app/cs-server.toml` / `/app/cs-agent.toml`。进程不读环境变量，所以不需要
-  ConfigMap 或 env 覆盖；改 values 后 `checksum/config` 变化会滚动重启对应 Pod。
-- `agent_token` 与 `admin_password` 生成一次后同时写入两份 TOML 和 Secret 的 `agent-token` /
-  `admin-password` 键；`helm upgrade` 用 `lookup` 复用旧值，而 `helm template` 这类查不到集群的
-  渲染必须显式给值或改用 `config.existingSecret`，否则每次渲染都会换令牌。
+- 配置用 `CS_*` 环境变量：chart 把它们写进两个 Secret（`<release>-server-config` /
+  `<release>-agent-config`），容器用 `envFrom` 注入。`envFrom` 只引用键名，值不会出现在
+  `kubectl describe pod` 里。改 values 后 `checksum/config` 变化会滚动重启对应 Pod。
+- `agent_token` 与 `admin_password` 生成一次后同时写入两个 Secret 的 `CS_AGENT_TOKEN` /
+  `CS_ADMIN_PASSWORD`（以及供运维读取的 `agent-token` / `admin-password`）；`helm upgrade` 用
+  `lookup` 复用旧值，而 `helm template` 这类查不到集群的渲染必须显式给值或改用
+  `config.existingServerSecret` / `config.existingAgentSecret`，否则每次渲染都会换令牌。
 - 数据卷：服务端 `data_dir` 一块 PVC（数据库、`.workspaces/`、`.run-logs/`、`script-releases/`、
   `backups/`），每个工作空间一块脚本 PVC，Agent 每个副本一块缓存 PVC。chart 创建的卷默认带
   `helm.sh/resource-policy: keep`，卸载不会删数据。

@@ -67,12 +67,21 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 
-{{/* 配置 Secret：chart 自建，或用户提供的 existingSecret。 */}}
-{{- define "crabscheduler.configSecretName" -}}
-{{- if .Values.config.existingSecret -}}
-{{- .Values.config.existingSecret -}}
+{{/* 控制平面配置 Secret：chart 自建，或用户提供的 existingServerSecret。 */}}
+{{- define "crabscheduler.serverConfigSecretName" -}}
+{{- if .Values.config.existingServerSecret -}}
+{{- .Values.config.existingServerSecret -}}
 {{- else -}}
-{{- printf "%s-config" (include "crabscheduler.fullname" .) -}}
+{{- printf "%s-server-config" (include "crabscheduler.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* 执行节点配置 Secret：chart 自建，或用户提供的 existingAgentSecret。 */}}
+{{- define "crabscheduler.agentConfigSecretName" -}}
+{{- if .Values.config.existingAgentSecret -}}
+{{- .Values.config.existingAgentSecret -}}
+{{- else -}}
+{{- printf "%s-agent-config" (include "crabscheduler.fullname" .) -}}
 {{- end -}}
 {{- end -}}
 
@@ -130,10 +139,15 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- fail "server.workspaces 至少要有一个工作空间" -}}
 {{- end -}}
 {{- $paths := list -}}
+{{- $ids := list -}}
 {{- range .Values.server.workspaces -}}
 {{- if not .id -}}
 {{- fail "server.workspaces 的每一项都必须有 id" -}}
 {{- end -}}
+{{- if has .id $ids -}}
+{{- fail (printf "工作空间 id %q 重复：id 是 CS_WORKSPACES 的键，必须唯一" .id) -}}
+{{- end -}}
+{{- $ids = append $ids .id -}}
 {{- if not .mountPath -}}
 {{- fail (printf "工作空间 %q 缺少 mountPath（列表项是整体覆盖的，请把 mountPath 一起写上）" .id) -}}
 {{- end -}}

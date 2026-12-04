@@ -22,7 +22,7 @@ spec:
       labels:
         {{- include "crabscheduler.server.labels" . | nindent 8 }}
       annotations:
-        # 配置变更时滚动重启，让进程重新读取 TOML。
+        # 配置变更时滚动重启，让进程读到新的 CS_* 环境变量。
         checksum/config: {{ include (print $.Template.BasePath "/config-secret.yaml") . | sha256sum }}
         {{- with .Values.server.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -76,11 +76,15 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          # 配置全部来自 CS_* 环境变量；envFrom 只引用键名，值不会出现在 describe 输出里。
+          envFrom:
+            - secretRef:
+                name: {{ include "crabscheduler.serverConfigSecretName" . }}
+          {{- with .Values.server.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
-            - name: config
-              mountPath: /app/cs-server.toml
-              subPath: cs-server.toml
-              readOnly: true
             - name: data
               mountPath: {{ .Values.server.dataDir }}
             {{- range $index, $workspace := .Values.server.workspaces }}
@@ -88,13 +92,6 @@ spec:
               mountPath: {{ $workspace.mountPath }}
             {{- end }}
       volumes:
-        - name: config
-          secret:
-            secretName: {{ include "crabscheduler.configSecretName" . }}
-            defaultMode: 0440
-            items:
-              - key: cs-server.toml
-                path: cs-server.toml
         {{- if .Values.server.persistence.enabled }}
         - name: data
           persistentVolumeClaim:

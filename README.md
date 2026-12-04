@@ -54,26 +54,21 @@ flowchart LR
 
 ### Docker Compose
 
-需要 Docker 与 Docker Compose v2。先准备配置：
+需要 Docker 与 Docker Compose v2。部署参数全部走环境变量，不挂任何配置文件：
 
 ```bash
-cp cs-server.toml.example cs-server.toml
-cp cs-agent.toml.example cs-agent.toml
-```
-
-在 `cs-server.toml` 中填写 `admin_username` 和 `admin_password`，并在两个文件中填写
-**相同的随机** `agent_token`（建议用 `openssl rand -hex 32` 生成）。两个 TOML 是应用配置的
-唯一来源；镜像入口已固定 `--config /app/cs-server.toml` / `--config /app/cs-agent.toml`，
-Compose 不再传 `command`，也不设置环境变量覆盖。
-容器内请把 `cs-server.toml` 的 `bind` 保持为 `0.0.0.0:8080`，并把 `cs-agent.toml` 的
-`server_url` 设为 `http://crabscheduler-server:8080`；数据目录默认值
-`/data/crabscheduler-server` / `/data/crabscheduler-agent` 与 Compose 卷挂载一致，无需改动。
-相对路径以容器工作目录 `/app` 为准。然后运行：
-
-```bash
+cp .env.example .env
+# 填 CS_AGENT_TOKEN（openssl rand -hex 32）与 CS_ADMIN_PASSWORD；
+# 把 CS_UID / CS_GID 改成 `id -u` / `id -g` 的输出；按需调 CS_ENV / CS_COOKIE_SECURE
+mkdir -p data/crabscheduler-server data/scripts
 docker compose up -d --build
-docker compose ps
 ```
+
+停止用 `docker compose down`，跟踪日志用 `docker compose logs -f`。
+
+`CS_AGENT_TOKEN` 要填一个**随机**令牌（`openssl rand -hex 32`），服务端和 Agent 共用同一个值。
+`CS_ENV=production` 要求 `CS_COOKIE_SECURE=true` 且控制台经 HTTPS 反向代理；本机明文 HTTP
+调试可改成 `dev` + `false`。
 
 打开 <http://127.0.0.1:8080>。若本机 8080 已被占用：
 
@@ -91,8 +86,9 @@ CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 ### Kubernetes（Helm）
 
 Chart 在 [`deploy/helm/crabscheduler`](deploy/helm/crabscheduler)：控制平面是固定单副本的
-Deployment，执行节点是 StatefulSet（Pod 名稳定，重建后不会变成新节点）。配置仍以 TOML 为
-唯一来源，由 chart 渲染进 Secret 后挂载：
+Deployment，执行节点是 StatefulSet（Pod 名稳定，重建后不会变成新节点）。配置同样只有 `CS_*`
+环境变量一条路：chart 把它们写进两个 Secret，容器用 `envFrom` 注入（只引用键名，值不会出现在
+`kubectl describe pod` 里）：
 
 ```bash
 helm upgrade --install crabscheduler deploy/helm/crabscheduler \
@@ -110,17 +106,21 @@ helm upgrade --install crabscheduler deploy/helm/crabscheduler \
 
 ### 独立二进制包
 
-每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件，以及前端静态文件和配置示例。解压后：
+每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件、前端静态文件，以及说明全部键的 `.env.example`。解压后按环境变量启动：
 
 ```bash
-cp cs-server.toml.example cs-server.toml
-cp cs-agent.toml.example cs-agent.toml
-# 配置管理员账号，并在两个文件中设置相同的 agent_token
-./crabscheduler-server   # 终端 1：控制平面
-./crabscheduler-agent    # 终端 2：执行节点
+export CS_AGENT_TOKEN=$(openssl rand -hex 32)   # 两个进程共用的随机令牌
+export CS_ADMIN_USERNAME=admin
+export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
+export CS_DATA_DIR="$PWD/data"
+export CS_WORKSPACES='{"default":"scripts"}'
+
+./crabscheduler-server            # 终端 1：控制平面，监听 127.0.0.1:8080
+export CS_SERVER_URL=http://127.0.0.1:8080
+./crabscheduler-agent             # 终端 2：执行节点
 ```
 
-两个程序分别启动控制平面和执行节点，Windows 使用对应的 `.exe` 文件。Server 和 Agent 会从当前工作目录读取各自的 `cs-server.toml` / `cs-agent.toml`。
+两个程序分别启动控制平面和执行节点，Windows 使用对应的 `.exe` 文件并用 `set` 设置变量。配置只从环境变量和命令行参数读取，**没有配置文件**：`CS_AGENT_TOKEN`、`CS_DATA_DIR`、`CS_WORKSPACES` 这类按主机变化的值务必显式给出，否则会落到镜像内那套容器路径默认值。
 
 Server 与 Agent 需要同时升级：协议版本过旧的 Agent 会被服务端拒绝上报（控制台在「Agent 版本」处标出「版本过旧」），而不是静默失联。
 
@@ -129,21 +129,18 @@ Server 与 Agent 需要同时升级：协议版本过旧的 Agent 会被服务�
 环境要求：Rust stable、Node.js ≥ 20。
 
 ```bash
-# 1. 准备配置
-cp cs-server.toml.example cs-server.toml
-cp cs-agent.toml.example cs-agent.toml
+make run      # 终端 1：控制平面，dev 模式（免登录）+ 固定开发令牌
+make agent    # 终端 2：执行节点，使用同一个开发令牌
 
-# 2. 启动控制平面（终端 1）
-cargo run -p cs-server
-
-# 3. 启动一个执行节点（终端 2）
-cargo run -p cs-agent
-
-# 4. 启动前端开发服务器（终端 3）
+# 终端 3：前端开发服务器
 cd web && npm install && npm run dev
 ```
 
-打开 <http://localhost:5173>，用配置的管理员账号登录，再创建一个间隔任务试试。
+`make run` / `make agent` 会带上 `CS_ENV=dev`、`CS_COOKIE_SECURE=false`、同一个开发令牌
+`dev-local-token-0123456789abcdef`，并把数据放在 `data/local-server` / `data/local-agent`，
+不需要任何配置文件；想换值就导出同名变量再执行，比如 `CS_LOG=debug make run`、`CS_BIND=0.0.0.0:8080 make run`。
+
+打开 <http://localhost:5173>（dev 模式已免登录），再创建一个间隔任务试试。
 生产模式下前端由服务端托管：
 
 ```bash
@@ -156,68 +153,55 @@ Vue Router 的 history 模式可直接工作。
 
 ## 配置
 
-`cs-server` 读取工作目录下的 `cs-server.toml`，`cs-agent` 读取 `cs-agent.toml`（模板为
-`*.toml.example`，复制后去掉后缀即可）。也可用 `--config <路径>` 指定其他文件。取值优先级为
-**命令行参数 > TOML 文件 > 内置默认值**。
+配置只有两个来源，优先级 **命令行参数 > `CS_*` 环境变量 > 内置默认值**。没有配置文件：
+Docker Compose、Helm、独立二进制和本机开发都用同一套环境变量，`.env.example` 是完整的键清单。
 
-```toml
-# cs-server.toml
-bind = "127.0.0.1:8080"
-agent_token = "与 cs-agent.toml 相同的随机令牌"
-admin_username = "admin"
-admin_password = "至少 12 字节的随机密码"
-log = "info"
-
-[workspaces]            # 必须放在文件末尾，其后的键都属于这张表
-default = "scripts"
+```bash
+export CS_AGENT_TOKEN=$(openssl rand -hex 32)
+export CS_ADMIN_USERNAME=admin
+export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
+export CS_DATA_DIR=/var/lib/crabscheduler-server
+export CS_WORKSPACES='{"default":"/srv/scripts"}'
 ```
 
-```toml
-# cs-agent.toml
-server_url = "http://127.0.0.1:8080"
-token = "与 cs-server.toml 相同的随机令牌"
-capacity = 8
-labels = ["env=dev", "zone=local"]
-allow_plaintext_release_hosts = ["crabscheduler-server"]
-log = "info"
-```
+**Server**
 
-**`cs-server.toml`**
+| 环境变量            | 默认值                       | 说明                                                       |
+| ------------------- | ---------------------------- | ---------------------------------------------------------- |
+| `CS_BIND`           | `127.0.0.1:8080`             | HTTP 监听地址                                              |
+| `CS_AGENT_TOKEN`    | —                            | 必填；与 Agent 的 `CS_AGENT_TOKEN` 相同的随机令牌           |
+| `CS_ADMIN_USERNAME` | —                            | 内置管理员用户名                                           |
+| `CS_ADMIN_PASSWORD` | —                            | 内置管理员密码，`CS_ENV=production` 时必填                 |
+| `CS_COOKIE_SECURE`  | `false`                      | production 必须为 `true`，否则拒绝启动；dev 可保持 `false` |
+| `CS_ENV`            | `production`                 | 运行环境，取 `production` 或 `dev`；`dev` 免登录           |
+| `CS_LOG`            | `info`                       | tracing 过滤规则；`RUST_LOG` 不生效                        |
+| `CS_WEB_DIR`        | `web/dist`                   | 前端构建产物目录                                           |
+| `CS_WORKSPACES`     | `{"default":"scripts"}`      | 工作空间 ID → 脚本目录，JSON 对象                          |
+| `CS_DATA_DIR`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                           |
+| `CS_BACKUP_DIR`     | `CS_DATA_DIR` 下的 `backups` | YAML 配置备份目录；默认跟随 `CS_DATA_DIR`                  |
 
-| TOML 键          | 默认值                       | 说明                                                       |
-| ---------------- | ---------------------------- | ---------------------------------------------------------- |
-| `bind`           | `127.0.0.1:8080`             | HTTP 监听地址                                              |
-| `agent_token`    | —                            | 必填；与 `cs-agent.toml` 的 `token` 相同的随机令牌         |
-| `admin_username` | —                            | 内置管理员用户名                                           |
-| `admin_password` | —                            | 内置管理员密码，`env = "production"` 时必填                |
-| `cookie_secure`  | `false`                      | production 必须为 `true`，否则拒绝启动；dev 可保持 `false` |
-| `env`            | `production`                 | 运行环境，取 `production` 或 `dev`；`dev` 免登录           |
-| `log`            | `info`                       | tracing 过滤规则；`RUST_LOG` 不再生效                      |
-| `web_dir`        | `web/dist`                   | 前端构建产物目录                                           |
-| `[workspaces]`   | `default = "scripts"`        | 工作空间 ID → 脚本目录；`--workspaces` 传 JSON 对象        |
-| `data_dir`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                           |
-| `backup_dir`     | `data_dir` 下的 `backups`    | YAML 配置备份目录；默认跟随 `data_dir`，可用该键单独指定   |
+**Agent**
 
-**`cs-agent.toml`**
+| 环境变量                                | 默认值                      | 说明                                                        |
+| --------------------------------------- | --------------------------- | ----------------------------------------------------------- |
+| `CS_SERVER_URL`                         | `http://127.0.0.1:8080`     | 控制平面地址                                                |
+| `CS_AGENT_TOKEN`                        | `dev-agent-token-change-me` | 务必改为与服务端相同的随机令牌                              |
+| `CS_DATA_DIR`                           | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此                        |
+| `CS_AGENT_NAME`                         | 主机名                      | 节点名称，也是节点身份（同名即同一节点）                    |
+| `CS_AGENT_CAPACITY`                     | `8`                         | 启动并发容量（1–256）                                       |
+| `CS_LOG`                                | `info`                      | tracing 过滤规则；`RUST_LOG` 不生效                         |
+| `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机      |
+| `CS_AGENT_LABELS`                       | `["env=dev","zone=local"]`  | 任务匹配标签，JSON 数组                                     |
 
-| TOML 键                         | 默认值                      | 说明                                                        |
-| ------------------------------- | --------------------------- | ----------------------------------------------------------- |
-| `server_url`                    | `http://127.0.0.1:8080`     | 控制平面地址                                                |
-| `token`                         | `dev-agent-token-change-me` | 务必改为与 `cs-server.toml` 的 `agent_token` 相同的随机令牌 |
-| `data_dir`                      | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此                        |
-| `name`                          | 主机名                      | 节点名称，也是节点身份（同名即同一节点）                    |
-| `capacity`                      | `8`                         | 启动并发容量（1–256）                                       |
-| `log`                           | `info`                      | tracing 过滤规则；`RUST_LOG` 不再生效                       |
-| `allow_plaintext_release_hosts` | `["crabscheduler-server"]`  | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机      |
-| `labels`                        | `["env=dev","zone=local"]`  | 任务匹配标签                                                |
-
-请用 `openssl rand -hex 32` 分别生成管理员密码与Agent 令牌。
+请用 `openssl rand -hex 32` 分别生成管理员密码与 Agent 令牌。键名写错会被忽略而不是报错，以
+`.env.example` 为准；每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、
+`--workspaces` 等，见 `--help`）。
 
 ## 功能说明
 
-- **控制台账号**：内置管理员来自配置文件；管理员可创建普通用户，授予只读/读写权限及空间、
+- **控制台账号**：内置管理员来自 `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD`；管理员可创建普通用户，授予只读/读写权限及空间、
   节点、标签授权。空间与节点授权用于筛选可见数据，不构成 Agent 执行沙箱。
-- **多工作空间**：`[workspaces]` 配置多个「ID → 目录」，任务、脚本、运行记录按空间隔离；
+- **多工作空间**：`CS_WORKSPACES` 配置多个「ID → 目录」，任务、脚本、运行记录按空间隔离；
   Agent 只注册一个全局节点身份并自动发现所有空间。
 - **脚本管理**：可新建、编辑和删除脚本、目录；删除目录会连同其中的脚本与子目录一起移除，
   删除前显示数量并二次确认，只有具备写权限的用户可以删除。

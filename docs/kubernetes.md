@@ -8,11 +8,12 @@ Chart 位于 [`deploy/helm/crabscheduler`](../deploy/helm/crabscheduler)，把�
 | `Deployment/<release>-server` | 控制平面，**固定 1 副本**，`Recreate` 更新策略 |
 | `Service/<release>-server` | 控制台与 Agent 通信入口（默认 `ClusterIP:8080`） |
 | `StatefulSet/<release>-agent` | 执行节点，Pod 名稳定，每副本一块数据卷 |
-| `Secret/<release>-config` | 存放 `cs-server.toml`、`cs-agent.toml` 与两份凭据 |
+| `Secret/<release>-server-config` | 控制平面的 `CS_*` 配置（含令牌与管理员密码） |
+| `Secret/<release>-agent-config` | 执行节点的 `CS_*` 配置（含同一令牌） |
 | `PersistentVolumeClaim` | 服务端数据 / 脚本目录 / Agent 缓存 |
 
-应用配置仍然只有 TOML 一份来源：两个进程都不读环境变量，所以 chart 把 TOML 渲染进 Secret，
-再用 `subPath` 挂到 `/app/cs-server.toml` 与 `/app/cs-agent.toml`。
+应用配置用 `CS_*` 环境变量：chart 把它们写进上面两个 Secret，容器用 `envFrom` 注入。`envFrom`
+只引用键名、不展开值，所以 `kubectl describe pod` 看不到令牌与密码。
 
 ## 前置条件
 
@@ -54,23 +55,24 @@ kubectl -n crabscheduler port-forward svc/crabscheduler-server 8080:8080
 `helm install` 结束时的 NOTES 会给出管理员密码与 Agent 令牌的读取命令：
 
 ```bash
-kubectl -n crabscheduler get secret crabscheduler-config \
+kubectl -n crabscheduler get secret crabscheduler-server-config \
   -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
 ## 配置与凭据
 
-- 所有可调项都在 `values.yaml`：`server.*` 写入 `cs-server.toml`，`agent.*` 写入
-  `cs-agent.toml`。改动后 `helm upgrade` 会因 `checksum/config` 变更自动滚动对应 Pod。
+- 所有可调项都在 `values.yaml`：`server.*` 映射成控制平面的 `CS_*`，`agent.*` 映射成执行节点的
+  `CS_*`，键名与 `.env.example` 一致。改动后 `helm upgrade` 会因 `checksum/config` 变更自动滚动
+  对应 Pod。
 - `auth.agentToken` 与 `auth.adminPassword` 留空时随机生成，升级时通过 `lookup` 复用
   已有 Secret 中的值，不会让在线节点失联。
 - **GitOps / `helm template` 场景**：渲染时无法 `lookup` 集群内资源，随机值每次都会变。
-  这类部署必须显式设置 `auth.agentToken`（并放进 Secret 管理的 values 里），或使用下面的
-  `config.existingSecret`。
-- `config.existingSecret` 指向你自己的 Secret，需含有 `cs-server.toml` 与
-  `cs-agent.toml` 两个键；此时 chart 不生成配置，也不会因配置变更自动滚动 Pod。
-- `server.extraConfig` / `agent.extraConfig` 可追加原始 TOML 片段。两个文件都用
-  `deny_unknown_fields` 解析，拼错键名会启动失败——这是有意为之，避免配置静默失效。
+  这类部署必须显式设置 `auth.agentToken` 与 `auth.adminPassword`（并放进 Secret 管理的
+  values 里），或使用下面的 `config.existingServerSecret` / `config.existingAgentSecret`。
+- `config.existingServerSecret` / `config.existingAgentSecret` 指向你自己的 Secret，键名须是
+  `CS_*`（见 `.env.example`）；此时 chart 不生成对应 Secret，也不会因配置变更自动滚动 Pod。
+- `server.extraEnv` / `agent.extraEnv` 可追加环境变量，用于 chart 未覆盖的键，格式与容器 `env`
+  列表相同。注意键名拼错**不会**报错，只会表现为该值没生效。
 
 ## 存储
 
@@ -172,8 +174,9 @@ kubectl -n crabscheduler delete pvc -l app.kubernetes.io/instance=crabscheduler
 
 - **不能扩服务端副本**：SQLite 单写、调度循环与部分状态在进程内，多副本会重复触发任务。
   chart 对 `server.replicas > 1` 直接渲染失败。需要更高可用性请依赖 PVC 快照与快速重建。
-- **Pod 起不来且日志报 TOML 错误**：多半是 `extraConfig` 写错键名，或 `adminPassword`
-  短于 12 字节；`kubectl logs deploy/crabscheduler-server` 会给出具体键位。
+- **Pod 起不来**：`CS_ENV=production` 但 `CS_COOKIE_SECURE` 不是 `true`、`adminPassword` 短于
+  12 字节、`CS_AGENT_CAPACITY` 不是数字，都会在启动时报错；`kubectl logs` 会给出具体变量名。
+  键名拼错时不会报错，只会表现为值没生效，核对 `.env.example`。
 - **登录后立刻掉线 / 无法登录**：`cookieSecure = true` 却用明文 HTTP 访问。改用 HTTPS，
   或临时 `--set server.env=dev`。
 - **Agent 在控制台显示「未启用版本同步」**：`serverUrl` 是明文 HTTP 且主机不在

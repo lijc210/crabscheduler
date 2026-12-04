@@ -60,20 +60,22 @@ for work, execute it locally and report results. See
 
 ### Docker Compose
 
-Requires Docker and Docker Compose v2. Prepare the configuration first:
+Requires Docker and Docker Compose v2. Everything is configured through environment variables;
+no config file is mounted:
 
 ```bash
-cp cs-server.toml.example cs-server.toml
-cp cs-agent.toml.example cs-agent.toml
-```
-
-Set `admin_username` and `admin_password` in `cs-server.toml`, and put the **same random**
-`agent_token` in both files (generate the secret with `openssl rand -hex 32`). Then run:
-
-```bash
+cp .env.example .env
+# fill CS_AGENT_TOKEN (openssl rand -hex 32) and CS_ADMIN_PASSWORD;
+# set CS_UID / CS_GID to `id -u` / `id -g`; adjust CS_ENV / CS_COOKIE_SECURE as needed
+mkdir -p data/crabscheduler-server data/scripts
 docker compose up -d --build
-docker compose ps
 ```
+
+Stop with `docker compose down`, follow logs with `docker compose logs -f`.
+
+`CS_AGENT_TOKEN` must be a **random** secret (`openssl rand -hex 32`) shared by the server and the
+agent. `CS_ENV=production` requires `CS_COOKIE_SECURE=true` and an HTTPS reverse proxy in front of
+the console; for local plain-HTTP debugging use `dev` + `false`.
 
 Open <http://127.0.0.1:8080>. If port 8080 is taken:
 
@@ -92,8 +94,9 @@ CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
 
 The chart lives in [`deploy/helm/crabscheduler`](deploy/helm/crabscheduler): the control plane
 runs as a single-replica Deployment and executors as a StatefulSet (stable pod names, so a
-restart never registers a new node). The TOML files stay the only source of configuration —
-the chart renders them into a Secret and mounts them:
+restart never registers a new node). Configuration is `CS_*` environment variables only: the chart
+writes them into two Secrets and injects them with `envFrom` (key names only, so values never show
+up in `kubectl describe pod`):
 
 ```bash
 helm upgrade --install crabscheduler deploy/helm/crabscheduler \
@@ -114,19 +117,26 @@ troubleshooting are covered in [`docs/kubernetes.md`](docs/kubernetes.md).
 
 Each GitHub Release includes packages for macOS (Intel / Apple silicon), Linux (x86_64 / ARM64), and
 Windows (x86_64). Packages contain the `crabscheduler-server` and `crabscheduler-agent` executables,
-web assets, and example configuration files. After extracting a package:
+web assets, and a `.env.example` listing every key. After extracting a package, configure with
+environment variables:
 
 ```bash
-cp cs-server.toml.example cs-server.toml
-cp cs-agent.toml.example cs-agent.toml
-# Configure the admin account and set the same agent_token in both files
-./crabscheduler-server   # terminal 1: control plane
-./crabscheduler-agent    # terminal 2: execution agent
+export CS_AGENT_TOKEN=$(openssl rand -hex 32)   # shared by both processes
+export CS_ADMIN_USERNAME=admin
+export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
+export CS_DATA_DIR="$PWD/data"
+export CS_WORKSPACES='{"default":"scripts"}'
+
+./crabscheduler-server            # terminal 1: control plane on 127.0.0.1:8080
+export CS_SERVER_URL=http://127.0.0.1:8080
+./crabscheduler-agent             # terminal 2: execution agent
 ```
 
 The two programs start the control plane and the execution agent separately. On Windows, use the
-corresponding `.exe` files. The server and agent load `cs-server.toml` and `cs-agent.toml` from the
-current working directory.
+corresponding `.exe` files and `set` for the variables. Configuration comes from environment
+variables and flags only — there is no config file, so host-specific values such as
+`CS_AGENT_TOKEN`, `CS_DATA_DIR` and `CS_WORKSPACES` must be set explicitly instead of falling back to
+the container-path defaults.
 
 Server and agent must be upgraded together: an agent with an outdated protocol is rejected by the
 server (the console flags it next to the agent version) instead of silently going quiet.
@@ -136,22 +146,19 @@ server (the console flags it next to the agent version) instead of silently goin
 Requires Rust stable and Node.js ≥ 20.
 
 ```bash
-# 1. Prepare configuration
-cp cs-server.toml.example cs-server.toml
-cp cs-agent.toml.example cs-agent.toml
+make run      # terminal 1: control plane in dev mode (no login) with a fixed dev token
+make agent    # terminal 2: executor using the same dev token
 
-# 2. Start the control plane (terminal 1)
-cargo run -p cs-server
-
-# 3. Start an executor (terminal 2)
-cargo run -p cs-agent
-
-# 4. Start the frontend dev server (terminal 3)
+# terminal 3: frontend dev server
 cd web && npm install && npm run dev
 ```
 
-Open <http://localhost:5173>, sign in with the configured admin account, and create an interval job
-to try it out. In production the server serves the built frontend:
+`make run` / `make agent` set `CS_ENV=dev`, `CS_COOKIE_SECURE=false`, the same dev token
+`dev-local-token-0123456789abcdef`, and keep data in `data/local-server` / `data/local-agent`, so no
+config file is needed. Export a variable to override one, e.g. `CS_LOG=debug make run` or
+`CS_BIND=0.0.0.0:8080 make run`.
+
+Open <http://localhost:5173> (dev mode needs no login) and create an interval job to try it out. In production the server serves the built frontend:
 
 ```bash
 make web-build
@@ -163,70 +170,58 @@ paths, so Vue Router history mode works as-is.
 
 ## Configuration
 
-`cs-server` reads `cs-server.toml` from the working directory and `cs-agent` reads `cs-agent.toml`
-(the templates are `*.toml.example`; copy one and drop the suffix). Use `--config <path>` to point at
-another file. Precedence is **command-line flags, then the TOML file, then built-in defaults**.
+Configuration has two sources; precedence is **command-line flags, then `CS_*` environment
+variables, then built-in defaults**. There is no config file: Docker Compose, Helm, the standalone
+binaries and local development all use the same variables, and `.env.example` lists every key.
 
-```toml
-# cs-server.toml
-bind = "127.0.0.1:8080"
-agent_token = "same random token as cs-agent.toml"
-admin_username = "admin"
-admin_password = "random password, at least 12 bytes"
-log = "info"
-
-[workspaces]            # keep last: every key after a table header belongs to it
-default = "scripts"
+```bash
+export CS_AGENT_TOKEN=$(openssl rand -hex 32)
+export CS_ADMIN_USERNAME=admin
+export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
+export CS_DATA_DIR=/var/lib/crabscheduler-server
+export CS_WORKSPACES='{"default":"/srv/scripts"}'
 ```
 
-```toml
-# cs-agent.toml
-server_url = "http://127.0.0.1:8080"
-token = "same random token as cs-server.toml"
-capacity = 8
-labels = ["env=dev", "zone=local"]
-allow_plaintext_release_hosts = ["crabscheduler-server"]
-log = "info"
-```
+**Server**
 
-**`cs-server.toml`**
+| Env                 | Default                       | Description                                                |
+| ------------------- | ----------------------------- | ---------------------------------------------------------- |
+| `CS_BIND`           | `127.0.0.1:8080`              | HTTP listen address                                        |
+| `CS_AGENT_TOKEN`    | —                             | Required; random token shared with the agent               |
+| `CS_ADMIN_USERNAME` | —                             | Built-in admin user name                                   |
+| `CS_ADMIN_PASSWORD` | —                             | Built-in admin password; required when `CS_ENV=production` |
+| `CS_COOKIE_SECURE`  | `false`                       | Must be `true` in production or startup is refused         |
+| `CS_ENV`            | `production`                  | `production` or `dev`; `dev` disables console login        |
+| `CS_LOG`            | `info`                        | tracing filter; `RUST_LOG` has no effect                   |
+| `CS_WEB_DIR`        | `web/dist`                    | Built frontend assets                                      |
+| `CS_WORKSPACES`     | `{"default":"scripts"}`       | Workspace ID → script directory, JSON object               |
+| `CS_DATA_DIR`       | `/data/crabscheduler-server`  | Data root: database, published files, backups              |
+| `CS_BACKUP_DIR`     | `backups` under `CS_DATA_DIR` | YAML configuration backup directory; follows `CS_DATA_DIR` |
 
-| TOML key         | Default                      | Description                                                        |
-| ---------------- | ---------------------------- | ------------------------------------------------------------------ |
-| `bind`           | `127.0.0.1:8080`             | HTTP listen address                                                |
-| `agent_token`    | —                            | Required; random token matching `token` in `cs-agent.toml`         |
-| `admin_username` | —                            | Built-in admin user name                                           |
-| `admin_password` | —                            | Built-in admin password; required when `env = "production"`        |
-| `cookie_secure`  | `false`                      | Must be `true` in production or startup is refused                 |
-| `env`            | `production`                 | Runtime environment: `production` or `dev`; `dev` disables login   |
-| `log`            | `info`                       | tracing filter; `RUST_LOG` has no effect                           |
-| `web_dir`        | `web/dist`                   | Built frontend assets                                              |
-| `[workspaces]`   | `default = "scripts"`        | Workspace ID → script directory; `--workspaces` takes JSON         |
-| `data_dir`       | `/data/crabscheduler-server` | Data root: database, published files, backups                      |
-| `backup_dir`     | `backups` under `data_dir`   | YAML configuration backup directory; follows `data_dir` unless set |
+**Agent**
 
-**`cs-agent.toml`**
-
-| TOML key                        | Default                     | Description                                                              |
-| ------------------------------- | --------------------------- | ------------------------------------------------------------------------ |
-| `server_url`                    | `http://127.0.0.1:8080`     | Control plane URL                                                        |
-| `token`                         | `dev-agent-token-change-me` | Replace with the same random token as `agent_token` in `cs-server.toml`  |
-| `data_dir`                      | `/data/crabscheduler-agent` | Agent data root; script release cache lives here                         |
-| `name`                          | hostname                    | Agent name, and its identity: the same name is the same node             |
-| `capacity`                      | `8`                         | Startup concurrency capacity (1–256)                                     |
-| `log`                           | `info`                      | tracing filter; `RUST_LOG` has no effect                                 |
-| `allow_plaintext_release_hosts` | `["crabscheduler-server"]`  | Hosts allowed to serve release sync over plain HTTP; `*` trusts any host |
-| `labels`                        | `["env=dev","zone=local"]`  | Task matching labels                                                     |
+| Env                                      | Default                     | Description                                                              |
+| ---------------------------------------- | --------------------------- | ------------------------------------------------------------------------ |
+| `CS_SERVER_URL`                          | `http://127.0.0.1:8080`     | Control plane URL                                                        |
+| `CS_AGENT_TOKEN`                         | `dev-agent-token-change-me` | Replace with the same random token as the server                         |
+| `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent data root; script release cache lives here                         |
+| `CS_AGENT_NAME`                          | hostname                    | Agent name, and its identity: the same name is the same node             |
+| `CS_AGENT_CAPACITY`                      | `8`                         | Startup concurrency capacity (1–256)                                     |
+| `CS_LOG`                                 | `info`                      | tracing filter; `RUST_LOG` has no effect                                 |
+| `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | Hosts allowed to serve release sync over plain HTTP; `*` trusts any host |
+| `CS_AGENT_LABELS`                        | `["env=dev","zone=local"]`  | Task matching labels, JSON array                                         |
 
 Generate independent secrets for the admin password and the agent token with
-`openssl rand -hex 32`.
+`openssl rand -hex 32`. A misspelled key is silently ignored rather than rejected, so use
+`.env.example` as the reference; every key also has a matching flag (`--bind`, `--agent-token`,
+`--workspaces`, … — see `--help`).
 
 ## Features in detail
 
-- **Console accounts**: the built-in administrator comes from the configuration file. Admins can
+- **Console accounts**: the built-in administrator comes from `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD`. Admins can
   create users and grant read-only or read-write access plus workspace, agent and label scopes.
   Workspace and agent scoping filters visibility; it is not an execution sandbox.
-- **Multiple workspaces**: the `[workspaces]` table maps IDs to directories. Jobs, scripts and runs are isolated
+- **Multiple workspaces**: `CS_WORKSPACES` maps IDs to directories. Jobs, scripts and runs are isolated
   per workspace; an agent registers one global node identity and discovers every workspace.
 - **Script management**: create, edit and delete scripts and directories. Deleting a directory also
   removes its scripts and subdirectories; the confirmation shows the counts first. Only users with

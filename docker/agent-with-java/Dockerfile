@@ -17,4 +17,4 @@ WORKDIR /app
 
 VOLUME ["/data/crabscheduler-agent"]
 USER crabscheduler
-ENTRYPOINT ["crabscheduler-agent", "--config", "/app/cs-agent.toml"]
+ENTRYPOINT ["crabscheduler-agent"]

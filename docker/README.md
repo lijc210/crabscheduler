@@ -14,9 +14,14 @@ Java / Python 的脚本任务。镜像本身不编译 Rust：`crabscheduler-agen
 | `agent-with-java/`   | `eclipse-temurin:11-jdk-noble` | JDK 11             | 运行或编译 Java，含发布 JAR |
 | `agent-with-python/` | `python:3.12-slim-trixie`      | Python 3.12 + `uv` | 运行 Python 任务            |
 
-两个镜像都以 `/data/crabscheduler-agent` 作为 Agent 数据目录（内置默认即此值，无需
-在 `cs-agent.toml` 中额外设置），并声明了对应的卷；运行时用户为 `crabscheduler`
-（uid/gid 10001），入口统一为 `crabscheduler-agent`。
+两个镜像都以 `/data/crabscheduler-agent` 作为 Agent 数据目录（内置默认即此值，无需设置
+`CS_DATA_DIR`），并声明了对应的卷；运行时用户为 `crabscheduler`（uid/gid 10001），入口统一为
+`crabscheduler-agent`。
+
+官方 Agent 镜像的入口是 `tini -- crabscheduler-agent`，`tini` 以 PID 1 的身份
+回收任务脚本派生的孤儿进程（脚本常把辅助进程放到后台，父进程退出后它们会挂到 PID 1，
+没人 `wait` 就会一直留在僵尸状态）。这两个镜像只复制了二进制、没有带 `tini`，所以运行时
+请加 `--init`，让 Docker 在 PID 1 位置放一个 init 进程。
 
 ## 构建
 
@@ -94,25 +99,38 @@ docker buildx build \
 ## 运行
 
 镜像只是换了个语言环境，Agent 的注册、心跳、领取任务逻辑与官方镜像完全一致：需要一个可达的
-Server，以及与 Server 相同的 `token`（写在挂载的 `cs-agent.toml` 中）。
+Server，以及与 Server 相同的令牌（`CS_AGENT_TOKEN`）。配置全部通过环境变量传入，不需要挂配置文件。
 
 ```bash
 docker run -d --name crabscheduler-agent-python \
-  -v "$PWD/cs-agent.toml:/app/cs-agent.toml:ro" \
+  --init \
+  --stop-timeout 45 \
+  -e CS_SERVER_URL=http://crabscheduler-server:8080 \
+  -e CS_AGENT_TOKEN=<与 Server 相同的随机令牌> \
+  -e CS_AGENT_NAME=crabscheduler-agent \
+  -e CS_AGENT_CAPACITY=8 \
   -v crabscheduler-agent-data:/data/crabscheduler-agent \
   crabscheduler-agent-python:latest
 ```
 
-镜像入口已固定 `--config /app/cs-agent.toml`，挂载的文件必须放在该路径，不要在镜像名后重复
-传 `--config`。`cs-agent.toml` 提供令牌、节点名、并发容量、标签、`server_url` 和 `data_dir`；
-容器内请把 `server_url` 改成可达的 Server 地址（`data_dir` 默认值即挂载点
-`/data/crabscheduler-agent`，无需额外设置）。程序不读取
-`CS_*`、`ENV` 或 `RUST_LOG` 等环境变量，所以 `-e` 不会覆盖 TOML；完整配置项见根目录
-`cs-agent.toml.example`。
+`--init` 补上 `tini` 的角色（见上文）；`--stop-timeout 45` 对应 Agent 收到 SIGTERM 后最多
+排空 30 秒的执行中任务 —— 默认的 10 秒会提前 `SIGKILL`，正在跑的任务结果就丢了。
+
+配置走 `CS_*` 环境变量（`CS_SERVER_URL`、`CS_AGENT_TOKEN`、`CS_AGENT_NAME`、`CS_AGENT_CAPACITY`、
+`CS_AGENT_LABELS`、`CS_LOG`、`CS_DATA_DIR`），完整清单见根目录 `.env.example` 与 README 的配置表。
+镜像不读任何配置文件；`RUST_LOG` 不生效，日志级别只看 `CS_LOG`。
+
+直接 `docker run` 这个镜像时以 `crabscheduler`（uid/gid 10001）运行（`docker compose` 里只有 Server
+会用 `user:` 覆盖成宿主 uid，Agent 保持 10001）。因为不挂配置文件，Agent 对宿主只有一条要求：
+**数据目录可写**。用命名卷时属主由镜像预置为 10001，无需处理；改成 bind mount 宿主目录时：
+
+```bash
+sudo mkdir -p agent-data && sudo chown -R 10001:10001 agent-data
+```
 
 运行后可在控制台「执行节点」看到新节点。需要注意，脚本版本同步只允许 HTTPS 或回环地址的明文
 HTTP；如果 Agent 通过容器网络以明文 HTTP 连接 Server，已发布版本不会同步，需要在 Server 前
-配置 TLS 反向代理，并把主机加入 `cs-agent.toml` 的 `allow_plaintext_release_hosts`。
+配置 TLS 反向代理，并把主机加入 `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS`。
 
 ## 相关文件
 

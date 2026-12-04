@@ -18,5 +18,3 @@
 !.python-version
 **/.env
 **/.env.*
-**/cs-server.toml
-**/cs-agent.toml

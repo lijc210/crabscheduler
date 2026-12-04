@@ -1,6 +1,6 @@
 SHELL := /bin/sh
 
-.PHONY: help build check test clippy fmt run agent web-install web-dev web-build helm-lint dev clean
+.PHONY: help build check test clippy fmt run agent web-install web-dev web-build helm-lint clean
 
 help:
 	@echo "Crabscheduler"
@@ -35,10 +35,20 @@ clippy:
 fmt:
 	cargo fmt --all
 
+# 本机开发不需要任何配置文件：默认给一组本地值（dev 免登录、固定开发令牌、
+# ./data/local-* 作为数据目录，避免和容器那套 /data 路径冲突）。想改就导出同名变量。
+DEV_TOKEN = dev-local-token-0123456789abcdef
+
 run:
+	CS_ENV=$${CS_ENV:-dev} CS_COOKIE_SECURE=$${CS_COOKIE_SECURE:-false} \
+	CS_AGENT_TOKEN=$${CS_AGENT_TOKEN:-$(DEV_TOKEN)} \
+	CS_DATA_DIR=$${CS_DATA_DIR:-data/local-server} \
+	CS_LOG=$${CS_LOG:-info} \
 	cargo run -p cs-server
 
 agent:
+	CS_AGENT_TOKEN=$${CS_AGENT_TOKEN:-$(DEV_TOKEN)} \
+	CS_DATA_DIR=$${CS_DATA_DIR:-data/local-agent} \
 	cargo run -p cs-agent
 
 web-install:
