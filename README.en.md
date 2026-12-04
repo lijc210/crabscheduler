@@ -122,8 +122,8 @@ troubleshooting are covered in [`docs/kubernetes.md`](docs/kubernetes.md).
 
 Each GitHub Release includes packages for macOS (Intel / Apple silicon), Linux (x86_64 / ARM64), and
 Windows (x86_64). Packages contain the `crabscheduler-server` and `crabscheduler-agent` executables,
-web assets, and a `.env.example` listing every key. Both processes share one random
-`CS_AGENT_TOKEN` and keep their data in separate directories:
+web assets, and a `.env.example` listing every key. Both programs read the `.env` in the current
+directory at startup, share one random `CS_AGENT_TOKEN`, and keep their data in separate directories:
 
 ```bash
 cp .env.example .env
@@ -183,7 +183,8 @@ paths, so Vue Router history mode works as-is.
 
 Precedence is **command-line flags, exported `CS_*` variables, `.env` in the current directory,
 then built-in defaults**. There is no TOML config file: Docker Compose, Helm, the standalone
-binaries and local development all use the same variables, and `.env.example` lists every key.
+binaries and local development all use the same variables; both programs read the `.env` in the
+current directory at startup, and `.env.example` lists every key.
 
 ```bash
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)

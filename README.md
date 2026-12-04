@@ -110,7 +110,7 @@ helm upgrade --install crabscheduler deploy/helm/crabscheduler \
 
 ### 独立二进制包
 
-每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件、前端静态文件，以及说明全部键的 `.env.example`。两个进程共用同一个随机 `CS_AGENT_TOKEN`，数据目录分开：
+每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件、前端静态文件，以及说明全部键的 `.env.example`。两个程序启动时都会读取当前目录的 `.env`，共用同一个随机 `CS_AGENT_TOKEN`，数据目录分开：
 
 ```bash
 cp .env.example .env
@@ -166,7 +166,8 @@ Vue Router 的 history 模式可直接工作。
 ## 配置
 
 配置优先级 **命令行参数 > 已导出的 `CS_*` 环境变量 > 当前目录 `.env` > 内置默认值**。没有 TOML
-配置文件：Docker Compose、Helm、独立二进制和本机开发都用同一套环境变量，`.env.example` 是完整的键清单。
+配置文件：Docker Compose、Helm、独立二进制和本机开发都用同一套环境变量，两个程序启动时都会读取
+当前目录的 `.env`，`.env.example` 是完整的键清单。
 
 ```bash
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)
