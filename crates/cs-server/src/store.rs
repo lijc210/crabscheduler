@@ -8,11 +8,11 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use cs_core::api::{
     AgentHeartbeatPolicy, AgentLocalScriptRelease, AgentOverview, AgentRegisterRequest,
-    AgentReleaseStatus, AgentScriptRelease, DashboardSlowTask, DashboardSummary, DeleteRunsResult,
-    ExecutionRuntime, JobGroupView, LogCapturePolicy, Page, RetentionPolicy, RuntimeSettings,
-    ScriptChange, ScriptChangeKind, ScriptFilters, TaskAssignment, TaskResultRequest,
-    AGENT_PROTOCOL_VERSION, DEFAULT_AUTO_DISABLE_AFTER_FAILURES, DEFAULT_RETENTION_POLICY,
-    MAX_TASK_TIMEOUT_SECS,
+    AgentReleaseStatus, AgentScriptRelease, CreateWorkspaceRequest, DashboardSlowTask,
+    DashboardSummary, DeleteRunsResult, ExecutionRuntime, JobGroupView, LogCapturePolicy, Page,
+    RetentionPolicy, RuntimeSettings, ScriptChange, ScriptChangeKind, ScriptFilters,
+    TaskAssignment, TaskResultRequest, WorkspaceInfo, AGENT_PROTOCOL_VERSION,
+    DEFAULT_AUTO_DISABLE_AFTER_FAILURES, DEFAULT_RETENTION_POLICY, MAX_TASK_TIMEOUT_SECS,
 };
 use cs_core::model::{
     Agent, AgentStatus, DisableReason, Job, JobExecutionMode, JobGroup, JobRetryPolicy, JobRun,
@@ -242,6 +242,7 @@ impl Store {
 
     async fn connect_options(options: SqliteConnectOptions) -> CsResult<Self> {
         let run_logs = RunLogs::new(options.get_filename())?;
+        let database = options.get_filename().to_path_buf();
         let options = options
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -252,7 +253,20 @@ impl Store {
             .max_connections(8)
             .connect_with(options)
             .await
-            .map_err(db_err)?;
+            .map_err(|err| {
+                // SQLite reports an unwritable directory as a bare "unable to open
+                // database file", so add the path and the ownership hint ourselves.
+                let detail = err.to_string();
+                if detail.contains("unable to open database file") || detail.contains("readonly") {
+                    CsError::internal(crate::fs_hint::message_with_note(
+                        &database,
+                        "open the SQLite database",
+                        detail,
+                    ))
+                } else {
+                    db_err(err)
+                }
+            })?;
 
         // Detect a fresh database before migrations create the settings row. Existing
         // databases may deliberately disable cleanup with zero, even without a saved edit.
@@ -341,60 +355,121 @@ impl Store {
         }
     }
 
-    pub async fn bind_workspaces(
+    /// Load workspaces from the database, seeding it once from the explicit
+    /// bootstrap map when the table is empty and a bootstrap was provided.
+    ///
+    /// The database is the source of truth after that first run: changing the
+    /// bootstrap value never silently rebinds a workspace to another directory.
+    /// Without a bootstrap an empty table simply means "no workspace yet": the
+    /// server starts and the console creates the first one.
+    pub async fn load_workspaces(
         &self,
-        roots: &BTreeMap<String, String>,
-    ) -> anyhow::Result<String> {
+        bootstrap: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Vec<WorkspaceInfo>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let stored: Option<String> =
-            sqlx::query_scalar("SELECT id FROM workspace_bindings WHERE is_default = 1")
-                .fetch_optional(&mut *tx)
-                .await?;
-        let default_id = stored.unwrap_or_else(|| {
-            if roots.contains_key("default") {
-                "default".into()
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspaces")
+            .fetch_one(&mut *tx)
+            .await?;
+        if count == 0 && !bootstrap.is_empty() {
+            let default_name = if bootstrap.contains_key("default") {
+                "default".to_owned()
             } else {
-                roots.keys().next().expect("at least one workspace").clone()
-            }
-        });
-        anyhow::ensure!(
-            roots.contains_key(&default_id),
-            "default workspace `{default_id}` must remain configured"
-        );
-        for (id, root) in roots {
-            let registered: Option<String> =
-                sqlx::query_scalar("SELECT script_root FROM workspace_bindings WHERE id = ?")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if let Some(registered) = registered {
-                anyhow::ensure!(
-                    &registered == root,
-                    "workspace `{id}` is already bound to `{registered}`, not `{root}`"
-                );
-            } else {
-                let owner: Option<String> =
-                    sqlx::query_scalar("SELECT id FROM workspace_bindings WHERE script_root = ?")
-                        .bind(root)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                anyhow::ensure!(
-                    owner.is_none(),
-                    "script directory `{root}` is already bound to workspace `{}`",
-                    owner.unwrap_or_default()
-                );
+                bootstrap
+                    .keys()
+                    .next()
+                    .expect("at least one workspace")
+                    .clone()
+            };
+            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            for (name, root) in bootstrap {
                 sqlx::query(
-                    "INSERT INTO workspace_bindings (id, script_root, is_default) VALUES (?, ?, ?)",
+                    "INSERT INTO workspaces (name, script_root, is_default, created_at) \
+                     VALUES (?, ?, ?, ?)",
                 )
-                .bind(id)
+                .bind(name)
                 .bind(root)
-                .bind(id == &default_id)
+                .bind(i64::from(name == &default_name))
+                .bind(&now)
                 .execute(&mut *tx)
                 .await?;
             }
         }
         tx.commit().await?;
-        Ok(default_id)
+        self.workspace_infos().await
+    }
+
+    pub async fn workspace_infos(&self) -> anyhow::Result<Vec<WorkspaceInfo>> {
+        let rows = sqlx::query(
+            "SELECT id, name, script_root, is_default, created_at FROM workspaces \
+             ORDER BY is_default DESC, name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| Self::workspace_info(&row).map_err(anyhow::Error::from))
+            .collect()
+    }
+
+    pub async fn create_workspace(
+        &self,
+        request: &CreateWorkspaceRequest,
+        is_default: bool,
+    ) -> CsResult<WorkspaceInfo> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        for (column, value, message) in [
+            ("name", &request.name, "空间名称已存在"),
+            (
+                "script_root",
+                &request.script_root,
+                "脚本目录已被其他空间使用",
+            ),
+        ] {
+            let exists: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM workspaces WHERE {column} = ?)"
+            ))
+            .bind(value)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if exists {
+                return Err(CsError::conflict(message));
+            }
+        }
+        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        sqlx::query(
+            "INSERT INTO workspaces (name, script_root, is_default, created_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&request.name)
+        .bind(&request.script_root)
+        .bind(i64::from(is_default))
+        .bind(&created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT id, name, script_root, is_default, created_at FROM workspaces WHERE name = ?",
+        )
+        .bind(&request.name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Self::workspace_info(&row)
+    }
+
+    fn workspace_info(row: &SqliteRow) -> CsResult<WorkspaceInfo> {
+        Ok(WorkspaceInfo {
+            id: row.try_get::<i64, _>("id").map_err(db_err)?,
+            name: row.try_get("name").map_err(db_err)?,
+            script_root: row.try_get("script_root").map_err(db_err)?,
+            is_default: row.try_get::<i64, _>("is_default").map_err(db_err)? != 0,
+            created_at: parse_ts(row.try_get("created_at").map_err(db_err)?)?,
+        })
     }
 
     pub fn with_script_scope(mut self, scope: String) -> Self {
@@ -2211,7 +2286,7 @@ impl Store {
     }
 
     pub(crate) async fn workspace_binding_count(&self) -> CsResult<i64> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM workspace_bindings")
+        sqlx::query_scalar("SELECT COUNT(*) FROM workspaces")
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)
@@ -3944,9 +4019,10 @@ fn ensure_parent_dir(database_url: &str) -> CsResult<()> {
     if let Some(parent) = Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|err| {
-                CsError::internal(format!(
-                    "failed to create database directory `{}`: {err}",
-                    parent.display()
+                CsError::internal(crate::fs_hint::message(
+                    parent,
+                    "create the database directory",
+                    &err,
                 ))
             })?;
         }

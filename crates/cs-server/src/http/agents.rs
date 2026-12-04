@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -12,7 +10,7 @@ use uuid::Uuid;
 use super::console::Access;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::workspaces::Workspaces;
+use crate::workspaces::WorkspaceRegistry;
 
 #[utoipa::path(
     get,
@@ -88,11 +86,12 @@ pub(super) async fn update(
 )]
 pub(super) async fn retire(
     State(state): State<AppState>,
-    Extension(states): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = parse_id(&id)?;
     state.primary_store.check_agent_offline(id).await?;
+    let states = registry.snapshot().await;
     for workspace in states.values() {
         workspace.store.check_agent_retirement(id).await?;
     }

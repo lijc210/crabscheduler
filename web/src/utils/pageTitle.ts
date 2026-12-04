@@ -7,6 +7,7 @@ import type { RouteLocationNormalized, RouteLocationNormalizedLoaded } from 'vue
  */
 export const settingsTabTitles = {
   users: '用户管理',
+  workspaces: '工作空间',
   general: '参数配置',
   nodes: '服务端节点',
 } as const

@@ -13,6 +13,7 @@ use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use crate::http::ConsoleAuth;
+use crate::state::AppState;
 use crate::store::Store;
 use crate::workspaces::Workspaces;
 
@@ -23,6 +24,9 @@ const MAX_KEEP_COUNT: u32 = 100;
 #[derive(Clone)]
 pub struct BackupService {
     states: Arc<Workspaces>,
+    /// Console state: available before the first workspace exists, so the
+    /// policy endpoints keep working on a fresh installation.
+    console: AppState,
     primary: Store,
     auth: ConsoleAuth,
     directory: Arc<PathBuf>,
@@ -120,16 +124,19 @@ impl std::str::FromStr for BackupKind {
 }
 
 impl BackupService {
+    /// `console` is the state console routes run on: its primary store holds the
+    /// backup policy and console users, and it stays usable before the first
+    /// workspace exists.
     pub fn new(
         states: Workspaces,
-        default_id: &str,
+        console: AppState,
         directory: PathBuf,
         auth: ConsoleAuth,
     ) -> Self {
-        let primary = states[default_id].primary_store.clone();
-        // The built-in administrator comes from the configuration file now, so
-        // read it from the state instead of the environment.
-        let admin_name: Arc<str> = states[default_id]
+        let primary = console.primary_store.clone();
+        // The built-in administrator comes from the configuration now, so read
+        // it from the console state instead of the environment.
+        let admin_name: Arc<str> = console
             .config
             .admin_username
             .clone()
@@ -137,6 +144,7 @@ impl BackupService {
             .into();
         Self {
             states: Arc::new(states),
+            console,
             primary,
             auth,
             directory: Arc::new(directory),
@@ -400,7 +408,7 @@ impl BackupService {
                 document["notes"] = json!("工作流步骤环境变量不会导出；恢复后请重新配置。");
             }
             BackupKind::Settings => {
-                let default = self.states.values().next().expect("at least one workspace");
+                let default = &self.console;
                 let execution_runtimes = self.primary.execution_runtimes().await?;
                 let webhooks = crate::webhooks::list(&self.primary)
                     .await

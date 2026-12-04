@@ -23,6 +23,9 @@ pub async fn authenticated(app: Router) -> Router {
                 .method("POST")
                 .uri("/api/v1/auth/login")
                 .header(header::CONTENT_TYPE, "application/json")
+                // Fixtures use cookie_secure=true; make the login look like it
+                // arrived through an HTTPS reverse proxy.
+                .header("x-forwarded-proto", "https")
                 .body(Body::from(
                     serde_json::json!({"username":"admin","password":PASSWORD}).to_string(),
                 ))

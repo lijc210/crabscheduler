@@ -1,14 +1,17 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use axum::{extract::State, Extension, Json};
-use cs_core::api::{valid_workspace_id, ExecutionRuntime, ExecutionRuntimeOption};
+use cs_core::api::{ExecutionRuntime, ExecutionRuntimeOption};
 use cs_core::model::Labels;
 use cs_core::{CsError, CsResult};
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::{error::ApiError, state::AppState, workspaces::Workspaces};
+use crate::{
+    error::ApiError,
+    state::AppState,
+    workspaces::{WorkspaceRegistry, Workspaces},
+};
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -43,9 +46,9 @@ impl RuntimeSettingsEntry {
 )]
 pub(super) async fn list(
     State(state): State<AppState>,
-    Extension(workspaces): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
 ) -> Result<Json<Vec<RuntimeSettingsEntry>>, ApiError> {
-    let in_use = runtime_usage(&workspaces).await?;
+    let in_use = runtime_usage(&registry.snapshot().await).await?;
     let runtimes = state.primary_store.execution_runtimes().await?;
     Ok(Json(
         runtimes
@@ -92,14 +95,14 @@ pub async fn options(
 )]
 pub(super) async fn save(
     State(state): State<AppState>,
-    Extension(workspaces): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
     Json(mut runtimes): Json<Vec<ExecutionRuntime>>,
 ) -> Result<Json<Vec<RuntimeSettingsEntry>>, ApiError> {
     let mut ids = HashSet::new();
     for runtime in &mut runtimes {
         runtime.name = runtime.name.trim().into();
         runtime.program = runtime.program.trim().into();
-        if !valid_workspace_id(&runtime.id) || !ids.insert(runtime.id.clone()) {
+        if !valid_runtime_id(&runtime.id) || !ids.insert(runtime.id.clone()) {
             return Err(CsError::validation(
                 "运行时标识须唯一，以小写字母开头，最多 48 个小写字母、数字、连字符或下划线",
             )
@@ -111,7 +114,7 @@ pub(super) async fn save(
         validate_process_options(&runtime.args, &runtime.env)?;
     }
     let existing = state.primary_store.execution_runtimes().await?;
-    let in_use = runtime_usage(&workspaces).await?;
+    let in_use = runtime_usage(&registry.snapshot().await).await?;
     if let Some(removed) = existing
         .iter()
         .find(|runtime| !ids.contains(&runtime.id) && in_use.contains(&runtime.id))
@@ -154,6 +157,18 @@ async fn runtime_usage(workspaces: &Workspaces) -> CsResult<HashSet<String>> {
         }
     }
     Ok(used)
+}
+
+/// Runtime identifiers keep the strict slug rules: they appear in stored
+/// settings and agent payloads, unlike workspace names which may be
+/// human-friendly.
+fn valid_runtime_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 pub(super) fn validate_process_options(args: &[String], env: &Labels) -> CsResult<()> {

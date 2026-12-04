@@ -19,6 +19,13 @@ async fn main() -> anyhow::Result<()> {
         ))
     };
     server_logs::install(&config.log);
+    if !dev && !config.cookie_secure {
+        tracing::warn!(
+            "CS_ENV=production with CS_COOKIE_SECURE=false: the console session cookie is sent over \
+             plaintext HTTP, so anyone on the path can reuse it. Put an HTTPS reverse proxy in front \
+             and set CS_COOKIE_SECURE=true; the console shows the same warning."
+        );
+    }
     let listener = tokio::net::TcpListener::bind(&config.bind)
         .await
         .map_err(|err| anyhow::anyhow!("failed to bind {}: {err}", config.bind))?;
@@ -31,8 +38,8 @@ async fn main() -> anyhow::Result<()> {
              this address controls every workspace"
         );
     }
-    let (catalog, states) = workspaces::load(config.clone()).await?;
-    let store = states[&catalog.default_id].store.clone();
+    let (catalog, states, console_state) = workspaces::load(config.clone()).await?;
+    let store = console_state.store.clone();
     let auth = if let Some((admin, password, secure_cookie)) = console_credentials {
         http::ConsoleAuth::new(store, &admin, password, secure_cookie).await?
     } else {
@@ -48,10 +55,10 @@ async fn main() -> anyhow::Result<()> {
         Scheduler::spawn_agent_offline_check(state.clone());
         cs_server::webhooks::spawn(state.clone(), workspace.clone());
     }
-    Scheduler::spawn_retention(states.clone(), catalog.default_id.clone());
+    Scheduler::spawn_retention(states.clone(), console_state.clone());
     let backups = cs_server::backups::BackupService::new(
         states.clone(),
-        &catalog.default_id,
+        console_state.clone(),
         config.backup_dir.clone(),
         auth.clone(),
     );
@@ -65,9 +72,12 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    axum::serve(listener, http::workspace_router(catalog, states, auth))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        http::workspace_router(catalog, states, auth, console_state),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     tracing::info!("server stopped");
     Ok(())

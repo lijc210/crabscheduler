@@ -32,6 +32,7 @@
         :prepend-icon="item.icon"
         :title="item.title"
         color="primary"
+        :disabled="noWorkspace && item.to !== '/settings'"
         @click="closeNavigation"
       />
     </v-list>
@@ -116,22 +117,26 @@
 
   <v-main class="app-main">
     <v-container fluid class="app-content pa-3 pa-sm-4 pa-md-6">
+      <SecurityAlerts />
       <router-view v-if="workspace || route.meta.global" />
       <v-alert v-else-if="workspaceError" type="error" variant="tonal">
         工作空间加载失败：{{ workspaceError }}
         <v-btn variant="text" @click="loadWorkspaces">重试</v-btn>
       </v-alert>
       <v-progress-linear v-else-if="!workspacesLoaded" indeterminate color="primary" />
+      <WorkspaceSetup v-else-if="noWorkspace" @created="loadWorkspaces" />
       <v-alert v-else type="info" variant="tonal">当前账号未获授权访问任何工作空间，请联系管理员。</v-alert>
     </v-container>
   </v-main>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 
+import SecurityAlerts from '@/components/SecurityAlerts.vue'
+import WorkspaceSetup from '@/components/WorkspaceSetup.vue'
 import { useAppTheme } from '@/composables/useTheme'
 import { initializeWorkspaces } from '@/api/client'
 import { consoleIdentity, logout } from '@/api/auth'
@@ -182,6 +187,8 @@ const workspaceIds = ref<string[]>([])
 const workspaceGit = ref<Record<string, boolean | null>>({})
 const workspaceError = ref('')
 const workspacesLoaded = ref(false)
+/// 实例还没有任何空间（全新安装）：显示初始化引导，而不是"未授权"提示。
+const noWorkspace = ref(false)
 
 function workspaceType(id: string) {
   const isGit = workspaceGit.value[id]
@@ -197,6 +204,7 @@ async function loadWorkspaces() {
     workspaceIds.value = catalog.ids
     workspaceGit.value = catalog.gitRepositories ?? {}
     workspace.value = activeId ?? ''
+    noWorkspace.value = catalog.ids.length === 0 && catalog.defaultId === null
     workspacesLoaded.value = true
   } catch (err) {
     workspaceError.value = err instanceof Error ? err.message : String(err)
@@ -212,6 +220,13 @@ function switchWorkspace(id: string) {
 }
 
 onMounted(loadWorkspaces)
+
+// 「管理节点」里新建空间后重新解析当前空间：首个空间创建后无需刷新页面即可进入控制台。
+function reloadOnWorkspaceChange() {
+  void loadWorkspaces()
+}
+onMounted(() => window.addEventListener('cs-workspaces-changed', reloadOnWorkspaceChange))
+onUnmounted(() => window.removeEventListener('cs-workspaces-changed', reloadOnWorkspaceChange))
 
 const { mode: themeMode, options: themeOptions, setMode } = useAppTheme()
 

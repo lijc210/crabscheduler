@@ -3,13 +3,13 @@
 #
 # 用法 / Usage:
 #   cp .env.example .env      # 填 CS_AGENT_TOKEN、CS_ADMIN_PASSWORD，CS_UID / CS_GID 用 id -u / id -g
-#   mkdir -p data/crabscheduler-server data/scripts
+#   mkdir -p data/crabscheduler-server scripts
 #   docker compose up -d --build
 #   docker compose down       # 停止（docker compose logs -f 跟踪日志）
 #
 # 配置来源 / Configuration:
 #   两个容器都**不挂载任何配置文件**，所有设置走 CS_* 环境变量（优先级：
-#   命令行 > CS_* > 内置默认值）。改 .env 后 `docker compose up -d` 重建容器即生效。
+#   命令行 > 已导出 CS_* > 当前目录 .env > 内置默认值）。改 .env 后 `docker compose up -d` 重建容器即生效。
 #   Neither container mounts a config file: every setting comes from CS_* environment
 #   variables. Edit .env and `docker compose up -d` to apply.
 #
@@ -19,13 +19,15 @@
 #   development all use the same keys, and there is no other configuration source.
 #
 # 运行身份 / Runtime user:
-#   Server 以 ${CS_UID:-1000}:${CS_GID:-1000} 运行，跟随执行 make 的账号，因此 ./data、
-#   ./data/scripts 属主天然一致，不需要 chown / chgrp / ACL。Agent 不设 user:，固定用镜像里的
-#   10001，只写自己的命名卷 —— 部署者是 root 时它也不是 root。
-#   The server follows the invoking user; the agent always runs as the image's 10001.
+#   Server 以 ${CS_UID:-1000}:${CS_GID:-1000} 运行，取值来自 .env。它必须和 ./data、
+#   ./scripts 的属主是同一个身份：root 部署就填 0:0，普通账号部署填 id -u / id -g，
+#   并用同一个账号创建目录 —— 属主一致就不需要 chown / chgrp / ACL。
+#   Agent 不设 user:，固定用镜像里的 10001，只写自己的命名卷 —— 部署者是 root 时它也不是 root。
+#   The server uid/gid comes from .env and must match the ownership of ./data; the agent
+#   always runs as the image's 10001.
 #
 # 数据目录 / Data directories:
-#   ./data/crabscheduler-server、./data/scripts 是宿主机目录（bind mount），备份就是打包 ./data；
+#   ./data/crabscheduler-server、./scripts 是宿主机目录（bind mount），备份就是打包 ./data；
 #   Agent 用命名卷 crabscheduler-agent-data（只有发布缓存）。从旧的命名卷升级 Server 时先迁数据：
 #     docker run --rm -v crabscheduler-server-data:/from \
 #       -v "$PWD/data/crabscheduler-server":/to alpine sh -c 'cp -a /from/. /to/'
@@ -62,12 +64,11 @@ services:
       CS_COOKIE_SECURE: ${CS_COOKIE_SECURE:?set CS_COOKIE_SECURE in .env}
       CS_WEB_DIR: /app/web/dist
       CS_DATA_DIR: /data/crabscheduler-server
-      CS_WORKSPACES: '${CS_WORKSPACES:?set CS_WORKSPACES in .env as a JSON object}'
       CS_AGENT_TOKEN: ${CS_AGENT_TOKEN:?set CS_AGENT_TOKEN in .env}
       CS_ADMIN_USERNAME: ${CS_ADMIN_USERNAME:?set CS_ADMIN_USERNAME in .env}
       CS_ADMIN_PASSWORD: ${CS_ADMIN_PASSWORD:?set CS_ADMIN_PASSWORD in .env}
     ports:
-      - "127.0.0.1:${CS_HOST_PORT:-8080}:8080"
+      - "${CS_HOST_PORT:-8080}:8080"
     volumes:
       - ./data/crabscheduler-server:/data/crabscheduler-server
       - ./scripts:/app/scripts
@@ -96,7 +97,7 @@ services:
       CS_AGENT_CAPACITY: ${CS_AGENT_CAPACITY:-8}
       CS_AGENT_LABELS: '${CS_AGENT_LABELS:-["env=dev","zone=local"]}'
       CS_LOG: ${CS_LOG:-info}
-      HOME: /data/crabscheduler-agent/home
+      # HOME: /data/crabscheduler-agent/home
     volumes:
       - crabscheduler-agent-data:/data/crabscheduler-agent
 

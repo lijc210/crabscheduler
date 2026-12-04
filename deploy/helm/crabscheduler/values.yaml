@@ -54,7 +54,8 @@ server:
   bindAddress: "0.0.0.0"
 
   log: "info"
-  # production 要求 cookieSecure = true，控制台必须经 HTTPS 访问；本机明文体验用 dev。
+  # production 建议配 cookieSecure = true 并把控制台放在 HTTPS 后面。设为 false 也能跑，
+  # 但登录态明文传输：NOTES、启动日志、网页登录页与控制台顶部都会警告。
   env: "production"
   cookieSecure: true
   adminUsername: "admin"
@@ -76,8 +77,8 @@ server:
     existingClaim: ""
     annotations: {}
 
-  # 工作空间 ID → 脚本目录。第一个（优先 id = default）是默认空间。
-  # 每个空间一个卷，mountPath 必须是绝对路径且互不嵌套。
+  # 脚本目录卷。工作空间本身保存在数据库中，由管理员在控制台创建；
+  # 这里只负责把目录挂进 Pod，mountPath 必须是绝对路径且互不嵌套。
   # 列表项是整体覆盖的：用 --set 追加空间时请把 mountPath 一起写上，
   # 省略的 size / accessModes 回落到 1Gi / ReadWriteOnce。
   workspaces:

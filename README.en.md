@@ -67,17 +67,22 @@ no config file is mounted:
 cp .env.example .env
 # fill CS_AGENT_TOKEN (openssl rand -hex 32) and CS_ADMIN_PASSWORD;
 # set CS_UID / CS_GID to `id -u` / `id -g`; adjust CS_ENV / CS_COOKIE_SECURE as needed
-mkdir -p data/crabscheduler-server data/scripts
+mkdir -p data/crabscheduler-server scripts
 docker compose up -d --build
 ```
 
 Stop with `docker compose down`, follow logs with `docker compose logs -f`.
 
 `CS_AGENT_TOKEN` must be a **random** secret (`openssl rand -hex 32`) shared by the server and the
-agent. `CS_ENV=production` requires `CS_COOKIE_SECURE=true` and an HTTPS reverse proxy in front of
-the console; for local plain-HTTP debugging use `dev` + `false`.
+agent. `CS_ENV=production` should pair with `CS_COOKIE_SECURE=true` and an HTTPS reverse proxy in
+front of the console. Plain-HTTP `production` + `false` is allowed, but the startup log and login page
+show a permanent warning that the session travels in the clear; the other way round (`true` over plain
+HTTP) returns `426 https_required` and writes the same explanation to the server console, because
+browsers drop the cookie and login cannot work.
 
-Open <http://127.0.0.1:8080>. If port 8080 is taken:
+Open <http://127.0.0.1:8080>. A fresh database has no workspace, so the console asks for one:
+pick any name and use `/app/scripts` (the mounted `./scripts`) as the script directory.
+If port 8080 is taken:
 
 ```bash
 CS_HOST_PORT=18080 docker compose up -d
@@ -117,26 +122,41 @@ troubleshooting are covered in [`docs/kubernetes.md`](docs/kubernetes.md).
 
 Each GitHub Release includes packages for macOS (Intel / Apple silicon), Linux (x86_64 / ARM64), and
 Windows (x86_64). Packages contain the `crabscheduler-server` and `crabscheduler-agent` executables,
-web assets, and a `.env.example` listing every key. After extracting a package, configure with
-environment variables:
+web assets, and a `.env.example` listing every key. Both binaries read a `.env` in the **current
+working directory** at startup; a missing file is fine. Give each process its own directory and
+`.env`: they share one random `CS_AGENT_TOKEN`, but `CS_DATA_DIR` must differ.
 
 ```bash
-export CS_AGENT_TOKEN=$(openssl rand -hex 32)   # shared by both processes
+mkdir -p server agent
+cp .env.example server/.env
+cp .env.example agent/.env
+
+# server/.env: set CS_AGENT_TOKEN, CS_ADMIN_USERNAME, CS_ADMIN_PASSWORD, and
+#              CS_DATA_DIR to an absolute path under ./server/data
+# agent/.env : set the same CS_AGENT_TOKEN, CS_SERVER_URL=http://127.0.0.1:8080,
+#              and CS_DATA_DIR to an absolute path under ./agent/data
+
+(cd server && ../crabscheduler-server)  # terminal 1: control plane on 127.0.0.1:8080
+(cd agent  && ../crabscheduler-agent)   # terminal 2: execution agent
+```
+
+Exported variables still work and take precedence over `.env`:
+
+```bash
+export CS_AGENT_TOKEN=$(openssl rand -hex 32)
 export CS_ADMIN_USERNAME=admin
 export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
 export CS_DATA_DIR="$PWD/data"
-export CS_WORKSPACES='{"default":"scripts"}'
 
 ./crabscheduler-server            # terminal 1: control plane on 127.0.0.1:8080
 export CS_SERVER_URL=http://127.0.0.1:8080
 ./crabscheduler-agent             # terminal 2: execution agent
 ```
 
-The two programs start the control plane and the execution agent separately. On Windows, use the
-corresponding `.exe` files and `set` for the variables. Configuration comes from environment
-variables and flags only — there is no config file, so host-specific values such as
-`CS_AGENT_TOKEN`, `CS_DATA_DIR` and `CS_WORKSPACES` must be set explicitly instead of falling back to
-the container-path defaults.
+On Windows, use the corresponding `.exe` files. There is no TOML config file; `.env` is only an
+environment-variable file, and a syntax error is reported at startup. Host-specific values such as
+`CS_AGENT_TOKEN` and `CS_DATA_DIR` must be set explicitly instead of falling back to the
+container-path defaults.
 
 Server and agent must be upgraded together: an agent with an outdated protocol is rejected by the
 server (the console flags it next to the agent version) instead of silently going quiet.
@@ -154,7 +174,7 @@ cd web && npm install && npm run dev
 ```
 
 `make run` / `make agent` set `CS_ENV=dev`, `CS_COOKIE_SECURE=false`, the same dev token
-`dev-local-token-0123456789abcdef`, and keep data in `data/local-server` / `data/local-agent`, so no
+`dev-local-token-0123456789abcdef`, and keep data in `data/crabscheduler-server` / `data/crabscheduler-agent`, so no
 config file is needed. Export a variable to override one, e.g. `CS_LOG=debug make run` or
 `CS_BIND=0.0.0.0:8080 make run`.
 
@@ -170,16 +190,17 @@ paths, so Vue Router history mode works as-is.
 
 ## Configuration
 
-Configuration has two sources; precedence is **command-line flags, then `CS_*` environment
-variables, then built-in defaults**. There is no config file: Docker Compose, Helm, the standalone
+Precedence is **command-line flags, exported `CS_*` variables, `.env` in the current directory,
+then built-in defaults**. There is no TOML config file: Docker Compose, Helm, the standalone
 binaries and local development all use the same variables, and `.env.example` lists every key.
+Both binaries read the current directory's `.env`; separate directories let each process set its
+own `CS_DATA_DIR`.
 
 ```bash
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)
 export CS_ADMIN_USERNAME=admin
 export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
 export CS_DATA_DIR=/var/lib/crabscheduler-server
-export CS_WORKSPACES='{"default":"/srv/scripts"}'
 ```
 
 **Server**
@@ -190,11 +211,10 @@ export CS_WORKSPACES='{"default":"/srv/scripts"}'
 | `CS_AGENT_TOKEN`    | —                             | Required; random token shared with the agent               |
 | `CS_ADMIN_USERNAME` | —                             | Built-in admin user name                                   |
 | `CS_ADMIN_PASSWORD` | —                             | Built-in admin password; required when `CS_ENV=production` |
-| `CS_COOKIE_SECURE`  | `false`                       | Must be `true` in production or startup is refused         |
+| `CS_COOKIE_SECURE`  | `false`                       | `true` requires HTTPS to log in; `false` warns in log and login page |
 | `CS_ENV`            | `production`                  | `production` or `dev`; `dev` disables console login        |
 | `CS_LOG`            | `info`                        | tracing filter; `RUST_LOG` has no effect                   |
 | `CS_WEB_DIR`        | `web/dist`                    | Built frontend assets                                      |
-| `CS_WORKSPACES`     | `{"default":"scripts"}`       | Workspace ID → script directory, JSON object               |
 | `CS_DATA_DIR`       | `/data/crabscheduler-server`  | Data root: database, published files, backups              |
 | `CS_BACKUP_DIR`     | `backups` under `CS_DATA_DIR` | YAML configuration backup directory; follows `CS_DATA_DIR` |
 
@@ -214,15 +234,16 @@ export CS_WORKSPACES='{"default":"/srv/scripts"}'
 Generate independent secrets for the admin password and the agent token with
 `openssl rand -hex 32`. A misspelled key is silently ignored rather than rejected, so use
 `.env.example` as the reference; every key also has a matching flag (`--bind`, `--agent-token`,
-`--workspaces`, … — see `--help`).
+`--data-dir`, … — see `--help`).
 
 ## Features in detail
 
 - **Console accounts**: the built-in administrator comes from `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD`. Admins can
   create users and grant read-only or read-write access plus workspace, agent and label scopes.
   Workspace and agent scoping filters visibility; it is not an execution sandbox.
-- **Multiple workspaces**: `CS_WORKSPACES` maps IDs to directories. Jobs, scripts and runs are isolated
-  per workspace; an agent registers one global node identity and discovers every workspace.
+- **Multiple workspaces**: administrators create workspaces in **Management node → Workspaces** with a
+  unique name plus a script directory; the server checks that the path exists. Jobs, scripts and runs
+  are isolated per workspace; an agent registers one global node identity and discovers every workspace.
 - **Script management**: create, edit and delete scripts and directories. Deleting a directory also
   removes its scripts and subdirectories; the confirmation shows the counts first. Only users with
   write access can delete.
@@ -271,7 +292,9 @@ All endpoints live under `/api/v1`; JSON fields are camelCase and timestamps are
 - OpenAPI 3.1 spec: `/api-docs/openapi.json` (importable into Apifox, Postman, etc.)
 
 Workspace-scoped endpoints accept a `/workspaces/{id}` prefix; without it the default workspace is
-used. The full endpoint table is in [`docs/api.md`](docs/api.md).
+used. A fresh installation creates no workspace: on first sign-in the console asks for a name and an
+existing script directory on the server, and the first workspace becomes the default one.
+The full endpoint table is in [`docs/api.md`](docs/api.md).
 
 ## Development commands
 

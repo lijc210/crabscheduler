@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cs_agent::{client, config, executor, logs, releases};
 use cs_core::api::{
-    valid_workspace_id, AgentContactRequest, AgentLogPushRequest, AgentLogStream,
+    valid_workspace_name, AgentContactRequest, AgentLogPushRequest, AgentLogStream,
     AgentRegisterRequest, AgentReleaseReport, AgentRunLogPushRequest, RunLogStream,
     TaskResultRequest, WorkspaceContact, WorkspaceContactResponse, AGENT_PROTOCOL_VERSION,
     DEFAULT_AGENT_POLL_INTERVAL_SECS, MAX_AGENT_ACTIVE_RUNS, MAX_AGENT_BATCH_RESULTS,
@@ -430,16 +430,28 @@ async fn main() -> anyhow::Result<()> {
     let mut run_log_taps: HashMap<Uuid, Arc<executor::RunLogTap>> = HashMap::new();
     let mut run_log_streams: HashMap<Uuid, RunLogStreamHandle> = HashMap::new();
     let http = client::build(&config.token)?;
-    let workspace_ids = client::workspace_ids(&http, &config.server_url).await?;
-    let mut seen = HashSet::new();
-    anyhow::ensure!(
-        !workspace_ids.is_empty()
-            && workspace_ids.len() <= MAX_AGENT_WORKSPACES
-            && workspace_ids
-                .iter()
-                .all(|id| valid_workspace_id(id) && seen.insert(id)),
-        "server returned invalid or duplicate workspace IDs"
-    );
+    // A fresh server has no workspace until an administrator creates the first
+    // one in the console. That is a normal state: wait for it instead of
+    // exiting, so the agent container does not crash-loop during setup.
+    let workspace_ids = loop {
+        let ids = client::workspace_ids(&http, &config.server_url).await?;
+        let mut seen = HashSet::new();
+        anyhow::ensure!(
+            ids.len() <= MAX_AGENT_WORKSPACES
+                && ids
+                    .iter()
+                    .all(|id| valid_workspace_name(id) && seen.insert(id)),
+            "server returned invalid or duplicate workspace names"
+        );
+        if !ids.is_empty() {
+            break ids;
+        }
+        warn!(
+            server = %config.server_url,
+            "server has no workspace yet: waiting for an administrator to create one in the console"
+        );
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    };
     let mut workspaces: Vec<_> = workspace_ids
         .iter()
         .map(|id| Workspace {

@@ -23,6 +23,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 utoipa = { version = "5", features = ["chrono", "uuid"] }
 clap = { version = "4", features = ["derive"] }
 cron = "0.15"
+dotenvy = "0.15"
 
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }

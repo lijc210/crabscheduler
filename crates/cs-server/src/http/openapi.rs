@@ -30,6 +30,7 @@ impl Modify for SecurityAddon {
     ),
     paths(
         super::health,
+        super::security::status,
         super::dashboard::summary,
         super::jobs::list,
         super::jobs::create,
@@ -61,6 +62,8 @@ impl Modify for SecurityAddon {
         super::console::logout,
         super::console::me,
         super::console::workspaces,
+        super::list_workspaces,
+        super::create_workspace,
         super::console::users,
         super::console::agent_access_options,
         super::console::create,
@@ -117,6 +120,8 @@ impl Modify for SecurityAddon {
         super::script_releases::blob,
     ),
     components(schemas(
+        cs_core::api::WorkspaceInfo,
+        cs_core::api::CreateWorkspaceRequest,
         cs_core::api::CreateJobRequest,
         cs_core::api::UpdateJobRequest,
         cs_core::api::CloneJobRequest,

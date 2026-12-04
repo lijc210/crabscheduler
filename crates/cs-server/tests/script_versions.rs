@@ -38,7 +38,7 @@ async fn application(store: &Store, root: &Path, data: &Path) -> AppState {
         "--backup-dir".to_string(),
         data.parent().unwrap().join("backups").display().to_string(),
     ]);
-    config.scripts_dir = root.canonicalize().unwrap();
+    config.scripts_dir = Some(root.canonicalize().unwrap());
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
         .await
         .unwrap();

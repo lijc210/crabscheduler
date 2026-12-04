@@ -51,7 +51,7 @@ pub async fn history(
     let mut next_version = None;
     let (branch, versions) = match source {
         ScriptVersionSource::Git => {
-            let root = state.config.scripts_dir.clone();
+            let root = state.scripts_root()?.to_path_buf();
             tokio::task::spawn_blocking(move || {
                 script_releases::history(&root, query.path.as_deref())
             })
@@ -103,7 +103,7 @@ pub async fn history(
     responses((status = 200, description = "Uncommitted script changes", body = ScriptChanges))
 )]
 pub async fn changes(State(state): State<AppState>) -> Result<Json<ScriptChanges>, ApiError> {
-    let root = state.config.scripts_dir.clone();
+    let root = state.scripts_root()?.to_path_buf();
     let result = match state.script_source {
         ScriptVersionSource::Git => {
             tokio::task::spawn_blocking(move || script_releases::preview(&root))
@@ -143,7 +143,7 @@ pub async fn commit(
     State(state): State<AppState>,
     Json(request): Json<ScriptCommitRequest>,
 ) -> Result<(StatusCode, Json<GitVersion>), ApiError> {
-    let root = state.config.scripts_dir.clone();
+    let root = state.scripts_root()?.to_path_buf();
     let version = match state.script_source {
         ScriptVersionSource::Git => {
             tokio::task::spawn_blocking(move || script_releases::commit_changes(&root, &request))
@@ -179,7 +179,7 @@ async fn commit_snapshot(
     let guard = state.snapshot_scan.clone().lock_owned().await;
     let release_guard = state.release_files.clone().read_owned().await;
     let previous = state.store.snapshot(None).await?;
-    let root = state.config.scripts_dir.clone();
+    let root = state.scripts_root()?.to_path_buf();
     let blobs = state.config.script_release_dir();
     let (guard, _files, parent, manifest, changes) = tokio::task::spawn_blocking(move || {
         use cs_core::CsError;
@@ -273,7 +273,7 @@ pub async fn publish(
             files,
         ),
         ScriptVersionSource::Git => {
-            let root = state.config.scripts_dir.clone();
+            let root = state.scripts_root()?.to_path_buf();
             let blobs = state.config.script_release_dir();
             tokio::task::spawn_blocking(move || -> cs_core::CsResult<_> {
                 Ok((

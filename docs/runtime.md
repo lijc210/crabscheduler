@@ -12,17 +12,20 @@
 
 ## 配置
 
-配置只有两个来源，优先级从高到低：**命令行参数 > `CS_*` 环境变量 > 内置默认值**。没有配置文件：
-Docker Compose、Helm、独立二进制和本机开发都用同一套变量，完整清单见项目根 `.env.example`，
-每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、`--workspaces` 等，见 `--help`）。
+配置优先级从高到低：**命令行参数 > 已导出的 `CS_*` 环境变量 > 当前目录 `.env` > 内置默认值**。没有
+TOML 配置文件：Docker Compose、Helm、独立二进制和本机开发都用同一套变量，完整清单见项目根
+`.env.example`，每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、`--data-dir` 等，见 `--help`）。
 
+- `./crabscheduler-server` 与 `./crabscheduler-agent` 启动时默认读取**当前工作目录**的 `.env`，把它当作未导出变量的兜底。文件不存在时正常启动；文件语法错误会直接报错并指出 `.env`。已导出的环境变量优先于文件内容，Compose/Kubernetes 注入的值不会被 `.env` 覆盖；命令行参数仍然最高。
 - 环境变量以 `CS_*` 为前缀，映射关系直接看 `crates/*/src/config.rs` 里的 `EnvVars`。空值视为未设置，所以 compose 里 `${CS_LOG:-}` 这类插值不会把默认值冲掉。
-- 工作空间用 `CS_WORKSPACES`（或 `--workspaces`）传 JSON 对象，加载时转成内部的「工作空间 ID → 目录」映射，例如 `{"default":"/app/scripts","ops":"/srv/ops"}`。只接受 JSON 对象，裸路径会被拒绝，这样 ID 永远显式。
-- 标签用 `CS_AGENT_LABELS`（或 `--labels`）传 JSON 数组，如 `["env=prod","zone=cn-north"]`。
+- 工作空间保存在数据库中，**不会自动创建**。全新安装（数据库里没有空间）可以正常启动，控制台会引导管理员创建第一个工作空间：先在服务器上准备好脚本目录并确认服务进程可读写，再在页面填写空间名称与该目录的绝对路径；创建的第一个空间自动成为默认空间（`defaultId`），空库期间 `/workspaces` 返回 `defaultId: null`，未带空间前缀的兼容接口返回 JSON 404。空间创建后不再读取任何空间环境变量，后续空间在「管理节点 → 工作空间」中创建。`--scripts-dir` 是可选的显式引导参数（例如自动化/测试）：仅在数据库还没有任何空间时生效，传了才按其中的 JSON 播种空间（单个空间时会先创建目录），已有数据后完全忽略。
+- 空安装上创建的第一个空间立即生效，无需重启服务端：控制台走 `/workspaces/{name}/...` 作用域路径；Agent 的批量协议（`/agent/contact` 等）与 legacy 单空间接口（`/agent/register`、`/agent/heartbeat`、`/agent/poll`、`/agent/runs/result`）都按请求从工作空间注册表解析当前默认空间，没有空间时返回 `409`。Agent 启动时若服务端还没有任何空间，会每 15 秒重试发现并打印一条 WARN，而不是退出。只有**未带前缀的旧业务路由**（`/api/v1/jobs` 等给老客户端用的兼容接口）在启动时按"有没有默认空间"决定是否注册，因此这类调用要等下一次重启服务端才可用。
+- 标签用 `CS_AGENT_LABELS`（或 `--labels`）传 JSON 数组，如 `["env=prod","zone=cn-north"]`。写进 `.env` 时要用单引号把整段 JSON 包住：`CS_AGENT_LABELS='["env=prod"]'`——不加引号时 dotenvy 会吃掉 JSON 里的双引号，值变成 `[env=prod]`，启动即报 `--labels must be a JSON array of strings`。`CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` 同理。Compose 用自己的解析器，会保留引号，所以这个坑只在直接运行二进制（含 `make agent`）时出现。
 - 环境变量拼错**不会报错**，只会表现为该值没生效；以 `.env.example` 的键名为准。取值非法（`CS_ENV=staging`、`CS_AGENT_CAPACITY=lots`、标签不是 `key=value`）会在启动时报错。
-- `.env.server` / `.env.agent` 文件本身不被程序读取（`dotenvy` 已移除）；项目根 `.env` 由 Compose 读取并插值，或通过 `environment:` 传成容器内的 `CS_*`。
+- `.env.server` / `.env.agent` 不会自动读取；如需分开配置，把对应文件命名为各自工作目录里的 `.env`，或直接导出变量。Compose 自己也会读取项目根 `.env` 用于插值和 `env_file`，容器内看到的是已经注入的进程环境变量。
 - 运行环境用 `CS_ENV`（取值 `production` 或 `dev`），默认 `production`；裸 `ENV` 环境变量不会被读取。其他取值会在启动时报错，不会被当作生产环境静默忽略。
-- `CS_ENV=production` 时 `CS_COOKIE_SECURE` 必须为 `true`，否则服务拒绝启动，并在错误输出里给出原因和解决方案（配 HTTPS 反代并设 `true`，或本机明文 HTTP 改用 `CS_ENV=dev`）。`dev` 模式免控制台登录，不需要该设置。
+- 会话 Cookie 与传输层：`CS_COOKIE_SECURE=true` 时 Cookie 带 `Secure`，只在 HTTPS（或 `localhost` 这类安全上下文）下生效；`false` 时明文 HTTP 也能登录，但登录态会被抓包复用。两种错配都不会静默：`production` + `false` 允许启动，启动日志一条 WARN，网页登录页与控制台顶部常驻警告；`true` 却在明文 HTTP 下访问时，`POST /api/v1/auth/login` 返回 `426 https_required`，同时服务端控制台和登录页显示改法（其他控制台接口保持原有 `401` 语义）。`dev` 模式免控制台登录，与该设置无关。
+- `GET /api/v1/security` 是公开接口，返回 `env` / `cookieSecure` / `secureRequest` 与 `warnings`，登录页和控制台页面用它显示上述提示；反向代理需发送 `X-Forwarded-Proto: https`，服务端据此判断请求是 HTTPS。
 
 ## 心跳、租约与离线判定
 
@@ -50,13 +53,11 @@ Agent 收到 Ctrl+C（SIGINT）或 SIGTERM 后停止领取新任务，先排空�
 
 ## 多工作空间
 
-```bash
-export CS_WORKSPACES='{"default":"scripts","ops":"/srv/ops-scripts"}'
-```
+管理员登录后在「管理节点 → 工作空间」创建空间，填写唯一的空间名称和服务器上的脚本目录。空间名称同时是接口路径（`/workspaces/{name}`）、用户授权和 Agent 工作空间列表中的标识；数据库 `workspaces` 表另有一个自增整数 `id` 作为内部主键。提交时服务端会检查目录是否存在且为目录，并拒绝重名或与已有空间嵌套的路径；服务进程还需对该目录有读写权限。数据库是工作空间的唯一来源，创建后立即生效，无需重启。
 
-Agent 只注册一个全局节点身份；启动时自动发现服务端配置的工作空间（最多 32 个），无需单独配置空间列表。节点 ID、在线状态、标签和接收任务设置在所有空间相同，任务、脚本、运行记录及其发布状态仍按空间隔离。
+Agent 只注册一个全局节点身份；启动时通过 `/api/v1/agent/workspaces` 自动发现所有空间（最多 32 个），无需单独配置空间列表。节点 ID、在线状态、标签和接收任务设置在所有空间相同，任务、脚本、运行记录及其发布状态仍按空间隔离。
 
-目录须预先存在，以规范化路径唯一绑定工作空间 ID；不能重复或嵌套。ID 以小写字母开头，最多 48 个字符，可用小写字母、数字、`-` 和 `_`。升级时把原脚本目录留在 `default`，现有任务、运行和发布仍使用原数据库；旧版各空间的重复节点 ID 会在 Agent 首次联系空间时自动归并为全局节点 ID，无需手动迁移。服务端首次启动会固定默认空间（优先使用 `default`，没有则选 ID 排序后的第一项）；之后不能移除默认空间或将已登记的 ID 改绑到其他目录。仅删除其他空间的配置不会删除数据，可用原 ID 和目录重新加入。
+空间名称不能为空，最长 64 个字符，不能以 `.` 开头，不能包含 `/`、`\` 或控制字符（允许中文等非 ASCII 名称）。默认空间不是固定名字：数据库里没有任何空间时创建的第一个空间会成为默认空间（`is_default = 1`），之后可由管理员在面板中创建更多空间，但默认空间无法删除或改绑。旧库的 `workspace_bindings` 先迁移到文本主键的 `workspaces` 表，再由 0052 迁移把 `id` 改成自增整数、旧文本 id 转为 `name`；旧版各空间的重复节点 ID 会在 Agent 首次联系空间时自动归并为全局节点 ID。
 
 切换控制台顶部的工作空间后，总览、任务管理、脚本管理和执行记录只显示该空间的数据；执行节点显示全局节点身份及当前空间的发布状态。其他空间的数据存放在主数据库同级的 `<数据库文件名>.workspaces/<ID>.sqlite`，备份时应与主数据库及脚本发布存储一起保留。工作空间是数据和调度隔离，不是用户级权限边界；Agent 会轮询所有已配置空间，仍使用服务端统一配置的令牌。
 
@@ -161,7 +162,7 @@ macos/*.log
 
 「脚本管理」的目录树可对脚本和目录执行删除，只有具备写权限的用户可见；删除前列出目录内脚本/子目录数量并二次确认，删除后刷新列表并清理编辑器中已删除的文件。文件系统侧只删除普通文件和普通目录，拒绝根目录、路径穿越与符号链接，删除目录使用 `remove_dir_all`（不会跟随嵌套符号链接）。删除只影响当前工作目录，已发布版本中的文件仍在旧版本清单中；需要让发布版本同步变更时必须提交并重新发布。
 
-1. **管理端**：用 `CS_WORKSPACES`（JSON 对象）为各工作空间指定独立 Git 工作区根目录或普通目录。服务启动时只检查该目录本身，不向父目录查找仓库。升级时旧环境变量 `CS_SCRIPT_RELEASE_ENABLED` / `CS_SCRIPT_PUBLISH_TOKEN` 均不再读取，只需确认服务端与 Agent 的 `CS_AGENT_TOKEN` 是同一个随机值。将 `data_dir` 放在脚本目录和 Web 静态目录之外并持久化，数据库与发布文件都存放在其中；`backup_dir` 由服务定期创建 YAML 备份。数据库、发布文件和 YAML 备份仍应纳入服务端主机的离线备份。
+1. **管理端**：在控制台为每个工作空间指定独立 Git 工作区根目录或普通目录。服务启动时只检查该目录本身，不向父目录查找仓库。升级时旧环境变量 `CS_SCRIPT_RELEASE_ENABLED` / `CS_SCRIPT_PUBLISH_TOKEN` 均不再读取，只需确认服务端与 Agent 的 `CS_AGENT_TOKEN` 是同一个随机值。将 `data_dir` 放在脚本目录和 Web 静态目录之外并持久化，数据库与发布文件都存放在其中；`backup_dir` 由服务定期创建 YAML 备份。数据库、发布文件和 YAML 备份仍应纳入服务端主机的离线备份。
 2. **执行端**：用 `CS_SERVER_URL=https://管理端域名` 和匹配的 `CS_AGENT_TOKEN`。在管理端前配置 TLS 反向代理；明文 HTTP 默认只信任回环地址和主机名 `crabscheduler-server`（Compose 服务名），其余主机需写进 `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS`（JSON 数组，如 `["host.docker.internal"]`），显式接受这段明文链路；主机不在信任列表时 Agent 启动会打一条 WARN 说明原因。给每个 Agent 配置私有且可写、可执行的 `data_dir`，建议持久化。Agent 不需要挂载 Git 工作区，不需要 Git、SSH 或仓库凭据，也不用开放入站端口。
 3. **提交与发布**：编辑脚本后先保存，再点击「刷新」旁的「提交版本」，确认新增、修改和删除清单并填写说明。提交不推送、不自动发布。发布时在「版本与发布」选择已保存版本，无需输入令牌。当前发布版本不可重复发布；重新发布旧版本即可回滚，不会还原工作目录中的文件。
     - **Git**：本地提交包含暂存和工作区改动，不含 Git 忽略的未跟踪文件。管理进程需要对工作区及 `.git` 有写权限，并能读取 Git 的 `user.name` 和 `user.email`。合并、变基、冲突、拉取和推送仍由宿主机处理。单脚本历史沿当前 `HEAD` 的第一父链查找，不追踪重命名前的路径。
@@ -203,29 +204,33 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/jobs \
 
 - **不挂任何配置文件**：两个容器都通过 `CS_*` 环境变量取值，`.env` + `docker compose` 就是全部
   部署输入。`docker-compose.yml` 用 `${VAR:?}` 声明必填项（令牌、管理员密码、`CS_ENV`、
-  `CS_COOKIE_SECURE`、`CS_WORKSPACES`），缺了直接报错，不会带着默认令牌启动。
+  `CS_COOKIE_SECURE`），缺了直接报错，不会带着默认令牌启动。
 - 变量清单与取值说明见项目根 `.env.example`，语义见上文「配置」小节。
 - `docker compose` 的 `${VAR:-default}` 是宿主机侧插值：只读 shell 和项目根 `.env`，再把结果
   传成容器内的 `CS_*`。改 `.env` 后 `docker compose up -d` 会重建容器使新值生效。
 - 容器内需要固定的几个值由 Compose 直接写死：`CS_WEB_DIR=/app/web/dist`、
-  `CS_DATA_DIR=/data/crabscheduler-server`（对应 bind mount 路径）。工作空间用
-  `CS_WORKSPACES`（JSON 对象，路径必须在 `/app/scripts` 内）。
+  `CS_DATA_DIR=/data/crabscheduler-server`（对应 bind mount 路径）。默认工作空间使用
+  `/app/scripts`，其他空间由管理员在控制台创建并填写容器内路径。
 - 唯一的非 `CS_*` 环境变量是 `HOME`：指向 `data/crabscheduler-server/home`（Agent 是
   `data/crabscheduler-agent/home`），给 Git 找 `$HOME/.gitconfig` 用，不是应用配置。
 - **运行身份（Server）**：`user: "${CS_UID:-1000}:${CS_GID:-1000}"`，默认 `1000:1000`。Docker
   自己拿不到调用者的 uid，所以要在项目根 `.env` 里把 `CS_UID` / `CS_GID` 填成 `id -u` / `id -g`，
-  并且**先用这个账号** `mkdir -p data/crabscheduler-server data/scripts` 再
-  `docker compose up -d --build`；这样 `./data`、`./data/scripts` 与容器是同一个身份，
+  并且**先用这个账号** `mkdir -p data/crabscheduler-server scripts` 再
+  `docker compose up -d --build`；这样 `./data`、`./scripts` 与容器是同一个身份，
   **不需要 chown / chgrp / ACL**。目录若由 Docker 代建，属主是守护进程（root），容器写不进去。
   为什么只有 Server 跟随宿主：它必须读写这两个宿主目录，跟着宿主身份走就无须改权限。
+  注意 root 的 uid/gid 是 `0:0`、普通用户一般是 `1000:1000`：**以 root 部署时填 `0:0`**，
+  填 `1000` 会因为宿主目录属于 root 而启动失败；错误信息会给出路径、进程的 uid/gid 与最近存在
+  目录的属主，例如 `the process runs as 1000:1000, and /data/... is owned by 0:0`。
+  填 `0:0` 等于容器内就是宿主 root（隔离性最弱），想非 root 又不想改属主就用普通账号部署。
 - **运行身份（Agent）**：不设 `user:`，固定用镜像里的 `USER crabscheduler`（10001）。Agent 没有
   任何宿主挂载 —— 配置来自环境变量，数据只写命名卷 `crabscheduler-agent-data`（属主由镜像预置
   为 10001），所以它的身份不该跟着部署者走：部署者是 root 时它也不是 root，用户脚本永远以
   10001 执行。
-- **目录要先建**：`mkdir -p data/crabscheduler-server data/scripts` 之后再
+- **目录要先建**：`mkdir -p data/crabscheduler-server scripts` 之后再
   `up`。由 Docker 代建的目录属主是守护进程（root），与 `CS_UID` 不一致，容器会写不进去；
   同理，用哪个账号建目录，`CS_UID` 就填哪个。
-- **Server 的数据与脚本目录是 bind mount**：`./data/crabscheduler-server`、`./data/scripts`
+- **Server 的数据与脚本目录是 bind mount**：`./data/crabscheduler-server`、`./scripts`
   直接就是宿主机目录，备份即打包 `./data`。两者都在 `./data` 下，避免和源码目录混在一起。
   脚本目录不能只读挂载 —— 服务端要在里面建目录、写脚本、跑 git。从旧的命名卷升级时先把数据
   `cp -a` 进来（命令见 `docker-compose.yml` 注释）。

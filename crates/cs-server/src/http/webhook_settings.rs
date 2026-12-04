@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use axum::{extract::State, Extension, Json};
 use cs_core::{
@@ -14,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     webhooks::{self, Webhook},
-    workspaces::Workspaces,
+    workspaces::{WorkspaceRegistry, Workspaces},
     AppState,
 };
 
@@ -130,9 +129,9 @@ async fn validate_defaults(state: &AppState, defaults: &WebhookDefaults) -> Resu
 )]
 pub(super) async fn list(
     State(state): State<AppState>,
-    Extension(workspaces): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
 ) -> Result<Json<Vec<WebhookSettingsEntry>>, ApiError> {
-    let in_use = webhook_usage(&state, &workspaces).await?;
+    let in_use = webhook_usage(&state, &registry.snapshot().await).await?;
     let hooks = webhooks::list(&state.primary_store)
         .await
         .map_err(CsError::internal)?;
@@ -180,7 +179,7 @@ pub(super) async fn options(
 )]
 pub(super) async fn save(
     State(state): State<AppState>,
-    Extension(workspaces): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
     Json(input): Json<Vec<WebhookInput>>,
 ) -> Result<Json<Vec<WebhookSettingsEntry>>, ApiError> {
     if input.len() > 50 {
@@ -191,7 +190,7 @@ pub(super) async fn save(
         .map_err(CsError::internal)?;
     let existing: HashSet<_> = existing_hooks.iter().map(|hook| hook.id).collect();
     let retained: HashSet<_> = input.iter().filter_map(|entry| entry.id).collect();
-    let in_use = webhook_usage(&state, &workspaces).await?;
+    let in_use = webhook_usage(&state, &registry.snapshot().await).await?;
     if let Some(removed) = existing_hooks
         .iter()
         .find(|hook| !retained.contains(&hook.id) && in_use.contains(&hook.id))
@@ -326,7 +325,10 @@ async fn webhook_usage(
         .fetch_all(&workspace.store.pool)
         .await
         .map_err(CsError::internal)?;
-        used.extend(ids.into_iter().filter_map(|id| Uuid::parse_str(&id).ok()));
+        used.extend(
+            ids.into_iter()
+                .filter_map(|id| Uuid::parse_str(id.as_str()).ok()),
+        );
     }
     let defaults_raw: String =
         sqlx::query_scalar("SELECT webhook_defaults FROM runtime_settings WHERE id = 1")

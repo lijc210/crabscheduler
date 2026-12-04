@@ -60,17 +60,21 @@ flowchart LR
 cp .env.example .env
 # 填 CS_AGENT_TOKEN（openssl rand -hex 32）与 CS_ADMIN_PASSWORD；
 # 把 CS_UID / CS_GID 改成 `id -u` / `id -g` 的输出；按需调 CS_ENV / CS_COOKIE_SECURE
-mkdir -p data/crabscheduler-server data/scripts
+mkdir -p data/crabscheduler-server scripts
 docker compose up -d --build
 ```
 
 停止用 `docker compose down`，跟踪日志用 `docker compose logs -f`。
 
 `CS_AGENT_TOKEN` 要填一个**随机**令牌（`openssl rand -hex 32`），服务端和 Agent 共用同一个值。
-`CS_ENV=production` 要求 `CS_COOKIE_SECURE=true` 且控制台经 HTTPS 反向代理；本机明文 HTTP
-调试可改成 `dev` + `false`。
+`CS_ENV=production` 建议配 `CS_COOKIE_SECURE=true` 并把控制台放在 HTTPS 反向代理后面。
+允许在纯 HTTP 下用 `production` + `false` 启动，但启动日志与网页登录页会常驻警告：登录态会以明文传输；
+反之 `true` 却在明文 HTTP 下访问时，登录接口返回 `426 https_required`，服务端控制台与登录页同时说明原因
+（Cookie 会被浏览器丢弃，登录无法生效）。
 
-打开 <http://127.0.0.1:8080>。若本机 8080 已被占用：
+打开 <http://127.0.0.1:8080>。首次启动数据库里还没有任何工作空间，登录后控制台会引导你
+创建第一个空间：名称随意，脚本目录填 `/app/scripts`（对应宿主机的 `./scripts`，上面已经建好）。
+若本机 8080 已被占用：
 
 ```bash
 CS_HOST_PORT=18080 docker compose up -d
@@ -106,21 +110,36 @@ helm upgrade --install crabscheduler deploy/helm/crabscheduler \
 
 ### 独立二进制包
 
-每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件、前端静态文件，以及说明全部键的 `.env.example`。解压后按环境变量启动：
+每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件、前端静态文件，以及说明全部键的 `.env.example`。两个二进制启动时会读取**当前工作目录**的 `.env`，不存在则使用内置默认值。建议给两个进程各建一个目录和 `.env`：两个进程共用同一个随机 `CS_AGENT_TOKEN`，但 `CS_DATA_DIR` 必须不同。
 
 ```bash
-export CS_AGENT_TOKEN=$(openssl rand -hex 32)   # 两个进程共用的随机令牌
+mkdir -p server agent
+cp .env.example server/.env
+cp .env.example agent/.env
+
+# server/.env：填 CS_AGENT_TOKEN、CS_ADMIN_USERNAME、CS_ADMIN_PASSWORD，
+#             并把 CS_DATA_DIR 改成 ./server/data 的绝对路径
+# agent/.env ：填同一个 CS_AGENT_TOKEN，设置 CS_SERVER_URL=http://127.0.0.1:8080，
+#             并把 CS_DATA_DIR 改成 ./agent/data 的绝对路径
+
+(cd server && ../crabscheduler-server)  # 终端 1：控制平面，监听 127.0.0.1:8080
+(cd agent  && ../crabscheduler-agent)   # 终端 2：执行节点
+```
+
+也可以继续用导出的环境变量启动（已导出的值优先于 `.env`）：
+
+```bash
+export CS_AGENT_TOKEN=$(openssl rand -hex 32)
 export CS_ADMIN_USERNAME=admin
 export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
 export CS_DATA_DIR="$PWD/data"
-export CS_WORKSPACES='{"default":"scripts"}'
 
 ./crabscheduler-server            # 终端 1：控制平面，监听 127.0.0.1:8080
 export CS_SERVER_URL=http://127.0.0.1:8080
 ./crabscheduler-agent             # 终端 2：执行节点
 ```
 
-两个程序分别启动控制平面和执行节点，Windows 使用对应的 `.exe` 文件并用 `set` 设置变量。配置只从环境变量和命令行参数读取，**没有配置文件**：`CS_AGENT_TOKEN`、`CS_DATA_DIR`、`CS_WORKSPACES` 这类按主机变化的值务必显式给出，否则会落到镜像内那套容器路径默认值。
+Windows 使用对应的 `.exe` 文件。这里没有 TOML 配置文件；`.env` 只是环境变量文件，语法错误会在启动时直接报错。`CS_AGENT_TOKEN`、`CS_DATA_DIR` 这类按主机变化的值务必显式给出，否则会落到镜像内那套容器路径默认值。
 
 Server 与 Agent 需要同时升级：协议版本过旧的 Agent 会被服务端拒绝上报（控制台在「Agent 版本」处标出「版本过旧」），而不是静默失联。
 
@@ -137,7 +156,7 @@ cd web && npm install && npm run dev
 ```
 
 `make run` / `make agent` 会带上 `CS_ENV=dev`、`CS_COOKIE_SECURE=false`、同一个开发令牌
-`dev-local-token-0123456789abcdef`，并把数据放在 `data/local-server` / `data/local-agent`，
+`dev-local-token-0123456789abcdef`，并把数据放在 `data/crabscheduler-server` / `data/crabscheduler-agent`，
 不需要任何配置文件；想换值就导出同名变量再执行，比如 `CS_LOG=debug make run`、`CS_BIND=0.0.0.0:8080 make run`。
 
 打开 <http://localhost:5173>（dev 模式已免登录），再创建一个间隔任务试试。
@@ -153,15 +172,15 @@ Vue Router 的 history 模式可直接工作。
 
 ## 配置
 
-配置只有两个来源，优先级 **命令行参数 > `CS_*` 环境变量 > 内置默认值**。没有配置文件：
-Docker Compose、Helm、独立二进制和本机开发都用同一套环境变量，`.env.example` 是完整的键清单。
+配置优先级 **命令行参数 > 已导出的 `CS_*` 环境变量 > 当前目录 `.env` > 内置默认值**。没有 TOML
+配置文件：Docker Compose、Helm、独立二进制和本机开发都用同一套环境变量，`.env.example` 是完整的键清单。
+两个二进制启动时都会读取当前目录的 `.env`；把不同进程放到不同目录即可分别设置 `CS_DATA_DIR`。
 
 ```bash
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)
 export CS_ADMIN_USERNAME=admin
 export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
 export CS_DATA_DIR=/var/lib/crabscheduler-server
-export CS_WORKSPACES='{"default":"/srv/scripts"}'
 ```
 
 **Server**
@@ -172,11 +191,10 @@ export CS_WORKSPACES='{"default":"/srv/scripts"}'
 | `CS_AGENT_TOKEN`    | —                            | 必填；与 Agent 的 `CS_AGENT_TOKEN` 相同的随机令牌           |
 | `CS_ADMIN_USERNAME` | —                            | 内置管理员用户名                                           |
 | `CS_ADMIN_PASSWORD` | —                            | 内置管理员密码，`CS_ENV=production` 时必填                 |
-| `CS_COOKIE_SECURE`  | `false`                      | production 必须为 `true`，否则拒绝启动；dev 可保持 `false` |
+| `CS_COOKIE_SECURE`  | `false`                      | 置 `true` 时登录需 HTTPS；`false` 明文可登录但日志和登录页常驻警告 |
 | `CS_ENV`            | `production`                 | 运行环境，取 `production` 或 `dev`；`dev` 免登录           |
 | `CS_LOG`            | `info`                       | tracing 过滤规则；`RUST_LOG` 不生效                        |
 | `CS_WEB_DIR`        | `web/dist`                   | 前端构建产物目录                                           |
-| `CS_WORKSPACES`     | `{"default":"scripts"}`      | 工作空间 ID → 脚本目录，JSON 对象                          |
 | `CS_DATA_DIR`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                           |
 | `CS_BACKUP_DIR`     | `CS_DATA_DIR` 下的 `backups` | YAML 配置备份目录；默认跟随 `CS_DATA_DIR`                  |
 
@@ -195,14 +213,14 @@ export CS_WORKSPACES='{"default":"/srv/scripts"}'
 
 请用 `openssl rand -hex 32` 分别生成管理员密码与 Agent 令牌。键名写错会被忽略而不是报错，以
 `.env.example` 为准；每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、
-`--workspaces` 等，见 `--help`）。
+`--data-dir` 等，见 `--help`）。
 
 ## 功能说明
 
 - **控制台账号**：内置管理员来自 `CS_ADMIN_USERNAME` / `CS_ADMIN_PASSWORD`；管理员可创建普通用户，授予只读/读写权限及空间、
   节点、标签授权。空间与节点授权用于筛选可见数据，不构成 Agent 执行沙箱。
-- **多工作空间**：`CS_WORKSPACES` 配置多个「ID → 目录」，任务、脚本、运行记录按空间隔离；
-  Agent 只注册一个全局节点身份并自动发现所有空间。
+- **多工作空间**：管理员在「管理节点 → 工作空间」创建空间并填写唯一的空间名称和服务器上的脚本目录，创建时校验目录是否存在；
+  任务、脚本、运行记录按空间隔离，Agent 只注册一个全局节点身份并自动发现所有空间。
 - **脚本管理**：可新建、编辑和删除脚本、目录；删除目录会连同其中的脚本与子目录一起移除，
   删除前显示数量并二次确认，只有具备写权限的用户可以删除。
 - **脚本版本与发布**：支持 Git 工作区或普通目录，提交版本后按版本发布，Agent 后台增量同步；
@@ -242,6 +260,8 @@ export CS_WORKSPACES='{"default":"/srv/scripts"}'
 - OpenAPI 3.1 规范：`/api-docs/openapi.json`（可导入 Apifox、Postman 等）
 
 多工作空间接口可在路径前加 `/workspaces/{id}`，不加前缀时使用默认空间。
+全新安装不会自动创建空间：首次登录后控制台会引导你填写空间名称与服务器上已有的脚本目录，
+创建的第一个空间即默认空间。
 完整接口表见 [`docs/api.md`](docs/api.md)。
 
 ## 开发命令

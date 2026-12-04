@@ -90,7 +90,10 @@ kubectl -n crabscheduler get secret crabscheduler-server-config \
 - 所有卷默认 `ReadWriteOnce`，配上 `strategy: Recreate` 才能在重建时复用同一块卷。
 - 卷的可写性依赖 `fsGroup: 10001`（容器运行用户）。存储不支持 `fsGroup`（例如某些 NFS
   驱动）时，需要自行保证 uid 10001 可写，否则服务端启动时报数据库只读。
-- 新增多个工作空间时，每一项都要写 `mountPath`（列表是整体覆盖的），路径必须唯一、不嵌套：
+- `server.workspaces` 只声明要挂载的脚本目录卷；工作空间记录保存在数据库中，由管理员在控制台创建。
+  全新安装启动后数据库里没有任何空间，登录控制台会引导创建第一个（脚本目录填上表中对应的
+  `mountPath`），创建的第一个空间即为默认空间。每一项都要写 `mountPath`（列表是整体覆盖的），
+  路径必须唯一、不嵌套：
 
 ```yaml
 server:
@@ -105,8 +108,10 @@ server:
 
 ## 访问与 TLS
 
-- 控制台在 `env = "production"` 下要求 `cookie_secure = true`，即必须经 HTTPS 访问。
-  反代需保留原始 `Host`（Ingress 默认如此）。
+- `server.env = "production"` 建议配 `cookieSecure = true` 并经 HTTPS 访问。设为 `false` 也能
+  启动，但 NOTES、启动日志、网页登录页与控制台顶部会常驻警告（登录态明文传输）；`true` 却在
+  明文 HTTP 下访问时，登录接口返回 `426 https_required` 且服务端日志同步报错。反代需保留原始
+  `Host` 并转发 `X-Forwarded-Proto: https`（Ingress 通常已设置），服务端据此判断请求是否 HTTPS。
 - `server.env = "dev"` 免登录，且只接受 `localhost` 或 IP 形式的 `Host`，域名一律拒绝；
   不要把 dev 模式暴露到集群外。
 - 需要固定 NodePort / LoadBalancer 时改 `server.service.type`，并用 `server.service.nodePort`
@@ -174,8 +179,8 @@ kubectl -n crabscheduler delete pvc -l app.kubernetes.io/instance=crabscheduler
 
 - **不能扩服务端副本**：SQLite 单写、调度循环与部分状态在进程内，多副本会重复触发任务。
   chart 对 `server.replicas > 1` 直接渲染失败。需要更高可用性请依赖 PVC 快照与快速重建。
-- **Pod 起不来**：`CS_ENV=production` 但 `CS_COOKIE_SECURE` 不是 `true`、`adminPassword` 短于
-  12 字节、`CS_AGENT_CAPACITY` 不是数字，都会在启动时报错；`kubectl logs` 会给出具体变量名。
+- **Pod 起不来**：`adminPassword` 短于 12 字节、`CS_AGENT_CAPACITY` 不是数字、`CS_ENV` 不是
+  `production`/`dev`，都会在启动时报错；`kubectl logs` 会给出具体变量名。
   键名拼错时不会报错，只会表现为值没生效，核对 `.env.example`。
 - **登录后立刻掉线 / 无法登录**：`cookieSecure = true` 却用明文 HTTP 访问。改用 HTTPS，
   或临时 `--set server.env=dev`。

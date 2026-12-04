@@ -24,6 +24,11 @@ Crabscheduler {{ .Chart.AppVersion }} 已部署到命名空间 {{ .Release.Names
   管理员密码来自你提供的 Secret {{ $secretName }}。
 {{- end }}
 
+{{- if and (eq (toString .Values.server.env) "production") (not .Values.server.cookieSecure) }}
+警告：server.env = production 但 server.cookieSecure = false。
+  会话 Cookie 会以明文传输，同网络里任何人都能复用登录态；启动日志、网页登录页与控制台顶部会持续提示。
+  修法：启用 ingress + TLS，并设置 --set server.cookieSecure=true。
+{{ end }}
 {{- if not .Values.ingress.enabled }}
 注意：server.env = {{ .Values.server.env }}、cookieSecure = {{ .Values.server.cookieSecure }}。
 {{- if .Values.server.cookieSecure }}

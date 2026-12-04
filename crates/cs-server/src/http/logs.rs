@@ -1,10 +1,11 @@
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::Json;
 use chrono::Utc;
 use cs_core::api::{ServerLogPage, ServerLogQuery, ServerNodeOverview, MAX_SERVER_LOG_PAGE};
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::workspaces::WorkspaceRegistry;
 
 /// Buffered runtime log of this control-plane process.
 ///
@@ -48,7 +49,10 @@ pub async fn list(
     security(("ConsoleSession" = [])),
     responses((status = 200, description = "This control-plane instance", body = ServerNodeOverview), (status = 403, description = "Administrator role required"))
 )]
-pub async fn node(State(state): State<AppState>) -> Result<Json<ServerNodeOverview>, ApiError> {
+pub async fn node(
+    State(state): State<AppState>,
+    Extension(registry): Extension<WorkspaceRegistry>,
+) -> Result<Json<ServerNodeOverview>, ApiError> {
     let counts = state.primary_store.server_node_counts().await?;
     let name = hostname::get()
         .map(|name| name.to_string_lossy().into_owned())
@@ -59,7 +63,7 @@ pub async fn node(State(state): State<AppState>) -> Result<Json<ServerNodeOvervi
         version: env!("CARGO_PKG_VERSION").to_owned(),
         started_at: state.started_at,
         uptime_secs: (Utc::now() - state.started_at).num_seconds().max(0),
-        workspace_count: state.workspace_count,
+        workspace_count: registry.len().await,
         online_agents: counts.online_agents,
         total_agents: counts.total_agents,
         running_runs: counts.running_runs,

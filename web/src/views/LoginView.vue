@@ -5,6 +5,7 @@
         <v-card-title><h1 class="text-h6">登录 Crabscheduler</h1></v-card-title>
         <v-form @submit.prevent="submit">
           <v-card-text>
+            <SecurityAlerts class="mb-2" />
             <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
             <v-text-field v-model="username" label="用户名" name="username" autocomplete="username"
               required maxlength="64" variant="outlined" />
@@ -25,6 +26,7 @@ import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { login } from '@/api/auth'
+import SecurityAlerts from '@/components/SecurityAlerts.vue'
 
 const route = useRoute()
 const router = useRouter()

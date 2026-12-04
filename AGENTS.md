@@ -52,6 +52,11 @@ docker compose up -d --build   # 容器部署（先 cp .env.example .env 并建�
 不要用 `cargo run` 同时启动多个进程；联调时分终端运行 `make run` / `make agent` /
 `make web-dev`。
 
+本机联调的取值由 Makefile 显式钉住（`dev` 免登录、`127.0.0.1:8080`、`data/local-*`），
+根目录 `.env` 只服务 docker compose（`0.0.0.0`、容器主机名、同名节点）。要改本机值用
+`make run CS_BIND=...` 或 `CS_BIND=... make run`，不要改 `.env`；反过来，`.env` 里的
+JSON 数组（`CS_AGENT_LABELS` 等）必须用单引号包住，否则 dotenvy 会吃掉双引号导致启动报错。
+
 ## 代码约定
 
 - Rust edition 2021；`rustfmt` 最大行宽 100；clippy 警告视为错误。
@@ -68,9 +73,10 @@ docker compose up -d --build   # 容器部署（先 cp .env.example .env 并建�
   `emit('notify', message, color?)` 上抛，由页面统一展示。例外仅三类：加载失败等
   **持续状态**用页面顶部 inline alert（可带重试入口）；对话框内的**本地表单校验**留在
   对话框内；`hiddenCount` 之类属于页面内容的**状态说明**不算通知。
-- 配置只有两条通道：`Args`（命令行）与 `EnvVars`（`CS_*` 环境变量），优先级「命令行 > 环境变量 >
-  内置默认」；**不要引入配置文件**。新增配置键时同步 `EnvVars::from_process`、`Args` 里的同名
-  参数、`.env.example`、README 的配置表和 `docs/runtime.md` 的「配置」小节。
+- 配置通道是 `Args`（命令行）与 `EnvVars`（`CS_*` 环境变量，含当前目录 `.env` 兜底），优先级「命令行 >
+  已导出环境变量 > 当前目录 `.env` > 内置默认」；**不要引入 TOML 配置文件**。新增配置键时同步
+  `EnvVars::from_dotenv`、`Args` 里的同名参数、`.env.example`、README 的配置表和
+  `docs/runtime.md` 的「配置」小节。
 - 同步要求：新增或修改 API 后，同步更新 OpenAPI 定义、`web/src/api/` 和
   [`docs/api.md`](docs/api.md)；运行时行为变化时更新 [`docs/runtime.md`](docs/runtime.md)
   和 `.env.example`；用户可见行为变化时更新 `README.md` 与 `README.en.md`。
@@ -79,7 +85,7 @@ docker compose up -d --build   # 容器部署（先 cp .env.example .env 并建�
 - `.dockerignore` 采用白名单（首行 `**`），新增进入构建上下文的文件/目录时必须补
   `!path` 规则，否则 `docker build` 报 `not found`。
 - 容器运行身份：Compose 用 `user: "${CS_UID:-1000}:${CS_GID:-1000}"` 跟随宿主机用户（`.env`
-  提供 `CS_UID` / `CS_GID`，默认 1000），`./data` 与 `./data/scripts` 都由部署者同一 uid 创建持有，
+  提供 `CS_UID` / `CS_GID`，默认 1000），`./data` 与 `./scripts` 都由部署者同一 uid 创建持有，
   不做 chown / chgrp；镜像里的 `USER crabscheduler`（10001）只服务直接 `docker run` 与 Helm。
   这些目录必须在 `up` 之前 `mkdir`，Docker 代建的属主是 root、与容器 uid 不一致。
 
@@ -91,6 +97,9 @@ docker compose up -d --build   # 容器部署（先 cp .env.example .env 并建�
 - 调度器重算下一次触发时以 `now` 为基准，避免补跑风暴。
 - 任何未匹配的 `/api/*` 路径必须返回 JSON 404，不能被 SPA fallback 吞掉。
 - 节点身份只由 `name` 决定，`hostname` 仅作展示；按 `hostname` 查重会让重建后的容器变成新节点。
+- 工作空间不自动创建：库里没有空间时服务端照常启动（控制台引导创建第一个），创建的第一个空间
+  置 `is_default = 1` 并占用主库；没有默认空间时不注册未带前缀的兼容路由与 Agent 批量协议，
+  这些路径返回 JSON 404。`--scripts-dir` 只是可选的显式引导，不能给它内置默认值。
 
 ## 验证
 

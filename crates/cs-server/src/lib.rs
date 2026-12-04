@@ -4,6 +4,7 @@ pub mod agent_logs;
 pub mod backups;
 pub mod config;
 pub mod error;
+mod fs_hint;
 pub mod http;
 pub mod run_log_streams;
 mod run_logs;

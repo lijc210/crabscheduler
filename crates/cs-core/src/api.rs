@@ -1010,24 +1010,55 @@ pub struct TaskResultRequest {
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
 }
-/// Stable workspace identifier safe to use in URLs and local path components.
-pub fn valid_workspace_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 48
-        && id.as_bytes()[0].is_ascii_lowercase()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+/// Workspace name: unique, shown in the console, and used as the identifier in
+/// scoped API paths, grants and per-workspace storage. Relaxed enough for
+/// human names (including non-ASCII), strict enough to stay a single safe path
+/// component.
+pub fn valid_workspace_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= 64
+        && !trimmed.starts_with('.')
+        && !trimmed
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceInfo {
+    /// Auto-increment primary key; `name` is the external identifier.
+    pub id: i64,
+    /// Unique workspace name; also used in scoped API paths and grants.
+    pub name: String,
+    pub script_root: String,
+    pub is_default: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkspaceRequest {
+    /// Unique workspace name; becomes the workspace's identifier.
+    pub name: String,
+    /// Existing script directory visible to the server process.
+    pub script_root: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceCatalog {
-    pub default_id: String,
+    /// Name of the default workspace, `null` before the first workspace exists.
+    /// A fresh installation starts with no workspace at all: the console then
+    /// guides the administrator through creating one.
+    pub default_id: Option<String>,
     pub ids: Vec<String>,
     /// Whether each workspace root is a Git worktree; null if it could not be classified.
     #[serde(default)]
     pub git_repositories: std::collections::BTreeMap<String, Option<bool>>,
+    /// Full workspace metadata for the administrator console.
+    #[serde(default)]
+    pub infos: Vec<WorkspaceInfo>,
 }
 
 pub const MAX_AGENT_WORKSPACES: usize = 32;

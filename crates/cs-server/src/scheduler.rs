@@ -26,9 +26,11 @@ struct ScheduleState {
 pub struct Scheduler;
 
 impl Scheduler {
-    pub fn spawn_retention(states: Workspaces, default_id: String) -> tokio::task::JoinHandle<()> {
+    /// `console` supplies the shared runtime settings and release lock; with no
+    /// workspace the loop simply has nothing to prune.
+    pub fn spawn_retention(states: Workspaces, console: AppState) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let defaults = &states[&default_id];
+            let defaults = &console;
             let mut settings = defaults.runtime_config.subscribe();
             let mut ticker = tokio::time::interval(Duration::from_secs(3600));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);

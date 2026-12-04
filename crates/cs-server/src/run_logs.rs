@@ -69,9 +69,22 @@ impl RunLogs {
             });
         }
         let root = std::path::absolute(directory(database)).map_err(CsError::internal)?;
-        if create_private_dir(&root).map_err(CsError::internal)? {
-            sync_dir(root.parent().expect("absolute log directory has a parent"))
-                .map_err(CsError::internal)?;
+        let created = create_private_dir(&root).map_err(|err| {
+            CsError::internal(crate::fs_hint::message(
+                &root,
+                "create the run log directory",
+                &err,
+            ))
+        })?;
+        if created {
+            let parent = root.parent().expect("absolute log directory has a parent");
+            sync_dir(parent).map_err(|err| {
+                CsError::internal(crate::fs_hint::message(
+                    parent,
+                    "flush the run log directory entry",
+                    &err,
+                ))
+            })?;
         }
         Ok(Self {
             root,

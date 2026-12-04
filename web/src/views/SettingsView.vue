@@ -9,6 +9,7 @@
 
     <v-tabs v-model="tab" color="primary" density="compact" class="mb-4 settings-tabs" show-arrows>
       <v-tab v-if="isAdmin" value="users">用户管理</v-tab>
+      <v-tab v-if="isAdmin" value="workspaces">工作空间</v-tab>
       <v-tab value="general">参数配置</v-tab>
       <v-tab v-if="isAdmin" value="nodes">服务端节点</v-tab>
     </v-tabs>
@@ -16,6 +17,10 @@
     <v-window v-model="tab">
       <v-window-item v-if="isAdmin" value="users">
         <UsersPanel />
+      </v-window-item>
+
+      <v-window-item v-if="isAdmin" value="workspaces">
+        <WorkspacesPanel @notify="showNotification" />
       </v-window-item>
 
       <v-window-item value="general">
@@ -204,6 +209,7 @@ import ExecutionRuntimesCard from '@/components/ExecutionRuntimesCard.vue'
 import ServerNodesPanel from '@/components/ServerNodesPanel.vue'
 import UsersPanel from '@/components/UsersPanel.vue'
 import WebhooksCard from '@/components/WebhooksCard.vue'
+import WorkspacesPanel from '@/components/WorkspacesPanel.vue'
 import BackupManagementCard from '@/components/BackupManagementCard.vue'
 import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings } from '@/types'
 import { settingsTabFromQuery, settingsTabTitles, type SettingsTab } from '@/utils/pageTitle'
@@ -240,6 +246,7 @@ const tab = ref<SettingsTab>(settingsTabFromQuery(route.query.tab))
 /// Each tab is its own page, so the heading carries its own summary.
 const tabSubtitles: Record<SettingsTab, string> = {
   users: '控制台账号、角色与密码管理',
+  workspaces: '创建空间并指定服务器上的脚本目录',
   general: 'Agent 上报、日志回传、数据保留、连续失败保护、运行时与备份恢复',
   nodes: '控制平面进程本身的状态与运行日志',
 }

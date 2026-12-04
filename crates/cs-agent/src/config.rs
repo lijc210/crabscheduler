@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,15 +13,19 @@ use tracing_subscriber::EnvFilter;
 
 use crate::logs::{CaptureLayer, LogBuffer};
 
+/// Environment file read at startup when the binary runs from a directory that
+/// contains one. It only sets `CS_*` variables; exported values still win.
+const ENV_FILE: &str = ".env";
+
 /// Concurrency used when neither the environment nor a flag sets it.
 pub const DEFAULT_CAPACITY: usize = 8;
 
 /// Everything the executor needs before it can register.
 ///
-/// Values come from, in order of precedence: command-line flags, `CS_*`
-/// environment variables, then built-in defaults. There is deliberately no
-/// configuration file: container, Helm and bare-metal deployments all set the
-/// same environment variables, so one set of docs and one code path cover them.
+/// Values come from, in order of precedence: command-line flags, exported `CS_*`
+/// variables, `CS_*` entries in the current directory's `.env`, then built-in
+/// defaults. There is no schema-based config file: container, Helm and
+/// bare-metal deployments all use the same environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Base URL of the control plane.
@@ -52,14 +57,19 @@ pub struct Config {
 
 impl Config {
     /// Resolve the configuration from the process arguments and environment.
+    ///
+    /// A `.env` in the current directory is read as a fallback for variables
+    /// that are not exported. A missing file is fine; a malformed one is a
+    /// startup error so a typo cannot silently change the deployment.
     pub fn load() -> anyhow::Result<Self> {
-        Self::resolve(Args::parse(), EnvVars::from_process())
+        let vars = EnvVars::from_process()?;
+        Self::resolve(Args::parse(), vars)
     }
 
     /// Same as [`Config::load`], from an explicit argument list.
     ///
     /// Tests and embedders use this to stay independent of the process
-    /// environment; it panics on invalid input, like `clap` does.
+    /// environment and `.env`; it panics on invalid input, like `clap` does.
     pub fn from_argv<I, T>(args: I) -> Self
     where
         I: IntoIterator<Item = T>,
@@ -119,12 +129,12 @@ impl Config {
     }
 }
 
-/// Settings read from `CS_*` environment variables.
+/// Settings read from `CS_*` variables, including entries from `.env`.
 ///
 /// This is the only configuration source for container and Helm deployments.
-/// Only [`Config::load`] reads the process environment; [`Config::from_argv`]
-/// passes an empty set, so tests and embedders stay independent of whatever the
-/// caller has exported.
+/// Only [`Config::load`] reads the process environment and `.env`;
+/// [`Config::from_argv`] passes an empty set, so tests and embedders stay
+/// independent of the caller's setup.
 #[derive(Debug, Default)]
 struct EnvVars {
     server_url: Option<String>,
@@ -141,26 +151,60 @@ struct EnvVars {
 }
 
 impl EnvVars {
-    fn from_process() -> Self {
+    fn from_process() -> anyhow::Result<Self> {
+        Ok(Self::from_dotenv(&read_dotenv()?))
+    }
+
+    fn from_dotenv(dotenv: &BTreeMap<String, String>) -> Self {
         Self {
-            server_url: var("CS_SERVER_URL"),
-            data_dir: var("CS_DATA_DIR").map(PathBuf::from),
-            token: var("CS_AGENT_TOKEN"),
-            name: var("CS_AGENT_NAME"),
-            labels: var("CS_AGENT_LABELS"),
-            capacity: var("CS_AGENT_CAPACITY"),
-            allow_plaintext_release_hosts: var("CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS"),
-            log: var("CS_LOG"),
+            server_url: var("CS_SERVER_URL", dotenv),
+            data_dir: var("CS_DATA_DIR", dotenv).map(PathBuf::from),
+            token: var("CS_AGENT_TOKEN", dotenv),
+            name: var("CS_AGENT_NAME", dotenv),
+            labels: var("CS_AGENT_LABELS", dotenv),
+            capacity: var("CS_AGENT_CAPACITY", dotenv),
+            allow_plaintext_release_hosts: var("CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS", dotenv),
+            log: var("CS_LOG", dotenv),
         }
     }
+}
+
+/// Parse a `.env` file without mutating the process environment. Exported
+/// variables stay authoritative, so Compose/Kubernetes values cannot be
+/// replaced by a file left in the working directory.
+fn read_dotenv() -> anyhow::Result<BTreeMap<String, String>> {
+    let file = match std::fs::File::open(ENV_FILE) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("cannot read `{ENV_FILE}` in the current directory")));
+        }
+    };
+    parse_dotenv(file)
+}
+
+/// dotenvy's iterator also supports `export`, quotes, comments and `$OTHER_VAR`
+/// substitution. The first assignment of a key wins, matching `dotenvy::from_path`.
+fn parse_dotenv(reader: impl Read) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for entry in dotenvy::from_read_iter(reader) {
+        let (key, value) =
+            entry.with_context(|| format!("cannot parse `{ENV_FILE}` in the current directory"))?;
+        values.entry(key).or_insert(value);
+    }
+    Ok(values)
 }
 
 /// Read one variable, treating an empty value as unset: compose interpolations
 /// such as `${CS_LOG:-}` easily produce empty strings, and an empty `server_url`
 /// would be worse than falling back to the default.
-fn var(name: &str) -> Option<String> {
+fn var(name: &str, dotenv: &BTreeMap<String, String>) -> Option<String> {
     std::env::var(name)
         .ok()
+        .or_else(|| dotenv.get(name).cloned())
         .filter(|value| !value.trim().is_empty())
 }
 
@@ -285,6 +329,9 @@ pub fn init_tracing(level: &str) -> Arc<LogBuffer> {
 mod tests {
     use super::*;
 
+    // Several tests touch `CS_*` process variables; keep them from racing.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn resolve(values: &[&str]) -> anyhow::Result<Config> {
         let mut argv = vec!["cs-agent".to_string()];
         argv.extend(values.iter().map(|value| value.to_string()));
@@ -389,6 +436,55 @@ mod tests {
         assert_eq!(config.server_url, "http://flag.invalid:8080");
         assert_eq!(config.capacity, 2);
         assert_eq!(config.log, "trace");
+    }
+
+    #[test]
+    fn dotenv_supplies_values() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file = parse_dotenv(std::io::Cursor::new(
+            "CS_SERVER_URL=http://dotenv.invalid:8080\n\
+             CS_AGENT_TOKEN=file-token\n\
+             CS_AGENT_CAPACITY=4\n\
+             CS_LOG=debug\n",
+        ))
+        .unwrap();
+        let config = Config::resolve(
+            Args::parse_from(["cs-agent".to_string()]),
+            EnvVars::from_dotenv(&file),
+        )
+        .unwrap();
+        assert_eq!(config.server_url, "http://dotenv.invalid:8080");
+        assert_eq!(config.token, "file-token");
+        assert_eq!(config.capacity, 4);
+        assert_eq!(config.log, "debug");
+    }
+
+    #[test]
+    fn exported_environment_wins_over_dotenv() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file = parse_dotenv(std::io::Cursor::new(
+            "CS_SERVER_URL=http://dotenv.invalid:8080\nCS_AGENT_TOKEN=file-token\n",
+        ))
+        .unwrap();
+        std::env::set_var("CS_SERVER_URL", "http://exported.invalid:9090");
+        let vars = EnvVars::from_dotenv(&file);
+        std::env::remove_var("CS_SERVER_URL");
+        let config = Config::resolve(Args::parse_from(["cs-agent".to_string()]), vars).unwrap();
+        assert_eq!(config.server_url, "http://exported.invalid:9090");
+        assert_eq!(config.token, "file-token");
+    }
+
+    #[test]
+    fn malformed_dotenv_is_rejected() {
+        let error = format!(
+            "{:#}",
+            parse_dotenv(std::io::Cursor::new("CS_SERVER_URL\n")).unwrap_err()
+        );
+        assert!(error.contains("cannot parse"), "{error}");
     }
 
     #[test]

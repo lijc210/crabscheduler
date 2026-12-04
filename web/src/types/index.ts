@@ -475,4 +475,30 @@ export interface WorkspaceCatalog {
   defaultId: string | null
   ids: string[]
   gitRepositories: Record<string, boolean | null>
+  infos?: WorkspaceInfo[]
+}
+
+export interface WorkspaceInfo {
+  /** Auto-increment primary key; `name` is the external identifier. */
+  id: number
+  name: string
+  scriptRoot: string
+  isDefault: boolean
+  createdAt: string
+}
+
+export interface CreateWorkspaceRequest {
+  name: string
+  scriptRoot: string
+}
+
+/** How the console is served, and what to fix when the session cookie cannot work. */
+export interface ConsoleSecurity {
+  env: 'production' | 'dev'
+  /** Session cookie carries `Secure`. */
+  cookieSecure: boolean
+  /** This request arrived over HTTPS, or from a loopback host. */
+  secureRequest: boolean
+  /** Always-shown, actionable messages; empty when nothing is wrong. */
+  warnings: string[]
 }

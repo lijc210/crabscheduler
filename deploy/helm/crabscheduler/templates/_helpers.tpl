@@ -132,9 +132,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- fail "server.env 只能是 production 或 dev" -}}
 {{- end -}}
 {{- end -}}
-{{- if and (eq (toString .Values.server.env) "production") (not .Values.server.cookieSecure) -}}
-{{- fail "server.env = production 时 server.cookieSecure 必须为 true，且控制台需经 HTTPS 访问；本机明文体验请设 server.env = dev。" -}}
-{{- end -}}
+
 {{- if not .Values.server.workspaces -}}
 {{- fail "server.workspaces 至少要有一个工作空间" -}}
 {{- end -}}
@@ -145,7 +143,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- fail "server.workspaces 的每一项都必须有 id" -}}
 {{- end -}}
 {{- if has .id $ids -}}
-{{- fail (printf "工作空间 id %q 重复：id 是 CS_WORKSPACES 的键，必须唯一" .id) -}}
+{{- fail (printf "工作空间 id %q 重复：id 必须唯一" .id) -}}
 {{- end -}}
 {{- $ids = append $ids .id -}}
 {{- if not .mountPath -}}

@@ -48,12 +48,14 @@ async fn json_body(response: Response) -> Value {
 }
 
 async fn login(app: &Router, username: &str, password: &str, expected: StatusCode) -> Response {
+    // Most fixtures run with cookie_secure=true, so they must look like an HTTPS
+    // request to reach the handler. The plaintext case has its own test below.
     send(
         app,
         "POST",
         "/auth/login",
         json!({"username":username,"password":password}),
-        &[],
+        &[("x-forwarded-proto", "https")],
         expected,
     )
     .await
@@ -66,6 +68,90 @@ fn session(response: &Response) -> String {
     }
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     cookie.split(';').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn cookie_transport_policy_is_reported_at_login() {
+    use StatusCode as S;
+    const PASSWORD: &str = "transport-test-password";
+
+    async fn app_with_cookie(dir: &std::path::Path, secure: bool) -> Router {
+        let config = Config::from_argv([
+            "cs-server".into(),
+            "--env".into(),
+            "production".into(),
+            "--scripts-dir".into(),
+            json!({"default": dir.join("scripts")}).to_string(),
+            "--agent-token".into(),
+            "transport-test-agent-token".into(),
+            "--cookie-secure".into(),
+            secure.to_string(),
+            "--data-dir".into(),
+            dir.join(format!("data-{secure}")).display().to_string(),
+        ]);
+        let (catalog, states, console) = workspaces::load(config).await.unwrap();
+        let auth = http::ConsoleAuth::new(console.store.clone(), "admin", PASSWORD.into(), secure)
+            .await
+            .unwrap();
+        http::workspace_router(catalog, states, auth, console)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Secure cookie over plaintext HTTP: only login is rejected, and the body
+    // explains what to change. Other console endpoints keep their 401 meaning.
+    let app = app_with_cookie(dir.path(), true).await;
+    let response = send(
+        &app,
+        "POST",
+        "/auth/login",
+        json!({"username":"admin","password":PASSWORD}),
+        &[],
+        StatusCode::UPGRADE_REQUIRED,
+    )
+    .await;
+    let body = json_body(response).await;
+    assert_eq!(body["error"]["code"], "https_required");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("X-Forwarded-Proto"));
+    send(
+        &app,
+        "GET",
+        "/workspaces",
+        Value::Null,
+        &[],
+        S::UNAUTHORIZED,
+    )
+    .await;
+    let status = json_body(send(&app, "GET", "/security", Value::Null, &[], S::OK).await).await;
+    assert_eq!(status["env"], "production");
+    assert_eq!(status["cookieSecure"], true);
+    assert_eq!(status["secureRequest"], false);
+    assert_eq!(status["warnings"].as_array().unwrap().len(), 1);
+
+    // Plaintext cookie in production is allowed, but the public status endpoint
+    // carries a warning the web login page shows continuously.
+    let app = app_with_cookie(dir.path(), false).await;
+    let response = send(
+        &app,
+        "POST",
+        "/auth/login",
+        json!({"username":"admin","password":PASSWORD}),
+        &[],
+        S::OK,
+    )
+    .await;
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(!cookie.contains("Secure"), "{cookie}");
+    let status = json_body(send(&app, "GET", "/security", Value::Null, &[], S::OK).await).await;
+    assert_eq!(status["cookieSecure"], false);
+    assert_eq!(status["warnings"].as_array().unwrap().len(), 1);
+    assert!(status["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("CS_COOKIE_SECURE"));
 }
 
 #[tokio::test]
@@ -84,14 +170,9 @@ async fn development_console_accepts_local_requests_without_a_session() {
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let auth = http::ConsoleAuth::local_development(
-        states[&catalog.default_id].store.clone(),
-        "admin",
-        false,
-    )
-    .unwrap();
-    let app = http::workspace_router(catalog, states, auth);
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let auth = http::ConsoleAuth::local_development(console.store.clone(), "admin", false).unwrap();
+    let app = http::workspace_router(catalog, states, auth, console);
     let spec = app
         .clone()
         .oneshot(
@@ -194,14 +275,9 @@ async fn development_console_on_a_lan_listener_accepts_ip_hosts_only() {
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let auth = http::ConsoleAuth::local_development(
-        states[&catalog.default_id].store.clone(),
-        "admin",
-        true,
-    )
-    .unwrap();
-    let app = http::workspace_router(catalog, states, auth);
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let auth = http::ConsoleAuth::local_development(console.store.clone(), "admin", true).unwrap();
+    let app = http::workspace_router(catalog, states, auth, console);
 
     // A literal address reaches the console when dev mode is bound off loopback.
     let me = send(
@@ -256,16 +332,11 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
         "--data-dir".into(),
         dir.path().join("data").display().to_string(),
     ]);
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let auth = http::ConsoleAuth::new(
-        states[&catalog.default_id].store.clone(),
-        "admin",
-        ADMIN_PASSWORD.into(),
-        true,
-    )
-    .await
-    .unwrap();
-    let app = http::workspace_router(catalog, states, auth);
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let auth = http::ConsoleAuth::new(console.store.clone(), "admin", ADMIN_PASSWORD.into(), true)
+        .await
+        .unwrap();
+    let app = http::workspace_router(catalog, states, auth, console);
 
     send(&app, "GET", "/health", Value::Null, &[], S::OK).await;
     for path in [
@@ -602,16 +673,16 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
 }
 
 async fn start_app(config: Config) -> Router {
-    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let auth = http::ConsoleAuth::new(
-        states[&catalog.default_id].store.clone(),
+        console.store.clone(),
         "admin",
         "test-admin-password".into(),
         true,
     )
     .await
     .unwrap();
-    http::workspace_router(catalog, states, auth)
+    http::workspace_router(catalog, states, auth, console)
 }
 
 #[tokio::test]

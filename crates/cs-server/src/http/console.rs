@@ -12,14 +12,13 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use cs_core::api::{
     AgentAccessOption, AgentAccessOptions, AgentLabelGrant, ConsoleIdentity, ConsoleUser,
-    WorkspaceCatalog,
 };
 use cs_core::{release::sha256, CsError};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::workspaces::Workspaces;
+use crate::workspaces::WorkspaceRegistry;
 use crate::{error::ApiError, Store};
 
 const COOKIE: &str = "cs_session";
@@ -421,14 +420,15 @@ pub(super) async fn require_workspace(
     responses((status = 200, description = "Workspace IDs visible to this user", body = serde_json::Value))
 )]
 pub(super) async fn workspaces(
-    Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
     Extension(access): Extension<Access>,
 ) -> Json<serde_json::Value> {
+    let catalog = registry.catalog().await;
     let ids: Vec<&String> = catalog.ids.iter().filter(|id| access.allows(id)).collect();
-    let default = if access.allows(&catalog.default_id) {
-        Some(&catalog.default_id)
-    } else {
-        ids.first().copied()
+    let default = match &catalog.default_id {
+        Some(id) if access.allows(id) => Some(id),
+        // 还没有空间、或当前用户无权访问默认空间时，退回第一个可见空间。
+        _ => ids.first().copied(),
     };
     let git: std::collections::BTreeMap<_, _> = catalog
         .git_repositories
@@ -446,10 +446,11 @@ pub(super) async fn workspaces(
     responses((status = 200, description = "Nodes and task labels available for user grants", body = AgentAccessOptions))
 )]
 pub(super) async fn agent_access_options(
-    Extension(states): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
 ) -> Result<Json<AgentAccessOptions>, ApiError> {
     let mut agents = Vec::new();
     let mut labels = std::collections::BTreeSet::new();
+    let states = registry.snapshot().await;
     let state = states
         .values()
         .next()
@@ -474,7 +475,11 @@ pub(super) async fn agent_access_options(
     }))
 }
 
-fn valid_grants(catalog: &WorkspaceCatalog, mut ids: Vec<String>) -> Result<String, ApiError> {
+async fn valid_grants(
+    registry: &WorkspaceRegistry,
+    mut ids: Vec<String>,
+) -> Result<String, ApiError> {
+    let catalog = registry.catalog().await;
     ids.sort_unstable();
     ids.dedup();
     if !ids.iter().all(|id| catalog.ids.contains(id)) {
@@ -483,7 +488,10 @@ fn valid_grants(catalog: &WorkspaceCatalog, mut ids: Vec<String>) -> Result<Stri
     serde_json::to_string(&ids).map_err(internal)
 }
 
-async fn valid_agent_ids(states: &Workspaces, mut ids: Vec<String>) -> Result<String, ApiError> {
+async fn valid_agent_ids(
+    registry: &WorkspaceRegistry,
+    mut ids: Vec<String>,
+) -> Result<String, ApiError> {
     ids.sort_unstable();
     ids.dedup();
     let requested = ids
@@ -491,6 +499,7 @@ async fn valid_agent_ids(states: &Workspaces, mut ids: Vec<String>) -> Result<St
         .cloned()
         .collect::<std::collections::HashSet<_>>();
     let mut found = std::collections::HashSet::new();
+    let states = registry.snapshot().await;
     let state = states
         .values()
         .next()
@@ -703,13 +712,12 @@ pub(super) async fn users(
 )]
 pub(super) async fn create(
     State(auth): State<ConsoleAuth>,
-    Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
-    Extension(states): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
     Json(input): Json<UserCreate>,
 ) -> Result<(StatusCode, Json<ConsoleUser>), ApiError> {
     let name = auth.managed_name(&input.credentials.username)?;
-    let ids = valid_grants(&catalog, input.workspace_ids)?;
-    let agent_ids = valid_agent_ids(&states, input.agent_ids).await?;
+    let ids = valid_grants(&registry, input.workspace_ids).await?;
+    let agent_ids = valid_agent_ids(&registry, input.agent_ids).await?;
     let agent_labels = valid_agent_labels(input.agent_labels)?;
     let _guard = auth.0.credentials.lock().await;
     let hash = new_hash(input.credentials.password).await?;
@@ -746,18 +754,17 @@ pub(super) async fn create(
 )]
 pub(super) async fn update(
     State(auth): State<ConsoleAuth>,
-    Extension(catalog): Extension<Arc<WorkspaceCatalog>>,
-    Extension(states): Extension<Arc<Workspaces>>,
+    Extension(registry): Extension<WorkspaceRegistry>,
     Path(name): Path<String>,
     Json(input): Json<UserUpdate>,
 ) -> Result<Json<ConsoleUser>, ApiError> {
     let name = auth.managed_name(&name)?;
-    let grants = input
-        .workspace_ids
-        .map(|ids| valid_grants(&catalog, ids))
-        .transpose()?;
+    let grants = match input.workspace_ids {
+        Some(ids) => Some(valid_grants(&registry, ids).await?),
+        None => None,
+    };
     let agent_grants = match input.agent_ids {
-        Some(ids) => Some(valid_agent_ids(&states, ids).await?),
+        Some(ids) => Some(valid_agent_ids(&registry, ids).await?),
         None => None,
     };
     let label_grants = input.agent_labels.map(valid_agent_labels).transpose()?;

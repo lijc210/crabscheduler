@@ -22,7 +22,7 @@ fn apply_filters(listing: &mut ScriptListResponse, filters: &ScriptFilters) -> i
     responses((status = 200, description = "Script tree and publication metadata; `hiddenCount` counts files hidden by the global rules", body = ScriptListResponse))
 )]
 pub async fn list(State(state): State<AppState>) -> Result<Json<ScriptListResponse>, ApiError> {
-    let mut listing = state.scripts.list().await?;
+    let mut listing = state.scripts()?.list().await?;
     listing.release_enabled = true;
     listing.version_source = Some(state.script_source);
     if let Some(manifest) = state.store.active_release().await? {
@@ -52,7 +52,7 @@ pub async fn create(
     State(state): State<AppState>,
     Json(request): Json<ScriptPath>,
 ) -> Result<(StatusCode, Json<ScriptDetail>), ApiError> {
-    let saved = state.scripts.create(&request.name).await?;
+    let saved = state.scripts()?.create(&request.name).await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -68,7 +68,7 @@ pub async fn create_directory(
     State(state): State<AppState>,
     Json(request): Json<ScriptPath>,
 ) -> Result<(StatusCode, Json<ScriptPath>), ApiError> {
-    let name = state.scripts.create_directory(&request.name).await?;
+    let name = state.scripts()?.create_directory(&request.name).await?;
     Ok((StatusCode::CREATED, Json(ScriptPath { name })))
 }
 
@@ -84,7 +84,7 @@ pub async fn get_one(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<ScriptDetail>, ApiError> {
-    Ok(Json(state.scripts.read(&name).await?))
+    Ok(Json(state.scripts()?.read(&name).await?))
 }
 
 #[utoipa::path(
@@ -101,7 +101,7 @@ pub async fn update(
     Path(name): Path<String>,
     Json(request): Json<UpdateScriptRequest>,
 ) -> Result<Json<ScriptDetail>, ApiError> {
-    let saved = state.scripts.write(&name, &request.content).await?;
+    let saved = state.scripts()?.write(&name, &request.content).await?;
     tracing::info!(script = %saved.name, size = saved.size, "script saved");
     Ok(Json(saved))
 }
@@ -118,7 +118,7 @@ pub async fn remove(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.scripts.delete(&name).await?;
+    state.scripts()?.delete(&name).await?;
     tracing::info!(script = %name, "script deleted");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -135,7 +135,7 @@ pub async fn remove_directory(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.scripts.delete_directory(&name).await?;
+    state.scripts()?.delete_directory(&name).await?;
     tracing::info!(directory = %name, "script directory deleted");
     Ok(StatusCode::NO_CONTENT)
 }

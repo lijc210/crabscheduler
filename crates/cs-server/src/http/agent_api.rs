@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::workspaces::Workspaces;
+use crate::workspaces::{WorkspaceRegistry, Workspaces};
 
 /// Register (or re-register) an executor node.
 #[utoipa::path(
@@ -250,6 +250,26 @@ async fn poll_node(
 pub struct BatchState {
     pub default_id: String,
     pub states: Arc<Workspaces>,
+    /// Includes workspaces created after startup.
+    pub registry: WorkspaceRegistry,
+}
+
+impl BatchState {
+    /// Rebuild the batch view from the live registry.
+    ///
+    /// The router is built once, so the captured `states`/`default_id` are the
+    /// startup snapshot. Resolving per request keeps a workspace created right
+    /// after an empty installation usable by agents without a restart.
+    async fn live(&self) -> Result<Self, ApiError> {
+        let default_id = self.registry.default_name().await.ok_or_else(|| {
+            ApiError::conflict("还没有工作空间：请先在控制台创建空间，再启动或等待 Agent 上报")
+        })?;
+        Ok(Self {
+            default_id,
+            states: Arc::new(self.registry.snapshot().await),
+            registry: self.registry.clone(),
+        })
+    }
 }
 
 struct ContactAgent {
@@ -264,7 +284,7 @@ struct ContactAgent {
     responses((status = 200, description = "All configured workspace IDs", body = [String]))
 )]
 pub async fn workspace_ids(State(batch): State<BatchState>) -> Json<Vec<String>> {
-    Json(batch.states.keys().cloned().collect())
+    Json(batch.registry.keys().await)
 }
 
 #[utoipa::path(
@@ -279,6 +299,7 @@ pub async fn contact(
     State(batch): State<BatchState>,
     Json(request): Json<AgentContactRequest>,
 ) -> Result<Json<AgentContactResponse>, ApiError> {
+    let batch = batch.live().await?;
     validate_contact(&batch, &request)?;
     ensure_supported_protocol(&batch, &request).await?;
     if !request.long_poll || request.capacity == 0 {
@@ -335,6 +356,7 @@ pub async fn push_logs(
             "invalid agent log batch: too many lines",
         ));
     }
+    let batch = batch.live().await?;
     let state = &batch.states[&batch.default_id];
     let agent = state.primary_store.get_agent(request.agent_id).await?;
     state
@@ -366,6 +388,7 @@ pub async fn push_run_logs(
             "invalid run log batch: too many lines",
         ));
     }
+    let batch = batch.live().await?;
     let state = &batch.states[&batch.default_id];
     let agent = state.primary_store.get_agent(request.agent_id).await?;
     let streams = &state.run_log_streams;
@@ -568,13 +591,13 @@ async fn contact_once(
             cancelled_run_ids: Vec::new(),
             error: None,
         };
-        if let Some(state) = batch.states.get(&reply.workspace_id) {
+        if let Some(state) = batch.registry.get(&reply.workspace_id).await {
             // Batch agents are protocol v2 by this point. An absent
             // `readyReleases` means the node deliberately disabled release
             // sync, not that an older client omitted an unknown field.
             let reports = Some(entry.releases.ready_releases.is_some());
             if let Err(err) = contact_workspace(
-                state,
+                &state,
                 &agent,
                 entry,
                 &mut reply,
@@ -747,4 +770,52 @@ pub async fn submit_result(
     );
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// State for the legacy single-workspace agent endpoints.
+///
+/// The router is built once, so binding those routes to the startup default
+/// workspace would mean "create the first workspace, then restart the server
+/// before an agent can register". Resolving the default workspace per request
+/// keeps an empty installation usable as soon as the space exists.
+#[derive(Clone)]
+pub struct LegacyState {
+    pub registry: WorkspaceRegistry,
+}
+
+impl LegacyState {
+    async fn state(&self) -> Result<AppState, ApiError> {
+        self.registry
+            .default_state()
+            .await
+            .ok_or_else(|| ApiError::conflict("还没有工作空间：请先在控制台创建空间，再启动 Agent"))
+    }
+}
+
+pub async fn legacy_register(
+    State(legacy): State<LegacyState>,
+    Json(request): Json<AgentRegisterRequest>,
+) -> Result<(StatusCode, Json<AgentRegisterResponse>), ApiError> {
+    register(State(legacy.state().await?), Json(request)).await
+}
+
+pub async fn legacy_heartbeat(
+    State(legacy): State<LegacyState>,
+    Json(request): Json<HeartbeatRequest>,
+) -> Result<Response, ApiError> {
+    heartbeat(State(legacy.state().await?), Json(request)).await
+}
+
+pub async fn legacy_poll(
+    State(legacy): State<LegacyState>,
+    Json(request): Json<PollRequest>,
+) -> Result<Response, ApiError> {
+    poll(State(legacy.state().await?), Json(request)).await
+}
+
+pub async fn legacy_submit_result(
+    State(legacy): State<LegacyState>,
+    Json(request): Json<TaskResultRequest>,
+) -> Result<StatusCode, ApiError> {
+    submit_result(State(legacy.state().await?), Json(request)).await
 }

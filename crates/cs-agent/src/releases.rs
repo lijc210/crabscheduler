@@ -111,7 +111,10 @@ pub async fn install_cached(
         "invalid release source or version"
     );
     let prefix = if let Some(id) = workspace {
-        ensure!(cs_core::api::valid_workspace_id(id), "invalid workspace ID");
+        ensure!(
+            cs_core::api::valid_workspace_name(id),
+            "invalid workspace name"
+        );
         format!("/api/v1/workspaces/{id}")
     } else {
         "/api/v1".into()
@@ -122,13 +125,23 @@ pub async fn install_cached(
     validate(&manifest, commit)?;
 
     let root = {
-        fs::create_dir_all(root).await?;
-        fs::canonicalize(root).await?
+        fs::create_dir_all(root)
+            .await
+            .with_context(|| format!("cannot create the release cache `{}`", root.display()))?;
+        fs::canonicalize(root)
+            .await
+            .with_context(|| format!("cannot resolve the release cache `{}`", root.display()))?
     };
     let blobs = root.join("blobs");
     let versions = root.join("versions");
-    fs::create_dir_all(&blobs).await?;
-    fs::create_dir_all(&versions).await?;
+    for directory in [&blobs, &versions] {
+        fs::create_dir_all(directory).await.with_context(|| {
+            format!(
+                "cannot create the release cache subdirectory `{}`",
+                directory.display()
+            )
+        })?;
+    }
     let destination = versions.join(commit);
     if fs::symlink_metadata(&destination).await.is_ok() {
         verify(&destination, &manifest).await.context("cached release is damaged; stop the agent and remove that version directory before retrying")?;

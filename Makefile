@@ -35,20 +35,33 @@ clippy:
 fmt:
 	cargo fmt --all
 
-# 本机开发不需要任何配置文件：默认给一组本地值（dev 免登录、固定开发令牌、
-# ./data/local-* 作为数据目录，避免和容器那套 /data 路径冲突）。想改就导出同名变量。
+# 本机开发不需要任何配置文件：本地值全部由这里给出（dev 免登录、固定开发令牌、
+# 数据目录见下面的 CS_DATA_DIR）。进程环境变量优先于 .env，所以下面每个会影响本机行为
+# 的键都显式赋值，让根目录那份 compose 用的 .env（0.0.0.0 监听、容器主机名、同名节点、
+# 8 并发、容器标签）不会漏到本机进程里。想改本机值用 `make run CS_BIND=...`，
+# 或 `CS_BIND=... make run`；不要改 .env，那是给 docker compose 的。
+#
+# 空库（新的 CS_DATA_DIR）不会自动创建空间：登录后按页面引导创建第一个，
+# 脚本目录填仓库根的 ./scripts（已存在）。
 DEV_TOKEN = dev-local-token-0123456789abcdef
 
 run:
 	CS_ENV=$${CS_ENV:-dev} CS_COOKIE_SECURE=$${CS_COOKIE_SECURE:-false} \
+	CS_BIND=$${CS_BIND:-127.0.0.1:8080} \
 	CS_AGENT_TOKEN=$${CS_AGENT_TOKEN:-$(DEV_TOKEN)} \
-	CS_DATA_DIR=$${CS_DATA_DIR:-data/local-server} \
+	CS_DATA_DIR=$${CS_DATA_DIR:-data/crabscheduler-server} \
 	CS_LOG=$${CS_LOG:-info} \
 	cargo run -p cs-server
 
+# CS_AGENT_CAPACITY / CS_AGENT_LABELS 赋空值：空值被视为未设置，于是走内置默认，
+# 同时挡住 .env 里的容器取值（.env 的 JSON 数组写法还会让 dotenvy 吃掉双引号）。
 agent:
 	CS_AGENT_TOKEN=$${CS_AGENT_TOKEN:-$(DEV_TOKEN)} \
-	CS_DATA_DIR=$${CS_DATA_DIR:-data/local-agent} \
+	CS_SERVER_URL=$${CS_SERVER_URL:-http://127.0.0.1:8080} \
+	CS_AGENT_NAME=$${CS_AGENT_NAME:-local-dev} \
+	CS_AGENT_CAPACITY= CS_AGENT_LABELS= \
+	CS_DATA_DIR=$${CS_DATA_DIR:-data/crabscheduler-agent} \
+	CS_LOG=$${CS_LOG:-info} \
 	cargo run -p cs-agent
 
 web-install:

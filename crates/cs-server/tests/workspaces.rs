@@ -76,7 +76,7 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
     drop(legacy_store);
 
     let roots = json!({"default":default,"ops":ops});
-    let (_catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let (_catalog, states, _console) = workspaces::load(config(base, &roots)).await.unwrap();
     let global_agent = states["default"]
         .store
         .find_agent_by_name("legacy-node")
@@ -113,9 +113,81 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
 async fn console_app(
     catalog: cs_core::api::WorkspaceCatalog,
     states: workspaces::Workspaces,
+    console: cs_server::state::AppState,
 ) -> Router {
-    let auth = common::auth(&states[&catalog.default_id].store).await;
-    common::authenticated(http::workspace_router(catalog, states, auth)).await
+    let auth = common::auth(&console.store).await;
+    common::authenticated(http::workspace_router(catalog, states, auth, console)).await
+}
+
+#[tokio::test]
+async fn admin_creates_workspaces_and_checks_the_script_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let default = base.join("default-scripts");
+    let ops = base.join("ops-scripts");
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default": default})))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states, console).await;
+
+    let missing = post(
+        &app,
+        "/admin/workspaces",
+        json!({
+            "name": "ops",
+            "scriptRoot": base.join("does-not-exist"),
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("脚本目录不存在"),
+        "{missing}"
+    );
+
+    let created = post(
+        &app,
+        "/admin/workspaces",
+        json!({"name": "ops", "scriptRoot": ops}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(created["name"], "ops");
+    assert!(created["id"].is_i64(), "{created}");
+    assert_eq!(created["isDefault"], false);
+
+    let catalog = get(&app, "/workspaces").await;
+    let ids = catalog["ids"].as_array().unwrap();
+    assert!(ids.iter().any(|id| id == "default"));
+    assert!(ids.iter().any(|id| id == "ops"));
+
+    let scripts = get(&app, "/workspaces/ops/scripts").await;
+    assert_eq!(
+        scripts["dir"],
+        json!(ops.canonicalize().unwrap().to_string_lossy()),
+        "{scripts}"
+    );
+
+    let duplicate = post(
+        &app,
+        "/admin/workspaces",
+        json!({"name": "second", "scriptRoot": ops}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(
+        duplicate["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("已被其他空间使用"),
+        "{duplicate}"
+    );
 }
 
 const TOKEN: &str = "workspace-integration-test-token";
@@ -165,7 +237,7 @@ async fn agents_are_merged_by_name_when_the_server_starts() {
     .unwrap();
     pool.close().await;
 
-    let (_catalog, states) = workspaces::load(config(base, &json!({"default": default})))
+    let (_catalog, states, _console) = workspaces::load(config(base, &json!({"default": default})))
         .await
         .unwrap();
     let agents = states["default"].store.list_agents().await.unwrap();
@@ -256,8 +328,8 @@ async fn agent_long_poll_returns_as_soon_as_a_run_is_queued() {
     let root = temp.path().join("scripts");
     std::fs::create_dir(&root).unwrap();
     let config = config(temp.path(), &json!({"default":root}));
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     let job = post(
         &app,
         "/jobs",
@@ -302,8 +374,8 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
     std::fs::create_dir(&default).unwrap();
     std::fs::create_dir(&ops).unwrap();
     let config = config(temp.path(), &json!({"default":default,"ops":ops}));
-    let (catalog, states) = workspaces::load(config.clone()).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config.clone()).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     let runtimes = json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"}}]);
     let saved_runtimes = json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"},"inUse":false}]);
     let settings = "/settings/execution-runtimes";
@@ -328,8 +400,8 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
     let job_path = format!("{jobs}/{}", job["id"].as_str().unwrap());
     drop(app);
 
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     assert_eq!(
         get(&app, settings).await,
         json!([{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"},"inUse":true}])
@@ -366,7 +438,7 @@ async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
     std::fs::create_dir(&default_root).unwrap();
     std::fs::create_dir(&ops_root).unwrap();
     let config = config(temp.path(), &json!({"default":default_root,"ops":ops_root}));
-    let (catalog, states) = workspaces::load(config.clone()).await.unwrap();
+    let (catalog, states, console) = workspaces::load(config.clone()).await.unwrap();
     let mut files = Vec::new();
     for (workspace, index) in [("default", 1), ("default", 2), ("default", 3), ("ops", 2)] {
         let content = [index];
@@ -394,11 +466,8 @@ async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
             .unwrap();
     }
 
-    let cleanup = cs_server::scheduler::Scheduler::spawn_retention(
-        states.clone(),
-        catalog.default_id.clone(),
-    );
-    let app = console_app(catalog, states).await;
+    let cleanup = cs_server::scheduler::Scheduler::spawn_retention(states.clone(), console.clone());
+    let app = console_app(catalog, states, console).await;
     assert!(files[0].exists());
     let policy = json!({"runRetentionDays":0,"scriptReleaseRetentionCount":1,"agentReleaseRetentionCount":5});
     let saved = call(
@@ -418,10 +487,10 @@ async fn release_retention_sweeps_shared_files_after_checking_all_workspaces() {
     )
     .await;
     assert_eq!(report["releaseRetentionCount"], 5);
-    let (catalog, states) = workspaces::load(config).await.unwrap();
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
     assert_eq!(
         get(
-            &console_app(catalog, states).await,
+            &console_app(catalog, states, console).await,
             "/settings/agent-heartbeat"
         )
         .await["retention"],
@@ -446,8 +515,8 @@ async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
     let root = temp.path().join("default");
     std::fs::create_dir(&root).unwrap();
     let config = config(temp.path(), &json!({"default":root}));
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
 
     let policy = get(&app, "/backups/policy").await;
     assert_eq!(policy["intervalHours"], 24);
@@ -515,8 +584,8 @@ async fn workflow_backups_keep_dependencies_and_chain_legacy_documents() {
     let root = temp.path().join("default");
     std::fs::create_dir(&root).unwrap();
     let config = config(temp.path(), &json!({"default":root}));
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
 
     let workflow = post(
         &app,
@@ -624,11 +693,11 @@ async fn node_filters_and_run_heartbeats_follow_assignments() {
     let base = temp.path();
     let scripts = base.join("scripts");
     std::fs::create_dir(&scripts).unwrap();
-    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default":scripts})))
         .await
         .unwrap();
     let store = states["default"].store.clone();
-    let app = console_app(catalog, states).await;
+    let app = console_app(catalog, states, console).await;
     let registration = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
     let agent = registration["agentId"].as_str().unwrap();
 
@@ -725,10 +794,11 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
     let temp = tempfile::tempdir().unwrap();
     let scripts = temp.path().join("scripts");
     std::fs::create_dir(&scripts).unwrap();
-    let (catalog, states) = workspaces::load(config(temp.path(), &json!({"default":scripts})))
-        .await
-        .unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) =
+        workspaces::load(config(temp.path(), &json!({"default":scripts})))
+            .await
+            .unwrap();
+    let app = console_app(catalog, states, console).await;
     let contact = |name: &str, zone: &str, capacity| {
         let mut request = batch(capacity, json!([{}]));
         request["registration"]["name"] = json!(name);
@@ -818,10 +888,11 @@ async fn agent_capacity_can_raise_and_lower_the_shared_workspace_budget() {
     let (default, ops) = (base.join("default"), base.join("ops"));
     std::fs::create_dir(&default).unwrap();
     std::fs::create_dir(&ops).unwrap();
-    let (catalog, states) = workspaces::load(config(base, &json!({"default":default,"ops":ops})))
-        .await
-        .unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) =
+        workspaces::load(config(base, &json!({"default":default,"ops":ops})))
+            .await
+            .unwrap();
+    let app = console_app(catalog, states, console).await;
     let report = |free, occupied| {
         let mut request = batch(free, json!([{}, {"workspaceId":"ops"}]));
         request["registration"]["capacity"] = json!(2);
@@ -892,9 +963,9 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     std::fs::create_dir(&default).unwrap();
     std::fs::create_dir(&ops).unwrap();
     let roots = json!({"default":default,"ops":ops});
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let (catalog, states, console) = workspaces::load(config(base, &roots)).await.unwrap();
     let store = states["default"].store.clone();
-    let app = console_app(catalog, states).await;
+    let app = console_app(catalog, states, console).await;
     let initial = post(
         &app,
         "/agent/contact",
@@ -976,9 +1047,9 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     drop(app);
     drop(store);
 
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let (catalog, states, console) = workspaces::load(config(base, &roots)).await.unwrap();
     let store = states["default"].store.clone();
-    let app = console_app(catalog, states).await;
+    let app = console_app(catalog, states, console).await;
     let reply = post(&app, "/agent/contact", batch(1, json!([{}])), S::OK).await;
     assert_eq!(reply["agentId"], id);
     assert_eq!(reply["workspaces"][0]["tasks"], json!([]));
@@ -1040,9 +1111,9 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     std::fs::create_dir(&default).unwrap();
     std::fs::create_dir(&ops).unwrap();
     let roots = json!({"default":default,"ops":ops});
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
+    let (catalog, states, console) = workspaces::load(config(base, &roots)).await.unwrap();
     let ops_state = states["ops"].clone();
-    let app = console_app(catalog, states).await;
+    let app = console_app(catalog, states, console).await;
 
     let initial = get(&app, SETTINGS).await;
     assert_eq!(
@@ -1172,8 +1243,8 @@ async fn heartbeat_settings_are_global_live_and_persistent() {
     drop(ops_state);
     drop(app);
 
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config(base, &roots)).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     assert_eq!(get(&app, SETTINGS).await, saved);
     assert_eq!(
         get(&app, "/workspaces/ops/agents/heartbeat-policy").await,
@@ -1195,7 +1266,7 @@ async fn plain_path_scripts_dir_is_rejected() {
         "[]".to_owned(),
     ] {
         let mut config = config(base, &json!({"default":scripts}));
-        config.scripts_dir = value.clone().into();
+        config.scripts_dir = Some(std::path::PathBuf::from(value.clone()));
         let error = match workspaces::load(config).await {
             Ok(_) => panic!("`{value}` must be rejected"),
             Err(error) => error,
@@ -1208,7 +1279,9 @@ async fn plain_path_scripts_dir_is_rejected() {
 
     // The JSON form of the very same directory loads fine.
     let mut config = config(base, &json!({"default":scripts}));
-    config.scripts_dir = json!({"default": scripts}).to_string().into();
+    config.scripts_dir = Some(std::path::PathBuf::from(
+        json!({"default": scripts}).to_string(),
+    ));
     workspaces::load(config).await.unwrap();
 }
 
@@ -1222,8 +1295,8 @@ async fn workspace_catalog_reports_git_status_and_version_sources() {
     std::fs::create_dir(&plain).unwrap();
 
     let config = config(base, &json!({"default":plain,"repo":repo}));
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     assert_eq!(
         get(&app, "/workspaces").await,
         json!({"defaultId":"default","ids":["default","repo"],"gitRepositories":{"default":false,"repo":true}})
@@ -1243,12 +1316,11 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
         std::fs::create_dir(dir).unwrap();
         std::fs::write(dir.join("run.sh"), format!("#!/bin/sh\n{text}\n")).unwrap();
     }
-    // Start with a single-workspace JSON config (one database), then expand it.
-    let roots = json!({"ops":ops,"default":default});
-    let mut initial = config(base, &roots);
-    initial.scripts_dir = json!({"default": default}).to_string().into();
-    let (catalog, states) = workspaces::load(initial).await.unwrap();
-    let app = console_app(catalog, states).await;
+    // Start with a single workspace; the administrator adds `ops` at runtime.
+    let roots = json!({"default": default});
+    let initial = config(base, &roots);
+    let (catalog, states, console) = workspaces::load(initial).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     let node = post(&app, "/agent/register", json!({"name":"legacy","hostname":"test","os":"unix","arch":"test","version":"old","capacity":1}), StatusCode::OK).await;
     let old_job = post(
         &app,
@@ -1257,10 +1329,14 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
         StatusCode::CREATED,
     )
     .await;
-    drop(app);
+    post(
+        &app,
+        "/admin/workspaces",
+        json!({"name":"ops","scriptRoot":ops}),
+        StatusCode::OK,
+    )
+    .await;
 
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
-    let app = console_app(catalog, states).await;
     assert_eq!(
         get(&app, "/agent/workspaces").await,
         json!(["default", "ops"])
@@ -1472,8 +1548,6 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
             .count(),
         0
     );
-    let swapped = json!({"ops":default,"default":ops});
-    assert!(workspaces::load(config(base, &swapped)).await.is_err());
 }
 
 #[tokio::test]
@@ -1489,8 +1563,8 @@ async fn script_hide_rules_are_global_and_persisted() {
         std::fs::write(root.join("__pycache__/run.cpython-310.pyc"), "bin").unwrap();
     }
     let roots = json!({"default":default,"ops":ops});
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config(base, &roots)).await.unwrap();
+    let app = console_app(catalog, states, console).await;
 
     const FILTERS: &str = "/settings/script-filters";
     // A fresh install starts with the shipped defaults instead of an empty list.
@@ -1537,8 +1611,8 @@ async fn script_hide_rules_are_global_and_persisted() {
     // Hidden files stay reachable for existing jobs.
     assert_eq!(get(&app, "/scripts/run.sh").await["content"], "echo ok\n");
 
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config(base, &roots)).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     assert_eq!(get(&app, FILTERS).await, saved);
     assert_eq!(get(&app, "/workspaces/ops/scripts").await["hiddenCount"], 1);
 
@@ -1554,8 +1628,8 @@ async fn script_hide_rules_are_global_and_persisted() {
     .await;
     assert_eq!(cleared["hidePatterns"], json!([]));
     assert_eq!(get(&app, "/scripts").await["hiddenCount"], 0);
-    let (catalog, states) = workspaces::load(config(base, &roots)).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config(base, &roots)).await.unwrap();
+    let app = console_app(catalog, states, console).await;
     assert_eq!(get(&app, FILTERS).await["hidePatterns"], json!([]));
 }
 
@@ -1567,8 +1641,8 @@ async fn task_backups_export_and_restore_job_groups() {
     let root = temp.path().join("scripts");
     std::fs::create_dir(&root).unwrap();
     let config = config(temp.path(), &json!({"default":root}));
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
 
     let group = post(&app, "/job-groups", json!({"name":"Ops"}), S::CREATED).await;
     let group_id = group["id"].as_str().unwrap().to_owned();
@@ -1665,8 +1739,8 @@ async fn task_restore_reuses_groups_by_name() {
     let root = temp.path().join("scripts");
     std::fs::create_dir(&root).unwrap();
     let config = config(temp.path(), &json!({"default":root}));
-    let (catalog, states) = workspaces::load(config).await.unwrap();
-    let app = console_app(catalog, states).await;
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
 
     let group = post(&app, "/job-groups", json!({"name":"Ops"}), S::CREATED).await;
     let existing_id = group["id"].as_str().unwrap().to_owned();
@@ -1735,10 +1809,10 @@ async fn outdated_agent_protocol_is_rejected_and_flagged() {
     let base = temp.path();
     let scripts = base.join("scripts");
     std::fs::create_dir(&scripts).unwrap();
-    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default":scripts})))
         .await
         .unwrap();
-    let app = console_app(catalog, states).await;
+    let app = console_app(catalog, states, console).await;
 
     let registered = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
     assert!(registered["agentId"].is_string());
@@ -1774,10 +1848,10 @@ async fn agent_logs_are_buffered_and_paged() {
     let base = temp.path();
     let scripts = base.join("scripts");
     std::fs::create_dir(&scripts).unwrap();
-    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default":scripts})))
         .await
         .unwrap();
-    let app = console_app(catalog, states).await;
+    let app = console_app(catalog, states, console).await;
 
     // No console is watching yet, so the node is not asked to stream anything.
     let registered = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
@@ -1861,10 +1935,10 @@ async fn live_run_logs_follow_the_run_lifecycle() {
     let base = temp.path();
     let scripts = base.join("scripts");
     std::fs::create_dir(&scripts).unwrap();
-    let (catalog, states) = workspaces::load(config(base, &json!({"default":scripts})))
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default":scripts})))
         .await
         .unwrap();
-    let app = console_app(catalog, states).await;
+    let app = console_app(catalog, states, console).await;
 
     let job = post(
         &app,
@@ -1942,4 +2016,76 @@ async fn live_run_logs_follow_the_run_lifecycle() {
         S::NOT_FOUND,
     )
     .await;
+}
+
+fn config_without_workspaces(base: &Path) -> Config {
+    Config::from_argv([
+        "cs-server".into(),
+        "--agent-token".into(),
+        TOKEN.into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        base.join("data").display().to_string(),
+        "--backup-dir".into(),
+        base.join("backups").display().to_string(),
+    ])
+}
+
+#[tokio::test]
+async fn empty_installation_starts_without_creating_a_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+
+    let (catalog, states, console) = workspaces::load(config_without_workspaces(base))
+        .await
+        .unwrap();
+    assert!(catalog.ids.is_empty(), "启动不应自动创建空间");
+    assert!(catalog.default_id.is_none(), "没有空间时 defaultId 为 null");
+    assert!(states.is_empty());
+    assert!(console.scripts.is_none(), "没有空间时不存在脚本根");
+    assert!(!base.join("scripts").exists(), "不应自动创建脚本目录");
+
+    let app = console_app(catalog, states, console).await;
+    let catalog = get(&app, "/workspaces").await;
+    assert!(catalog["defaultId"].is_null(), "{catalog}");
+    assert_eq!(catalog["ids"], json!([]));
+    // 未带空间前缀的业务路由仍然是 JSON 404，不会被 SPA fallback 吞掉。
+    let error = call(&app, "GET", "/jobs", Value::Null, StatusCode::NOT_FOUND).await;
+    assert_eq!(error["error"]["code"], "not_found", "{error}");
+}
+
+#[tokio::test]
+async fn the_first_workspace_created_in_the_console_becomes_the_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let scripts = base.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+
+    let (catalog, states, console) = workspaces::load(config_without_workspaces(base))
+        .await
+        .unwrap();
+    let app = console_app(catalog, states, console).await;
+    let created = post(
+        &app,
+        "/admin/workspaces",
+        json!({ "name": "default", "scriptRoot": scripts.display().to_string() }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(created["name"], "default");
+    assert_eq!(created["isDefault"], true, "{created}");
+
+    // 重启（依旧不传 --scripts-dir）：空间从数据库恢复，默认空间与主库绑定也恢复。
+    let (catalog, states, console) = workspaces::load(config_without_workspaces(base))
+        .await
+        .unwrap();
+    assert_eq!(catalog.default_id.as_deref(), Some("default"));
+    assert!(states.contains_key("default"));
+    let app = console_app(catalog, states, console).await;
+    let jobs = get(&app, "/jobs").await;
+    assert!(
+        jobs.is_array() || jobs["items"].is_array(),
+        "首个空间创建后 legacy 路由应可用: {jobs}"
+    );
 }
