@@ -11,6 +11,8 @@ use cs_core::api::{
     MAX_RUN_LOG_LINE_CHARS, RUN_LOG_BUFFER_LINES,
 };
 use cs_core::model::RunStatus;
+#[cfg(unix)]
+use rustix::process::{kill_process_group, Pid, Signal};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -98,6 +100,11 @@ pub async fn execute(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    // Run the task as its own process-group leader so a timeout or a stop can
+    // end everything it started, not only the shell. See [`ProcessTree`].
+    #[cfg(unix)]
+    command.process_group(0);
+
     tracing::info!(run = %task.run_id, job = %task.job_name, command = %task.command, release = ?task.released_script, "starting run");
 
     let mut child = match command.spawn() {
@@ -118,6 +125,10 @@ pub async fn execute(
             )
         }
     };
+
+    // Declared after `child` on purpose: locals drop in reverse order, so the
+    // group is signalled while the child still holds its pid (no pid reuse).
+    let mut tree = ProcessTree::attach(&child);
 
     let stdout_task = tokio::spawn(read_stream(
         child.stdout.take(),
@@ -150,6 +161,7 @@ pub async fn execute(
             Some(format!("failed to wait for command: {err}")),
         ),
         Err(_) => {
+            tree.kill();
             let _ = child.kill().await;
             let _ = child.wait().await;
             (
@@ -159,6 +171,10 @@ pub async fn execute(
             )
         }
     };
+
+    // The task ended on its own or was just killed as a group: leave whatever
+    // it left behind alone and make sure the guard cannot signal anything else.
+    tree.disarm();
 
     let stdout = stdout_task.await.unwrap_or_default();
     let stderr = stderr_task.await.unwrap_or_default();
@@ -232,6 +248,71 @@ fn stopped_result(agent_id: Uuid, task: &TaskAssignment, started: Instant) -> Ta
         stderr: None,
         error: Some("resident task stopped because it is no longer enabled".to_owned()),
         duration_ms: Some(started.elapsed().as_millis() as i64),
+    }
+}
+
+/// Ends a task's whole process tree instead of only the shell that started it.
+///
+/// Scripts routinely start helpers (`server &`, a watcher, a child runtime).
+/// [`tokio::process::Child::kill`] signals only the direct child, so those
+/// helpers outlived a timeout or a stop and kept holding their ports — the next
+/// resident restart then failed with `address already in use`. Every task is
+/// spawned as its own process-group leader (`process_group(0)`), so signalling
+/// the group reaches every descendant.
+///
+/// The guard must be declared *after* the child: locals drop in reverse order,
+/// so the group is signalled while the child still holds its pid, which rules
+/// out the pid being recycled between the kill and the drop of `Child`.
+struct ProcessTree {
+    #[cfg(unix)]
+    pid: u32,
+    armed: bool,
+}
+
+impl ProcessTree {
+    fn attach(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                pid: child.id().unwrap_or_default(),
+                armed: true,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+            Self { armed: true }
+        }
+    }
+
+    /// Signal the whole group. Idempotent, so both the explicit and the drop
+    /// path can call it.
+    fn kill(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        #[cfg(unix)]
+        {
+            // 0 would mean "our own group" and 1 means "everything we may
+            // signal"; neither is ever the pid of a child we spawned.
+            if self.pid > 1 {
+                if let Some(pid) = Pid::from_raw(self.pid as i32) {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                }
+            }
+        }
+    }
+
+    /// The task ended on its own; do not touch what it left running.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -636,6 +717,72 @@ mod tests {
         stop_tx.send(true).unwrap();
         let result = execution.await.unwrap();
         assert_eq!(result.status, RunStatus::Canceled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_resident_task_kills_its_background_children() {
+        // The script backgrounds a helper and then waits. Stopping the task must
+        // end the helper too: `Child::kill` only reaches the shell, and a helper
+        // that survives keeps holding its port, so the next restart fails.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pid_file = dir.path().join("helper.pid");
+        let task = resident_task(format!("sleep 30 & echo $! > {}; wait", pid_file.display()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let execution = tokio::spawn(async move {
+            execute_managed(
+                Uuid::new_v4(),
+                &task,
+                None,
+                LogCapturePolicy::default(),
+                None,
+                stop_rx,
+            )
+            .await
+        });
+
+        let helper = wait_for_pid(&pid_file).await;
+        assert!(process_exists(helper), "helper should be running");
+
+        stop_tx.send(true).unwrap();
+        let result = execution.await.unwrap();
+        assert_eq!(result.status, RunStatus::Canceled);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_exists(helper) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_exists(helper),
+            "background helper survived the stop"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid(path: &std::path::Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse() {
+                    return pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("helper pid file was never written: {}", path.display());
+    }
+
+    /// `kill -0` succeeds for any process we may signal, zombies included.
+    #[cfg(unix)]
+    fn process_exists(pid: i32) -> bool {
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
 
     #[cfg(unix)]
