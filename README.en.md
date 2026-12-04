@@ -122,22 +122,16 @@ troubleshooting are covered in [`docs/kubernetes.md`](docs/kubernetes.md).
 
 Each GitHub Release includes packages for macOS (Intel / Apple silicon), Linux (x86_64 / ARM64), and
 Windows (x86_64). Packages contain the `crabscheduler-server` and `crabscheduler-agent` executables,
-web assets, and a `.env.example` listing every key. Both binaries read a `.env` in the **current
-working directory** at startup; a missing file is fine. Give each process its own directory and
-`.env`: they share one random `CS_AGENT_TOKEN`, but `CS_DATA_DIR` must differ.
+web assets, and a `.env.example` listing every key. Both processes share one random
+`CS_AGENT_TOKEN` and keep their data in separate directories:
 
 ```bash
-mkdir -p server agent
-cp .env.example server/.env
-cp .env.example agent/.env
+cp .env.example .env
+# .env: set CS_AGENT_TOKEN, CS_ADMIN_USERNAME, CS_ADMIN_PASSWORD,
+#       and CS_SERVER_URL=http://127.0.0.1:8080
 
-# server/.env: set CS_AGENT_TOKEN, CS_ADMIN_USERNAME, CS_ADMIN_PASSWORD, and
-#              CS_DATA_DIR to an absolute path under ./server/data
-# agent/.env : set the same CS_AGENT_TOKEN, CS_SERVER_URL=http://127.0.0.1:8080,
-#              and CS_DATA_DIR to an absolute path under ./agent/data
-
-(cd server && ../crabscheduler-server)  # terminal 1: control plane on 127.0.0.1:8080
-(cd agent  && ../crabscheduler-agent)   # terminal 2: execution agent
+./crabscheduler-server --data-dir ./data/server   # terminal 1: control plane on 127.0.0.1:8080
+./crabscheduler-agent  --data-dir ./data/agent    # terminal 2: execution agent
 ```
 
 Exported variables still work and take precedence over `.env`:
@@ -146,17 +140,13 @@ Exported variables still work and take precedence over `.env`:
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)
 export CS_ADMIN_USERNAME=admin
 export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
-export CS_DATA_DIR="$PWD/data"
 
-./crabscheduler-server            # terminal 1: control plane on 127.0.0.1:8080
-export CS_SERVER_URL=http://127.0.0.1:8080
-./crabscheduler-agent             # terminal 2: execution agent
+CS_DATA_DIR="$PWD/data/server" ./crabscheduler-server   # terminal 1: control plane on 127.0.0.1:8080
+CS_DATA_DIR="$PWD/data/agent" CS_SERVER_URL=http://127.0.0.1:8080 ./crabscheduler-agent  # terminal 2
 ```
 
-On Windows, use the corresponding `.exe` files. There is no TOML config file; `.env` is only an
-environment-variable file, and a syntax error is reported at startup. Host-specific values such as
-`CS_AGENT_TOKEN` and `CS_DATA_DIR` must be set explicitly instead of falling back to the
-container-path defaults.
+On Windows, use the corresponding `.exe` files. Host-specific values such as `CS_AGENT_TOKEN` and
+`CS_DATA_DIR` must be set explicitly instead of falling back to the container-path defaults.
 
 Server and agent must be upgraded together: an agent with an outdated protocol is rejected by the
 server (the console flags it next to the agent version) instead of silently going quiet.
@@ -178,7 +168,8 @@ cd web && npm install && npm run dev
 config file is needed. Export a variable to override one, e.g. `CS_LOG=debug make run` or
 `CS_BIND=0.0.0.0:8080 make run`.
 
-Open <http://localhost:5173> (dev mode needs no login) and create an interval job to try it out. In production the server serves the built frontend:
+Open <http://localhost:5173> (dev mode needs no login), create the first workspace in the guided
+setup, then create an interval job to try it out. In production the server serves the built frontend:
 
 ```bash
 make web-build
@@ -193,8 +184,6 @@ paths, so Vue Router history mode works as-is.
 Precedence is **command-line flags, exported `CS_*` variables, `.env` in the current directory,
 then built-in defaults**. There is no TOML config file: Docker Compose, Helm, the standalone
 binaries and local development all use the same variables, and `.env.example` lists every key.
-Both binaries read the current directory's `.env`; separate directories let each process set its
-own `CS_DATA_DIR`.
 
 ```bash
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)

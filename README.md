@@ -110,20 +110,15 @@ helm upgrade --install crabscheduler deploy/helm/crabscheduler \
 
 ### 独立二进制包
 
-每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件、前端静态文件，以及说明全部键的 `.env.example`。两个二进制启动时会读取**当前工作目录**的 `.env`，不存在则使用内置默认值。建议给两个进程各建一个目录和 `.env`：两个进程共用同一个随机 `CS_AGENT_TOKEN`，但 `CS_DATA_DIR` 必须不同。
+每次 GitHub Release 会附带 macOS（Intel / Apple 芯片）、Linux（x86_64 / ARM64）和 Windows（x86_64）压缩包。包内包含 `crabscheduler-server` 和 `crabscheduler-agent` 两个可执行文件、前端静态文件，以及说明全部键的 `.env.example`。两个进程共用同一个随机 `CS_AGENT_TOKEN`，数据目录分开：
 
 ```bash
-mkdir -p server agent
-cp .env.example server/.env
-cp .env.example agent/.env
+cp .env.example .env
+# .env：填 CS_AGENT_TOKEN、CS_ADMIN_USERNAME、CS_ADMIN_PASSWORD，
+#       并设置 CS_SERVER_URL=http://127.0.0.1:8080
 
-# server/.env：填 CS_AGENT_TOKEN、CS_ADMIN_USERNAME、CS_ADMIN_PASSWORD，
-#             并把 CS_DATA_DIR 改成 ./server/data 的绝对路径
-# agent/.env ：填同一个 CS_AGENT_TOKEN，设置 CS_SERVER_URL=http://127.0.0.1:8080，
-#             并把 CS_DATA_DIR 改成 ./agent/data 的绝对路径
-
-(cd server && ../crabscheduler-server)  # 终端 1：控制平面，监听 127.0.0.1:8080
-(cd agent  && ../crabscheduler-agent)   # 终端 2：执行节点
+./crabscheduler-server --data-dir ./data/server   # 终端 1：控制平面，监听 127.0.0.1:8080
+./crabscheduler-agent  --data-dir ./data/agent    # 终端 2：执行节点
 ```
 
 也可以继续用导出的环境变量启动（已导出的值优先于 `.env`）：
@@ -132,14 +127,12 @@ cp .env.example agent/.env
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)
 export CS_ADMIN_USERNAME=admin
 export CS_ADMIN_PASSWORD=$(openssl rand -hex 16)
-export CS_DATA_DIR="$PWD/data"
 
-./crabscheduler-server            # 终端 1：控制平面，监听 127.0.0.1:8080
-export CS_SERVER_URL=http://127.0.0.1:8080
-./crabscheduler-agent             # 终端 2：执行节点
+CS_DATA_DIR="$PWD/data/server" ./crabscheduler-server   # 终端 1：控制平面，监听 127.0.0.1:8080
+CS_DATA_DIR="$PWD/data/agent" CS_SERVER_URL=http://127.0.0.1:8080 ./crabscheduler-agent  # 终端 2
 ```
 
-Windows 使用对应的 `.exe` 文件。这里没有 TOML 配置文件；`.env` 只是环境变量文件，语法错误会在启动时直接报错。`CS_AGENT_TOKEN`、`CS_DATA_DIR` 这类按主机变化的值务必显式给出，否则会落到镜像内那套容器路径默认值。
+Windows 使用对应的 `.exe` 文件。`CS_AGENT_TOKEN`、`CS_DATA_DIR` 这类按主机变化的值务必显式给出，否则会落到镜像内那套容器路径默认值。
 
 Server 与 Agent 需要同时升级：协议版本过旧的 Agent 会被服务端拒绝上报（控制台在「Agent 版本」处标出「版本过旧」），而不是静默失联。
 
@@ -159,7 +152,7 @@ cd web && npm install && npm run dev
 `dev-local-token-0123456789abcdef`，并把数据放在 `data/crabscheduler-server` / `data/crabscheduler-agent`，
 不需要任何配置文件；想换值就导出同名变量再执行，比如 `CS_LOG=debug make run`、`CS_BIND=0.0.0.0:8080 make run`。
 
-打开 <http://localhost:5173>（dev 模式已免登录），再创建一个间隔任务试试。
+打开 <http://localhost:5173>（dev 模式已免登录），先按页面引导创建工作空间，再创建一个间隔任务试试。
 生产模式下前端由服务端托管：
 
 ```bash
@@ -174,7 +167,6 @@ Vue Router 的 history 模式可直接工作。
 
 配置优先级 **命令行参数 > 已导出的 `CS_*` 环境变量 > 当前目录 `.env` > 内置默认值**。没有 TOML
 配置文件：Docker Compose、Helm、独立二进制和本机开发都用同一套环境变量，`.env.example` 是完整的键清单。
-两个二进制启动时都会读取当前目录的 `.env`；把不同进程放到不同目录即可分别设置 `CS_DATA_DIR`。
 
 ```bash
 export CS_AGENT_TOKEN=$(openssl rand -hex 32)
