@@ -28,7 +28,8 @@ use axum::{
     middleware, Extension, Json, Router,
 };
 use cs_core::api::{
-    CreateWorkspaceRequest, WorkspaceCatalog, WorkspaceInfo, MAX_AGENT_BATCH_BYTES,
+    CreateWorkspaceRequest, UpdateWorkspaceRequest, WorkspaceCatalog, WorkspaceInfo,
+    MAX_AGENT_BATCH_BYTES,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -295,6 +296,28 @@ async fn create_workspace(
     Ok(Json(manager.create(request).await?))
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/admin/workspaces/{name}",
+    tag = "Console",
+    security(("ConsoleSession" = [])),
+    request_body = UpdateWorkspaceRequest,
+    params(("name" = String, Path, description = "Current workspace name")),
+    responses(
+        (status = 200, description = "Updated workspace", body = WorkspaceInfo),
+        (status = 400, description = "Invalid name or missing script directory"),
+        (status = 404, description = "Workspace not found"),
+        (status = 409, description = "Name or directory already in use")
+    )
+)]
+async fn update_workspace(
+    State(manager): State<WorkspaceManager>,
+    Path(name): Path<String>,
+    Json(request): Json<UpdateWorkspaceRequest>,
+) -> Result<Json<WorkspaceInfo>, ApiError> {
+    Ok(Json(manager.update(&name, request).await?))
+}
+
 pub fn workspace_router(
     catalog: WorkspaceCatalog,
     states: Workspaces,
@@ -430,6 +453,14 @@ pub fn workspace_router(
                         .layer(DefaultBodyLimit::max(16 * 1024))
                         .layer(middleware::from_fn(auth::require_same_origin)),
                 )
+                .layer(middleware::from_fn(console::require_admin))
+                .with_state(manager.clone()),
+        )
+        .route(
+            "/admin/workspaces/{name}",
+            put(update_workspace)
+                .layer(DefaultBodyLimit::max(16 * 1024))
+                .layer(middleware::from_fn(auth::require_same_origin))
                 .layer(middleware::from_fn(console::require_admin))
                 .with_state(manager.clone()),
         )

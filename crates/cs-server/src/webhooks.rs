@@ -146,7 +146,10 @@ pub(crate) async fn test_send(
 }
 
 /// Run one delivery worker per workspace. A timed lease also recovers claims after a restart.
-pub fn spawn(state: AppState, workspace: String) {
+///
+/// The handle is returned so an edited workspace can retire the worker that
+/// still carries the previous name and script root.
+pub fn spawn(state: AppState, workspace: String) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match deliver_next(&state.store, &state.primary_store, &workspace, send).await {
@@ -156,7 +159,7 @@ pub fn spawn(state: AppState, workspace: String) {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    });
+    })
 }
 
 async fn deliver_next<F>(
@@ -169,21 +172,27 @@ where
     F: Future<Output = anyhow::Result<()>>,
 {
     let pool = &store.pool;
-    let ready: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM webhook_outbox WHERE available_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
-        .fetch_one(pool).await?;
+    let ws = store.ws()?;
+    let ready: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM webhook_outbox WHERE workspace_id = ? AND available_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+    )
+    .bind(ws)
+    .fetch_one(pool).await?;
     if !ready {
         return Ok(false);
     }
-    sqlx::query("DELETE FROM webhook_outbox WHERE attempts >= 3 AND available_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+    sqlx::query("DELETE FROM webhook_outbox WHERE workspace_id = ? AND attempts >= 3 AND available_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+        .bind(ws)
         .execute(pool).await?;
     let item: Option<(i64, String, String, i64)> = sqlx::query_as(
         "UPDATE webhook_outbox SET attempts = attempts + 1,
             available_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+60 seconds')
          WHERE id = (SELECT id FROM webhook_outbox
-                     WHERE available_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND attempts < 3
+                     WHERE workspace_id = ? AND available_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND attempts < 3
                      ORDER BY available_at, id LIMIT 1)
          RETURNING id, webhook_id, payload, attempts",
     )
+    .bind(ws)
     .fetch_optional(pool)
     .await?;
     let Some((id, hook_id, raw, attempts)) = item else {
@@ -254,7 +263,10 @@ mod tests {
     #[tokio::test]
     async fn unsuccessful_delivery_retries_with_the_same_event_id() {
         let primary = Store::connect("sqlite::memory:").await.unwrap();
-        let scoped = Store::connect("sqlite::memory:").await.unwrap();
+        let scoped = Store::connect("sqlite::memory:")
+            .await
+            .unwrap()
+            .with_workspace(1);
         let hook = Webhook {
             id: Uuid::new_v4(),
             name: "Alerts".into(),
@@ -271,7 +283,7 @@ mod tests {
             .await
             .unwrap();
         let enqueue = || {
-            sqlx::query("INSERT INTO webhook_outbox (webhook_id, payload, available_at) VALUES (?, ?, '2000-01-01T00:00:00.000Z')")
+            sqlx::query("INSERT INTO webhook_outbox (workspace_id, webhook_id, payload, available_at) VALUES (1, ?, ?, '2000-01-01T00:00:00.000Z')")
             .bind(hook.id.to_string()).bind(r#"{"runId":"run-1","event":"failed","status":"timeout"}"#)
         };
         enqueue().execute(&scoped.pool).await.unwrap();
@@ -310,7 +322,10 @@ mod tests {
     #[tokio::test]
     async fn paused_destinations_hold_deliveries_until_re_enabled() {
         let primary = Store::connect("sqlite::memory:").await.unwrap();
-        let scoped = Store::connect("sqlite::memory:").await.unwrap();
+        let scoped = Store::connect("sqlite::memory:")
+            .await
+            .unwrap()
+            .with_workspace(1);
         let hook = Webhook {
             id: Uuid::new_v4(),
             name: "Alerts".into(),
@@ -323,7 +338,7 @@ mod tests {
             .execute(&primary.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO webhook_outbox (webhook_id, payload, available_at) VALUES (?, ?, '2000-01-01T00:00:00.000Z')")
+        sqlx::query("INSERT INTO webhook_outbox (workspace_id, webhook_id, payload, available_at) VALUES (1, ?, ?, '2000-01-01T00:00:00.000Z')")
             .bind(hook.id.to_string())
             .bind(r#"{"runId":"run-1","event":"failed"}"#)
             .execute(&scoped.pool)

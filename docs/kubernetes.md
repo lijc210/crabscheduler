@@ -78,7 +78,7 @@ kubectl -n crabscheduler get secret crabscheduler-server-config \
 
 | 卷 | 默认挂载点 | 内容 |
 | -- | ---------- | ---- |
-| `<release>-server-data` | `/data/crabscheduler-server` | 主 SQLite 数据库、`.workspaces/`、`.run-logs/`、`script-releases/`、`backups/` |
+| `<release>-server-data` | `/data/crabscheduler-server` | SQLite 数据库（含全部空间数据）、`.run-logs/`、`script-releases/`、`backups/`；旧版本的 `.workspaces/` 合并后可删除 |
 | `<release>-scripts-<id>` | `/app/scripts` | 默认空间的脚本工作区（每个空间一块） |
 | StatefulSet `data` | `/data/crabscheduler-agent` | Agent 的发布版本缓存 |
 
@@ -159,7 +159,7 @@ kubectl -n crabscheduler scale deploy/crabscheduler-server --replicas=1
 
 也可以直接用存储层的 VolumeSnapshot，但同样建议先缩到 0 副本再打快照。
 
-恢复时把 `crabscheduler.db`、`crabscheduler.db.workspaces/`、`crabscheduler.db.run-logs/`
+恢复时把 `crabscheduler.db`、`crabscheduler.db.run-logs/`
 与 `script-releases/` 一起还原——只还原数据库会丢掉执行日志与引用。
 
 ## 卸载

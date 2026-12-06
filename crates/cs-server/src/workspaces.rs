@@ -1,15 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use cs_core::api::{
-    valid_workspace_name, CreateWorkspaceRequest, ScriptVersionSource, WorkspaceCatalog,
-    WorkspaceInfo,
+    valid_workspace_name, CreateWorkspaceRequest, ScriptVersionSource, UpdateWorkspaceRequest,
+    WorkspaceCatalog, WorkspaceInfo,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 
 use crate::error::ApiError;
 use crate::{state::AppState, store::Store, Config};
@@ -110,6 +111,147 @@ fn ensure_private_storage(
     Ok(())
 }
 
+/// Database file of a workspace.
+///
+/// Kept for the one-time upgrade path: databases created by older versions are
+/// named after the workspace and are merged into the primary database at
+/// startup. New workspaces never get a file of their own.
+fn workspace_db_path(storage: &Path, info: &WorkspaceInfo) -> PathBuf {
+    storage.join(format!("{}.sqlite", info.id))
+}
+
+/// Tables whose rows belong to exactly one workspace. `script_*` tables are
+/// absent: they are keyed by `scope`/`commit_id` and merged as-is.
+const WORKSPACE_TABLES: &[&str] = &[
+    "jobs",
+    "job_runs",
+    "job_groups",
+    "workflows",
+    "workflow_steps",
+    "workflow_runs",
+    "workflow_run_steps",
+    "webhook_outbox",
+    "workspace_agent_releases",
+];
+
+/// Tables that are already global and may collide with a row the primary
+/// database holds for another workspace, so they merge with `INSERT OR IGNORE`.
+const SHARED_TABLES: &[&str] = &["expired_run_logs", "script_releases"];
+
+/// One-time upgrade: fold every per-workspace database into the primary one.
+///
+/// The default workspace always lived in the primary database, so only the
+/// others need merging. A merged file is renamed to `<name>.merged` rather than
+/// deleted, so an operator can still recover it if something looks wrong.
+async fn adopt_legacy_databases(
+    primary: &Store,
+    storage: &Path,
+    infos: &[WorkspaceInfo],
+    default_name: &str,
+) -> Result<()> {
+    for info in infos {
+        if info.name == default_name {
+            continue;
+        }
+        // Current id-based name first, then the older name-based one.
+        let mut candidates = vec![workspace_db_path(storage, info)];
+        let legacy = storage.join(format!("{}.sqlite", info.name));
+        if legacy != candidates[0] {
+            candidates.push(legacy);
+        }
+        for path in candidates {
+            if !path.is_file() {
+                continue;
+            }
+            merge_workspace_database(primary, &path, info)
+                .await
+                .with_context(|| {
+                    format!(
+                        "workspace `{}` database `{}` could not be merged into the primary database",
+                        info.name,
+                        path.display()
+                    )
+                })?;
+            let merged = PathBuf::from(format!("{}.merged", path.display()));
+            tokio::fs::rename(&path, &merged).await?;
+            tracing::info!(
+                workspace = %info.name,
+                from = %path.display(),
+                "legacy workspace database merged into the primary database"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Copy every table of one legacy database into the primary database.
+async fn merge_workspace_database(
+    primary: &Store,
+    path: &Path,
+    info: &WorkspaceInfo,
+) -> Result<()> {
+    // Run the embedded migrations first so both sides expose the same columns.
+    let legacy = Store::connect_workspace(path).await?;
+    legacy.pool.close().await;
+
+    let mut conn = primary.pool.acquire().await?;
+    sqlx::query("ATTACH DATABASE ? AS legacy")
+        .bind(
+            path.to_str()
+                .context("legacy database path must be UTF-8")?,
+        )
+        .execute(&mut *conn)
+        .await?;
+
+    let outcome: Result<()> = async {
+        for table in WORKSPACE_TABLES {
+            sqlx::query(&format!(
+                "INSERT INTO main.{table} SELECT * FROM legacy.{table}"
+            ))
+            .execute(&mut *conn)
+            .await?;
+            // Rows arrive with the schema default 0; stamp the owning workspace.
+            sqlx::query(&format!(
+                "UPDATE main.{table} SET workspace_id = ? WHERE workspace_id = 0"
+            ))
+            .bind(info.id)
+            .execute(&mut *conn)
+            .await?;
+        }
+        for table in SHARED_TABLES {
+            sqlx::query(&format!(
+                "INSERT OR IGNORE INTO main.{table} SELECT * FROM legacy.{table}"
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
+        // Both carry an autoincrement key that may collide across databases, so
+        // the key is left to the primary database.
+        sqlx::query(
+            "INSERT OR IGNORE INTO main.script_snapshots
+                 (scope, version_id, manifest, message, changes)
+             SELECT scope, version_id, manifest, message, changes FROM legacy.script_snapshots",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO main.script_publications (commit_id, published_at, scope)
+             SELECT commit_id, published_at, scope FROM legacy.script_publications",
+        )
+        .execute(&mut *conn)
+        .await?;
+        anyhow::Ok(())
+    }
+    .await;
+
+    let detached = sqlx::query("DETACH DATABASE legacy")
+        .execute(&mut *conn)
+        .await;
+    outcome?;
+    detached?;
+    Ok(())
+}
+
 fn roots_from_infos(infos: &[WorkspaceInfo]) -> BTreeMap<String, PathBuf> {
     infos
         .iter()
@@ -203,6 +345,26 @@ impl WorkspaceRegistry {
         self.inner.states.write().await.insert(name.clone(), state);
         self.inner.infos.write().await.insert(name, info);
     }
+
+    /// Swap a live workspace for its updated state, moving every key that is
+    /// derived from the (editable) name.
+    async fn replace(&self, old_name: &str, info: WorkspaceInfo, state: AppState) {
+        let new_name = info.name.clone();
+        {
+            let mut states = self.inner.states.write().await;
+            states.remove(old_name);
+            states.insert(new_name.clone(), state);
+        }
+        {
+            let mut infos = self.inner.infos.write().await;
+            infos.remove(old_name);
+            infos.insert(new_name.clone(), info);
+        }
+        let mut default = self.inner.default_name.write().await;
+        if default.as_deref() == Some(old_name) {
+            *default = Some(new_name);
+        }
+    }
 }
 
 /// Runtime state needed to turn an administrator's form submission into a
@@ -223,6 +385,11 @@ pub struct WorkspaceManager {
     web: Option<PathBuf>,
     release_dir: PathBuf,
     backup_dir: PathBuf,
+    /// Background loops per workspace (scheduler, offline check, webhook
+    /// delivery). Kept so an edit can restart them against the new state;
+    /// they capture their `AppState` by value, so a stale one would keep
+    /// triggering the previous script directory.
+    tasks: Arc<Mutex<HashMap<String, Vec<JoinHandle<()>>>>>,
 }
 
 impl WorkspaceManager {
@@ -246,7 +413,7 @@ impl WorkspaceManager {
             bytes.push(".workspaces");
             PathBuf::from(bytes)
         });
-        Self {
+        let manager = Self {
             registry: WorkspaceRegistry::new(
                 catalog.default_id.clone(),
                 states.clone(),
@@ -261,6 +428,37 @@ impl WorkspaceManager {
             web,
             release_dir,
             backup_dir,
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+        };
+        for (name, state) in states {
+            manager.start_tasks(name, state.clone());
+        }
+        manager
+    }
+
+    /// Start the per-workspace background loops and remember their handles.
+    fn start_tasks(&self, name: &str, state: AppState) {
+        let handles = vec![
+            crate::scheduler::Scheduler::spawn(state.clone()),
+            crate::scheduler::Scheduler::spawn_agent_offline_check(state.clone()),
+            crate::webhooks::spawn(state, name.to_owned()),
+        ];
+        self.tasks
+            .lock()
+            .expect("workspace task registry poisoned")
+            .insert(name.to_owned(), handles);
+    }
+
+    /// Stop the loops of a workspace that is being replaced. Aborting is the
+    /// only way to retire them: each loop owns a cloned `AppState`.
+    fn stop_tasks(&self, name: &str) {
+        let handles = self
+            .tasks
+            .lock()
+            .expect("workspace task registry poisoned")
+            .remove(name);
+        for handle in handles.into_iter().flatten() {
+            handle.abort();
         }
     }
 
@@ -343,60 +541,140 @@ impl WorkspaceManager {
             .await
             .map_err(ApiError::from)?;
 
-        let state = self.build_state(&name, &root, first).await?;
+        let state = self.build_state(&info, &root).await?;
         self.registry.insert(info.clone(), state.clone()).await;
-        crate::scheduler::Scheduler::spawn(state.clone());
-        crate::scheduler::Scheduler::spawn_agent_offline_check(state.clone());
-        crate::webhooks::spawn(state, name.clone());
+        self.start_tasks(&name, state);
         tracing::info!(workspace = %name, root = %root.display(), "workspace created");
         Ok(info)
     }
 
-    async fn build_state(
+    /// Validate and apply an edit to a live workspace: rename it, move it to
+    /// another script directory, or both.
+    ///
+    /// The default flag is intentionally not editable: the default workspace is
+    /// the one stored in the primary database, so flipping it would swap the
+    /// contents of two databases instead of renaming anything.
+    pub async fn update(
         &self,
-        name: &str,
-        root: &Path,
-        first: bool,
-    ) -> Result<AppState, ApiError> {
-        let mut store = if first {
-            // The default workspace lives in the primary database.
-            self.primary_store.clone()
-        } else if let Some(storage) = &self.storage {
-            let db = storage.join(format!("{name}.sqlite"));
-            ensure_private_storage(
-                &db,
-                &roots_from_infos(&self.registry.infos().await),
-                self.web.as_deref(),
-            )
-            .map_err(internal)?;
-            ensure_private_storage(
-                &crate::run_logs::directory(&db),
-                &roots_from_infos(&self.registry.infos().await),
-                self.web.as_deref(),
-            )
-            .map_err(internal)?;
-            tokio::fs::create_dir_all(storage).await.map_err(|err| {
-                ApiError::internal(crate::fs_hint::message(
-                    storage,
-                    "create the workspace storage directory",
-                    &err,
-                ))
-            })?;
-            Store::connect_workspace(&db)
-                .await
-                .map_err(|err| ApiError::internal(err.to_string()))?
-        } else {
-            Store::connect("sqlite::memory:")
-                .await
-                .map_err(|err| ApiError::internal(err.to_string()))?
-        };
-        store.share_auto_disable_limit(self.runtime_config.failure_guard());
-        if !first {
-            store
-                .migrate_workspace_agents(&self.primary_store)
-                .await
-                .map_err(|err| ApiError::internal(err.to_string()))?;
+        current_name: &str,
+        request: UpdateWorkspaceRequest,
+    ) -> Result<WorkspaceInfo, ApiError> {
+        let infos = self.registry.infos().await;
+        let existing = infos
+            .iter()
+            .find(|info| info.name == current_name)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("工作空间不存在"))?;
+
+        let name = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| existing.name.clone());
+        if !valid_workspace_name(&name) {
+            return Err(ApiError::bad_request(
+                "空间名称不能为空，不能以 . 开头，不能包含 /、\\ 或控制字符，最长 64 个字符",
+            ));
         }
+        if name != existing.name && self.registry.get(&name).await.is_some() {
+            return Err(ApiError::conflict("空间名称已存在"));
+        }
+
+        let requested_root = request
+            .script_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let root = match requested_root {
+            None => PathBuf::from(&existing.script_root),
+            Some(raw) => {
+                let root = tokio::fs::canonicalize(&raw).await.map_err(|err| {
+                    ApiError::bad_request(format!(
+                        "脚本目录不存在或无法访问：{raw}（{err}）。请先在服务器上创建该目录，并确认服务进程有读写权限。"
+                    ))
+                })?;
+                if !root.is_dir() {
+                    return Err(ApiError::bad_request(format!(
+                        "脚本路径不是目录：{}",
+                        root.display()
+                    )));
+                }
+                root
+            }
+        };
+        let root_text = root
+            .to_str()
+            .context("script directory must be UTF-8")
+            .map_err(internal)?
+            .to_owned();
+
+        // Overlap checks run against the other workspaces only: the edited one
+        // is about to point somewhere else.
+        let mut roots = BTreeMap::new();
+        for info in &infos {
+            if info.name != existing.name {
+                if let Ok(other) = std::fs::canonicalize(&info.script_root) {
+                    roots.insert(info.name.clone(), other);
+                }
+            }
+        }
+        if roots.values().any(|other| other == &root) {
+            return Err(ApiError::conflict("脚本目录已被其他空间使用"));
+        }
+        if let Some((owner, other)) = roots
+            .iter()
+            .find(|(_, other)| other.starts_with(&root) || root.starts_with(other.as_path()))
+        {
+            return Err(ApiError::conflict(format!(
+                "脚本目录与空间 `{owner}` 的目录重叠：{}",
+                other.display()
+            )));
+        }
+        roots.insert(name.clone(), root.clone());
+        for path in [self.release_dir.clone(), self.backup_dir.clone()] {
+            ensure_private_storage(&path, &roots, self.web.as_deref()).map_err(internal)?;
+        }
+        if let Some(storage) = &self.storage {
+            ensure_private_storage(storage, &roots, self.web.as_deref()).map_err(internal)?;
+        }
+        if let Some(primary) = &self.primary_db {
+            for path in [primary.clone(), crate::run_logs::directory(primary)] {
+                ensure_private_storage(&path, &roots, self.web.as_deref()).map_err(internal)?;
+            }
+        }
+
+        let info = self
+            .primary_store
+            .update_workspace(&existing.name, &name, &root_text)
+            .await
+            .map_err(ApiError::from)?;
+
+        // Rebuild the runtime state so the new script root, scope and name take
+        // effect, then retire the loops that still hold the old state.
+        let state = self.build_state(&info, &root).await?;
+        self.stop_tasks(&existing.name);
+        self.registry
+            .replace(&existing.name, info.clone(), state.clone())
+            .await;
+        self.start_tasks(&name, state);
+        tracing::info!(
+            workspace = %name,
+            previous = %existing.name,
+            root = %root.display(),
+            "workspace updated"
+        );
+        Ok(info)
+    }
+
+    async fn build_state(&self, info: &WorkspaceInfo, root: &Path) -> Result<AppState, ApiError> {
+        let name = info.name.as_str();
+        // Every workspace shares the primary database; the handle only narrows
+        // which rows the workspace-owned tables see.
+        let mut store = self.primary_store.clone().with_workspace(info.id);
+        store.share_auto_disable_limit(self.runtime_config.failure_guard());
         let mut scoped = (*self.config).clone();
         scoped.scripts_dir = Some(root.to_path_buf());
         let mut state = AppState::new(store, scoped, self.runtime_config.clone())
@@ -599,34 +877,21 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces, AppSt
         return Ok((catalog(None, &states, Vec::new()), states, console));
     }
     let default_id = default_id.expect("checked above");
+    if let Some(storage) = &storage {
+        // One-time upgrade from the per-workspace database layout.
+        adopt_legacy_databases(&primary, storage, &infos, &default_id).await?;
+    }
     let mut states = Workspaces::new();
     let release_files = std::sync::Arc::default();
     let queue_notify = std::sync::Arc::default();
     let agent_logs = crate::agent_logs::AgentLogs::new();
     let log_watches = crate::agent_logs::LogWatches::default();
     let run_log_streams = crate::run_log_streams::RunLogStreams::default();
-    let mut workspace_stores = Vec::with_capacity(roots.len());
     for info in &infos {
         let name = &info.name;
         let root = &roots[name];
-        let mut store = if name == &default_id {
-            primary.clone()
-        } else if let Some(storage) = &storage {
-            let db = storage.join(format!("{name}.sqlite"));
-            ensure_private_storage(&db, &roots, web.as_deref())?;
-            ensure_private_storage(&crate::run_logs::directory(&db), &roots, web.as_deref())?;
-            tokio::fs::create_dir_all(storage).await.map_err(|err| {
-                crate::fs_hint::error(storage, "create the workspace storage directory", &err)
-            })?;
-            Store::connect_workspace(&db).await?
-        } else {
-            Store::connect("sqlite::memory:").await?
-        };
+        let mut store = primary.clone().with_workspace(info.id);
         store.share_auto_disable_limit(runtime_config.failure_guard());
-        if name != &default_id {
-            store.migrate_workspace_agents(&primary).await?;
-        }
-        workspace_stores.push(store.clone());
         let mut scoped = config.clone();
         scoped.scripts_dir = Some(root.clone());
         let mut state = AppState::new(store, scoped, runtime_config.clone())?;
@@ -639,7 +904,6 @@ pub async fn load(config: Config) -> Result<(WorkspaceCatalog, Workspaces, AppSt
         state.workspace_name = name.clone();
         states.insert(name.clone(), state);
     }
-    primary.merge_agents_by_name(&workspace_stores).await?;
     let console = states[&default_id].clone();
     Ok((catalog(Some(default_id), &states, infos), states, console))
 }

@@ -492,6 +492,12 @@ export interface CreateWorkspaceRequest {
   scriptRoot: string
 }
 
+/** Omitted fields keep their current value. */
+export interface UpdateWorkspaceRequest {
+  name?: string
+  scriptRoot?: string
+}
+
 /** How the console is served, and what to fix when the session cookie cannot work. */
 export interface ConsoleSecurity {
   env: 'production' | 'dev'

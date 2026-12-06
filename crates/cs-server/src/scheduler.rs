@@ -175,7 +175,7 @@ async fn tick(
 ) -> CsResult<()> {
     let now = Utc::now();
     let agents = state
-        .primary_store
+        .store
         .list_agents()
         .await?
         .into_iter()

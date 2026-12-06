@@ -53,7 +53,7 @@ pub async fn node(
     State(state): State<AppState>,
     Extension(registry): Extension<WorkspaceRegistry>,
 ) -> Result<Json<ServerNodeOverview>, ApiError> {
-    let counts = state.primary_store.server_node_counts().await?;
+    let counts = state.store.server_node_counts().await?;
     let name = hostname::get()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "server".to_owned());

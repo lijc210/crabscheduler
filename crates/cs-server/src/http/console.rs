@@ -455,7 +455,7 @@ pub(super) async fn agent_access_options(
         .values()
         .next()
         .ok_or_else(|| internal("no workspaces configured"))?;
-    for overview in state.primary_store.list_agents().await? {
+    for overview in state.store.list_agents().await? {
         for (key, value) in &overview.agent.labels {
             labels.insert(AgentLabelGrant {
                 key: key.clone(),
@@ -504,7 +504,7 @@ async fn valid_agent_ids(
         .values()
         .next()
         .ok_or_else(|| internal("no workspaces configured"))?;
-    for agent in state.primary_store.list_agents().await? {
+    for agent in state.store.list_agents().await? {
         let id = agent.agent.id.to_string();
         if requested.contains(&id) {
             found.insert(id);

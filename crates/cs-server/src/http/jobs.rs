@@ -308,7 +308,7 @@ pub async fn trigger(
         state.store.save_job(&job).await?;
     }
     let agents = state
-        .primary_store
+        .store
         .list_agents()
         .await?
         .into_iter()

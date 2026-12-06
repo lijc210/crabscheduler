@@ -127,7 +127,7 @@ async fn register_with_labels(store: &Store, name: &str, labels: Labels) -> Uuid
 #[tokio::test]
 async fn agent_identity_is_the_node_name_not_the_hostname() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let agent_id = register(&store, "company-server").await;
 
     // A recreated container comes back with a different hostname.
@@ -156,7 +156,7 @@ async fn agent_identity_is_the_node_name_not_the_hostname() {
 #[tokio::test]
 async fn duplicate_agent_rows_are_merged_by_name() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let kept = register(&store, "worker").await;
 
     // Rows written by the old name + hostname identity, before the merge runs.
@@ -201,7 +201,7 @@ async fn duplicate_agent_rows_are_merged_by_name() {
 #[tokio::test]
 async fn agent_online_since_resets_when_it_registers_or_recovers() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let agent_id = register(&store, "uptime-agent").await;
     let first_online_since = store.get_agent(agent_id).await.unwrap().online_since;
 
@@ -224,7 +224,7 @@ async fn agent_online_since_resets_when_it_registers_or_recovers() {
 #[tokio::test]
 async fn scheduled_jobs_skip_when_matching_agents_are_offline_but_manual_runs_queue() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let agent_id = register(&store, "offline-agent").await;
     let stale_at = Utc::now() + chrono::Duration::minutes(5);
     assert_eq!(store.mark_stale_agents(stale_at, 90).await.unwrap(), 1);
@@ -296,7 +296,7 @@ async fn scheduled_jobs_skip_when_matching_agents_are_offline_but_manual_runs_qu
 #[tokio::test]
 async fn resident_failures_follow_the_retry_policy() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     job.resident = true;
     // A retry policy keeps the resident task alive across attempts, exactly
@@ -391,7 +391,7 @@ async fn resident_failures_follow_the_retry_policy() {
 #[tokio::test]
 async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     job.resident = true;
     store.insert_job(&job).await.unwrap();
@@ -458,7 +458,7 @@ async fn resident_job_reports_stop_signals_and_persists_clean_exit() {
 #[tokio::test]
 async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let first = sample_job();
     let mut second = sample_job();
     second.name = "second sequential step".into();
@@ -566,7 +566,7 @@ async fn workflow_steps_queue_sequentially_and_complete_as_one_run() {
 #[tokio::test]
 async fn workflow_ignores_legacy_targets_and_sends_one_workflow_notification() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
     let agent_id = register(&store, "workflow-selected-agent").await;
@@ -658,7 +658,7 @@ async fn workflow_ignores_legacy_targets_and_sends_one_workflow_notification() {
 #[tokio::test]
 async fn workflow_can_be_paused_while_a_run_is_active() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
 
@@ -709,7 +709,7 @@ async fn workflow_can_be_paused_while_a_run_is_active() {
 #[tokio::test]
 async fn failed_workflow_step_skips_downstream_steps() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let first = sample_job();
     let mut second = sample_job();
     second.name = "second failure step".into();
@@ -785,7 +785,7 @@ async fn failed_workflow_step_skips_downstream_steps() {
 #[tokio::test]
 async fn workflow_dag_runs_independent_branches_in_parallel() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut failure = sample_job();
     failure.name = "branch that fails".into();
     let mut parallel = sample_job();
@@ -879,7 +879,7 @@ async fn workflow_dag_runs_independent_branches_in_parallel() {
 #[tokio::test]
 async fn workflow_dependency_skips_propagate_through_the_whole_chain() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut upstream = sample_job();
     upstream.name = "upstream".into();
     let mut middle = sample_job();
@@ -940,7 +940,7 @@ async fn workflow_dependency_skips_propagate_through_the_whole_chain() {
 #[tokio::test]
 async fn workflow_step_candidate_nodes_pin_execution() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
 
@@ -1001,7 +1001,7 @@ async fn workflow_step_candidate_nodes_pin_execution() {
 #[tokio::test]
 async fn failing_tasks_are_disabled_after_consecutive_failed_batches() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     store.set_auto_disable_limit(2);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
@@ -1046,7 +1046,7 @@ async fn failing_tasks_are_disabled_after_consecutive_failed_batches() {
 #[tokio::test]
 async fn a_retried_batch_counts_as_one_failure_for_the_guard() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     store.set_auto_disable_limit(1);
     let mut job = sample_job();
     job.retry_policy = Some(JobRetryPolicy {
@@ -1089,7 +1089,7 @@ async fn a_retried_batch_counts_as_one_failure_for_the_guard() {
 #[tokio::test]
 async fn failing_workflows_are_disabled_after_consecutive_failed_runs() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     store.set_auto_disable_limit(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
@@ -1151,7 +1151,7 @@ async fn failing_workflows_are_disabled_after_consecutive_failed_runs() {
 #[tokio::test]
 async fn bulk_run_deletion_skips_active_and_unknown_ids() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     // One batch at a time so each create_run queues a fresh execution.
     job.max_concurrency = 4;
@@ -1201,7 +1201,7 @@ async fn bulk_run_deletion_skips_active_and_unknown_ids() {
 #[tokio::test]
 async fn standard_runtimes_are_seeded_without_overwriting_existing_ones() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let seeded: Vec<String> = store
         .execution_runtimes()
         .await
@@ -1226,7 +1226,7 @@ async fn standard_runtimes_are_seeded_without_overwriting_existing_ones() {
         .unwrap();
     drop(store);
 
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let runtimes = store.execution_runtimes().await.unwrap();
     let ids: Vec<&str> = runtimes.iter().map(|runtime| runtime.id.as_str()).collect();
     assert_eq!(ids, ["python"], "a saved list is the user's list");
@@ -1239,7 +1239,7 @@ async fn standard_runtimes_are_seeded_without_overwriting_existing_ones() {
 #[tokio::test]
 async fn deleting_a_job_keeps_its_history_but_stops_scheduling() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     // A scheduled job, so "stops being scheduled" is a real assertion.
     job.schedule_kind = ScheduleKind::Interval;
@@ -1309,7 +1309,7 @@ async fn deleting_a_job_keeps_its_history_but_stops_scheduling() {
 #[tokio::test]
 async fn deleting_the_last_run_of_a_job_removes_it_from_dashboard_counts() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
     assert_eq!(store.dashboard_summary(None).await.unwrap().jobs_total, 1);
@@ -1323,7 +1323,7 @@ async fn deleting_the_last_run_of_a_job_removes_it_from_dashboard_counts() {
 #[tokio::test]
 async fn lease_expired_runs_explain_themselves_in_lists() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
     let agent_id = register(&store, "expiring").await;
@@ -1369,7 +1369,7 @@ async fn lease_expired_runs_explain_themselves_in_lists() {
 #[tokio::test]
 async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     let hook = Uuid::new_v4();
     job.max_concurrency = 5;
@@ -1467,7 +1467,10 @@ async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
 
 #[tokio::test]
 async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
-    let unscoped = Store::connect("sqlite::memory:").await.unwrap();
+    let unscoped = Store::connect("sqlite::memory:")
+        .await
+        .unwrap()
+        .with_workspace(1);
     let store = unscoped.clone().with_script_scope("test-scripts".into());
     let mut job = sample_job();
     job.command.clear();
@@ -1572,7 +1575,7 @@ async fn managed_runs_pin_the_published_commit_and_require_ready_agents() {
 #[tokio::test]
 async fn run_retention_uses_completion_time_and_retries_log_removal_after_restart() {
     let (url, temp) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     job.max_concurrency = 4;
     store.insert_job(&job).await.unwrap();
@@ -1627,7 +1630,7 @@ async fn run_retention_uses_completion_time_and_retries_log_removal_after_restar
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     drop(store);
 
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     store.clean_expired_logs().await.unwrap();
     store.clean_expired_logs().await.unwrap();
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
@@ -1652,7 +1655,10 @@ async fn run_retention_uses_completion_time_and_retries_log_removal_after_restar
 #[tokio::test]
 async fn job_run_lifecycle() {
     let (url, temp) = temp_database();
-    let store = Store::connect(&url).await.expect("store connects");
+    let store = Store::connect(&url)
+        .await
+        .expect("store connects")
+        .with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.expect("job inserted");
     let agent_id = register(&store, "agent").await;
@@ -1739,7 +1745,10 @@ async fn job_run_lifecycle() {
     pool.close().await;
     drop(store);
 
-    let store = Store::connect(&url).await.expect("store reopens");
+    let store = Store::connect(&url)
+        .await
+        .expect("store reopens")
+        .with_workspace(1);
 
     let finished = store.get_run(run.id).await.expect("run exists");
     assert_eq!(finished.status, RunStatus::Succeeded);
@@ -1784,7 +1793,7 @@ async fn job_run_lifecycle() {
 #[tokio::test]
 async fn dashboard_summary_applies_range_to_run_metrics_only() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
     let agent_id = register(&store, "dashboard-agent").await;
@@ -1886,7 +1895,8 @@ async fn legacy_run_logs_migrate_only_after_durable_write() {
     std::fs::remove_file(&log_dir).unwrap();
 
     for _ in 0..2 {
-        let store = Store::connect(&url).await.unwrap();
+        // 旧库没有 workspaces 行，0053 回填后 workspace_id 保持 0。
+        let store = Store::connect(&url).await.unwrap().with_workspace(0);
         let settings = store.runtime_settings().await.unwrap();
         assert_eq!(settings.auto_disable_after_failures, 10);
         let retention = settings.retention;
@@ -1911,7 +1921,10 @@ async fn legacy_run_logs_migrate_only_after_durable_write() {
 #[tokio::test]
 async fn job_is_leased_to_either_selected_agent_but_not_others() {
     let (url, _temp) = temp_database();
-    let store = Store::connect(&url).await.expect("store connects");
+    let store = Store::connect(&url)
+        .await
+        .expect("store connects")
+        .with_workspace(1);
 
     let env_labels = BTreeMap::from([("env".to_owned(), "dev".to_owned())]);
     let first = register_with_labels(&store, "first", env_labels.clone()).await;
@@ -1969,7 +1982,7 @@ async fn job_is_leased_to_either_selected_agent_but_not_others() {
 #[tokio::test]
 async fn ineligible_runs_do_not_block_later_eligible_runs() {
     let (url, _temp) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let agent = register(&store, "agent").await;
     let owner = register(&store, "pinned-owner").await;
 
@@ -2016,7 +2029,7 @@ async fn finish_with_status(store: &Store, run_id: Uuid, agent_id: Uuid, status:
 #[tokio::test]
 async fn failed_runs_retry_until_attempts_are_exhausted() {
     let (url, _temp) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     job.retry_policy = Some(JobRetryPolicy {
         max_attempts: 3,
@@ -2066,7 +2079,7 @@ async fn failed_runs_retry_until_attempts_are_exhausted() {
 #[tokio::test]
 async fn delayed_retries_stay_queued_until_their_delay_elapses() {
     let (url, _temp) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     job.retry_policy = Some(JobRetryPolicy {
         max_attempts: 2,
@@ -2136,7 +2149,7 @@ async fn delayed_retries_stay_queued_until_their_delay_elapses() {
 #[tokio::test]
 async fn expired_leases_retry_when_the_job_allows_it() {
     let (url, _temp) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     job.retry_policy = Some(JobRetryPolicy {
         max_attempts: 2,
@@ -2180,7 +2193,7 @@ async fn expired_leases_retry_when_the_job_allows_it() {
 #[tokio::test]
 async fn workflow_step_retries_keep_the_workflow_running_until_success() {
     let (url, _temp) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let mut job = sample_job();
     job.retry_policy = Some(JobRetryPolicy {
         max_attempts: 2,
@@ -2256,7 +2269,7 @@ async fn workflow_step_retries_keep_the_workflow_running_until_success() {
 #[tokio::test]
 async fn job_groups_organise_jobs_and_survive_renames() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
 
     let group = store.find_or_create_job_group("Ops").await.unwrap();
     assert_eq!(group.name, "Ops");
@@ -2315,7 +2328,7 @@ async fn job_groups_organise_jobs_and_survive_renames() {
 #[tokio::test]
 async fn list_runs_separates_resident_and_scheduled_jobs() {
     let (url, _temp) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let _ = register(&store, "kind-filter").await;
 
     let scheduled = sample_job();
@@ -2358,7 +2371,7 @@ async fn list_runs_separates_resident_and_scheduled_jobs() {
 #[tokio::test]
 async fn workflow_runs_can_be_deleted_only_after_they_finish() {
     let (url, _dir) = temp_database();
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
     let job = sample_job();
     store.insert_job(&job).await.unwrap();
     let now = Utc::now();

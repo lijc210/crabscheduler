@@ -50,11 +50,9 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(%addr, "env = \"dev\": console authentication disabled");
         http::ConsoleAuth::local_development(store, &admin, dev_allow_lan)?
     };
-    for (workspace, state) in &states {
-        Scheduler::spawn(state.clone());
-        Scheduler::spawn_agent_offline_check(state.clone());
-        cs_server::webhooks::spawn(state.clone(), workspace.clone());
-    }
+    // Per-workspace loops (scheduler, offline check, webhook delivery) are
+    // started by `WorkspaceManager` when the router is built, so an edited
+    // workspace can restart them against its new state.
     Scheduler::spawn_retention(states.clone(), console_state.clone());
     let backups = cs_server::backups::BackupService::new(
         states.clone(),

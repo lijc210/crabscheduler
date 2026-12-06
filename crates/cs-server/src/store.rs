@@ -90,6 +90,10 @@ enum RunRemoval {
 pub struct Store {
     pub(crate) pool: SqlitePool,
     script_scope: Option<String>,
+    /// Workspace this handle is scoped to. Every workspace-owned table carries
+    /// a `workspace_id`, so a `None` handle can only reach global data
+    /// (agents, console users, runtime settings) and is rejected elsewhere.
+    workspace_id: Option<i64>,
     run_logs: RunLogs,
     /// Consecutive failed batches before a task or workflow is disabled.
     /// Shared with the runtime settings so a console edit applies to every
@@ -301,6 +305,7 @@ impl Store {
         let store = Self {
             pool,
             script_scope: None,
+            workspace_id: None,
             run_logs,
             auto_disable_after_failures: Arc::new(AtomicU32::new(
                 DEFAULT_AUTO_DISABLE_AFTER_FAILURES,
@@ -462,6 +467,101 @@ impl Store {
         Self::workspace_info(&row)
     }
 
+    /// Rename a workspace and/or point it at another script directory.
+    ///
+    /// `name` is the external identifier used by scoped routes and console
+    /// grants, so a rename also rewrites the stored grants of every console
+    /// user. The default flag is never touched here: switching the default
+    /// space would swap database roles, which is not a rename.
+    pub async fn update_workspace(
+        &self,
+        current_name: &str,
+        new_name: &str,
+        script_root: &str,
+    ) -> CsResult<WorkspaceInfo> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let existing: Option<(i64, String)> =
+            sqlx::query_as("SELECT id, script_root FROM workspaces WHERE name = ?")
+                .bind(current_name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let (id, current_root) = existing.ok_or_else(|| CsError::not_found("工作空间不存在"))?;
+
+        for (column, value, message) in [
+            ("name", new_name, "空间名称已存在"),
+            ("script_root", script_root, "脚本目录已被其他空间使用"),
+        ] {
+            let exists: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM workspaces WHERE {column} = ? AND id <> ?)"
+            ))
+            .bind(value)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if exists {
+                return Err(CsError::conflict(message));
+            }
+        }
+
+        if new_name != current_name {
+            sqlx::query("UPDATE workspaces SET name = ? WHERE id = ?")
+                .bind(new_name)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            let users: Vec<(String, String)> =
+                sqlx::query_as("SELECT username, workspace_ids FROM console_users")
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            for (username, ids) in users {
+                let Ok(mut grants) = serde_json::from_str::<Vec<String>>(&ids) else {
+                    continue;
+                };
+                let Some(slot) = grants
+                    .iter_mut()
+                    .find(|grant| grant.as_str() == current_name)
+                else {
+                    continue;
+                };
+                *slot = new_name.to_owned();
+                let encoded = serde_json::to_string(&grants)
+                    .map_err(|err| CsError::internal(err.to_string()))?;
+                sqlx::query("UPDATE console_users SET workspace_ids = ? WHERE username = ?")
+                    .bind(encoded)
+                    .bind(&username)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+        if script_root != current_root {
+            sqlx::query("UPDATE workspaces SET script_root = ? WHERE id = ?")
+                .bind(script_root)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+
+        let row = sqlx::query(
+            "SELECT id, name, script_root, is_default, created_at FROM workspaces WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Self::workspace_info(&row)
+    }
+
     fn workspace_info(row: &SqliteRow) -> CsResult<WorkspaceInfo> {
         Ok(WorkspaceInfo {
             id: row.try_get::<i64, _>("id").map_err(db_err)?,
@@ -477,6 +577,22 @@ impl Store {
         self
     }
 
+    /// Scope this handle to one workspace. The pool is shared, so this is a
+    /// cheap clone that only changes which rows the workspace-owned tables see.
+    pub fn with_workspace(mut self, workspace_id: i64) -> Self {
+        self.workspace_id = Some(workspace_id);
+        self
+    }
+
+    /// Workspace scope of this handle.
+    ///
+    /// Every query against a workspace-owned table binds this, so a handle
+    /// without a scope is a programming error rather than "all workspaces".
+    pub(crate) fn ws(&self) -> CsResult<i64> {
+        self.workspace_id
+            .ok_or_else(|| CsError::internal("store handle is not scoped to a workspace"))
+    }
+
     // ── Jobs ────────────────────────────────────────────────────────────────
 
     pub async fn list_jobs(
@@ -487,12 +603,13 @@ impl Store {
         let eligibility = job_eligibility("?", "?");
         let sql = format!(
             "SELECT {JOB_COLUMNS} FROM jobs j
-            WHERE workflow_owned = 0 AND deleted_at IS NULL
+            WHERE workspace_id = ? AND workflow_owned = 0 AND deleted_at IS NULL
               AND (? IS NULL OR enabled = ?) AND (? IS NULL OR ({eligibility}))
             ORDER BY created_at DESC"
         );
         let agent_id = agent.map(|agent| agent.id.to_string());
         let rows = sqlx::query(&sql)
+            .bind(self.ws()?)
             .bind(enabled)
             .bind(enabled)
             .bind(&agent_id)
@@ -512,11 +629,12 @@ impl Store {
     pub async fn list_schedulable_jobs(&self) -> CsResult<Vec<Job>> {
         let sql = format!(
             "SELECT {JOB_COLUMNS} FROM jobs \
-             WHERE workflow_owned = 0 AND deleted_at IS NULL AND enabled = 1
+             WHERE workspace_id = ? AND workflow_owned = 0 AND deleted_at IS NULL AND enabled = 1
                AND (resident = 1 OR schedule_kind IN ('cron', 'interval'))
              ORDER BY created_at ASC"
         );
         let rows = sqlx::query(&sql)
+            .bind(self.ws()?)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -524,8 +642,11 @@ impl Store {
     }
 
     pub async fn get_job(&self, id: Uuid) -> CsResult<Job> {
-        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ? AND deleted_at IS NULL");
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL"
+        );
         let row = sqlx::query(&sql)
+            .bind(self.ws()?)
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -536,7 +657,8 @@ impl Store {
 
     /// Whether the row exists at all, including soft-deleted jobs.
     pub async fn job_exists(&self, id: Uuid) -> CsResult<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE workspace_id = ? AND id = ?)")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await
@@ -549,9 +671,10 @@ impl Store {
     /// （`workflow_owned = 1`）同样不参与唯一约束。
     pub async fn job_name_taken(&self, name: &str, exclude_id: Option<Uuid>) -> CsResult<bool> {
         sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE name = ? COLLATE NOCASE \
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE workspace_id = ? AND name = ? COLLATE NOCASE \
              AND deleted_at IS NULL AND workflow_owned = 0 AND id != ?)",
         )
+        .bind(self.ws()?)
         .bind(name)
         .bind(exclude_id.map(|id| id.to_string()).unwrap_or_default())
         .fetch_one(&self.pool)
@@ -560,10 +683,11 @@ impl Store {
     }
 
     pub async fn insert_job(&self, job: &Job) -> CsResult<()> {
-        let sql = "INSERT INTO jobs (id, name, description, command, working_dir, agent_ids, \
+        let sql = "INSERT INTO jobs (workspace_id, id, name, description, command, working_dir, agent_ids, \
                     schedule_kind, schedule_expr, enabled, max_concurrency, timeout_secs, labels, \
-                    created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped, retry_policy, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    created_at, updated_at, script_path, execution_mode, execution, notification, resident, resident_stopped, retry_policy, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         sqlx::query(sql)
+            .bind(self.ws()?)
             .bind(job.id.to_string())
             .bind(&job.name)
             .bind(&job.description)
@@ -596,7 +720,7 @@ impl Store {
         let sql = "UPDATE jobs SET name = ?, description = ?, command = ?, working_dir = ?, \
                    agent_ids = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
                      disable_reason = CASE WHEN ? THEN NULL ELSE disable_reason END, \
-                     max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ?, execution_mode = ?, execution = ?, notification = ?, resident = ?, resident_stopped = ?, retry_policy = ?, group_id = ? WHERE id = ?";
+                     max_concurrency = ?, timeout_secs = ?, labels = ?, updated_at = ?, script_path = ?, execution_mode = ?, execution = ?, notification = ?, resident = ?, resident_stopped = ?, retry_policy = ?, group_id = ? WHERE workspace_id = ? AND id = ?";
         let result = sqlx::query(sql)
             .bind(&job.name)
             .bind(&job.description)
@@ -619,6 +743,7 @@ impl Store {
             .bind(i64::from(job.resident_stopped))
             .bind(encode_optional_json(job.retry_policy.as_ref())?)
             .bind(job.group_id.map(|id| id.to_string()))
+            .bind(self.ws()?)
             .bind(job.id.to_string())
             .execute(&self.pool)
             .await
@@ -636,11 +761,13 @@ impl Store {
         let rows = sqlx::query(
             "SELECT g.id, g.name, g.sort_order, g.created_at, g.updated_at,
                     (SELECT COUNT(*) FROM jobs j
-                      WHERE j.group_id = g.id AND j.deleted_at IS NULL
-                        AND j.workflow_owned = 0) AS job_count
+                      WHERE j.workspace_id = g.workspace_id AND j.group_id = g.id
+                        AND j.deleted_at IS NULL AND j.workflow_owned = 0) AS job_count
              FROM job_groups g
+             WHERE g.workspace_id = ?
              ORDER BY g.sort_order ASC, g.name ASC",
         )
+        .bind(self.ws()?)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -649,8 +776,10 @@ impl Store {
 
     pub async fn get_job_group(&self, id: Uuid) -> CsResult<JobGroup> {
         let row = sqlx::query(
-            "SELECT id, name, sort_order, created_at, updated_at FROM job_groups WHERE id = ?",
+            "SELECT id, name, sort_order, created_at, updated_at FROM job_groups \
+             WHERE workspace_id = ? AND id = ?",
         )
+        .bind(self.ws()?)
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await
@@ -664,7 +793,8 @@ impl Store {
         let Some(id) = id else {
             return Ok(None);
         };
-        sqlx::query_scalar("SELECT name FROM job_groups WHERE id = ?")
+        sqlx::query_scalar("SELECT name FROM job_groups WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -673,7 +803,8 @@ impl Store {
 
     /// All group names keyed by id, used to decorate job listings in one query.
     pub async fn job_group_names(&self) -> CsResult<BTreeMap<Uuid, String>> {
-        let rows = sqlx::query("SELECT id, name FROM job_groups")
+        let rows = sqlx::query("SELECT id, name FROM job_groups WHERE workspace_id = ?")
+            .bind(self.ws()?)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -690,8 +821,9 @@ impl Store {
     pub async fn find_job_group_by_name(&self, name: &str) -> CsResult<Option<JobGroup>> {
         let row = sqlx::query(
             "SELECT id, name, sort_order, created_at, updated_at
-             FROM job_groups WHERE name = ? COLLATE NOCASE",
+             FROM job_groups WHERE workspace_id = ? AND name = ? COLLATE NOCASE",
         )
+        .bind(self.ws()?)
         .bind(name)
         .fetch_optional(&self.pool)
         .await
@@ -701,9 +833,10 @@ impl Store {
 
     pub async fn insert_job_group(&self, group: &JobGroup) -> CsResult<()> {
         sqlx::query(
-            "INSERT INTO job_groups (id, name, sort_order, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO job_groups (workspace_id, id, name, sort_order, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
+        .bind(self.ws()?)
         .bind(group.id.to_string())
         .bind(&group.name)
         .bind(group.sort_order)
@@ -717,11 +850,13 @@ impl Store {
 
     pub async fn save_job_group(&self, group: &JobGroup) -> CsResult<()> {
         let result = sqlx::query(
-            "UPDATE job_groups SET name = ?, sort_order = ?, updated_at = ? WHERE id = ?",
+            "UPDATE job_groups SET name = ?, sort_order = ?, updated_at = ? \
+             WHERE workspace_id = ? AND id = ?",
         )
         .bind(&group.name)
         .bind(group.sort_order)
         .bind(to_ts(group.updated_at))
+        .bind(self.ws()?)
         .bind(group.id.to_string())
         .execute(&self.pool)
         .await
@@ -749,13 +884,15 @@ impl Store {
             .await
             .map_err(db_err)?;
         if ungroup {
-            sqlx::query("UPDATE jobs SET group_id = NULL WHERE group_id = ?")
+            sqlx::query("UPDATE jobs SET group_id = NULL WHERE workspace_id = ? AND group_id = ?")
+                .bind(self.ws()?)
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
-        let result = sqlx::query("DELETE FROM job_groups WHERE id = ?")
+        let result = sqlx::query("DELETE FROM job_groups WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .execute(&mut *tx)
             .await
@@ -794,10 +931,12 @@ impl Store {
     }
 
     pub async fn next_job_group_sort_order(&self) -> CsResult<i64> {
-        let max: Option<i64> = sqlx::query_scalar("SELECT MAX(sort_order) FROM job_groups")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let max: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(sort_order) FROM job_groups WHERE workspace_id = ?")
+                .bind(self.ws()?)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)?;
         Ok(max.unwrap_or(0) + 1)
     }
 
@@ -805,8 +944,9 @@ impl Store {
     pub async fn count_job_group_jobs(&self, id: Uuid) -> CsResult<i64> {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM jobs
-              WHERE group_id = ? AND deleted_at IS NULL AND workflow_owned = 0",
+              WHERE workspace_id = ? AND group_id = ? AND deleted_at IS NULL AND workflow_owned = 0",
         )
+        .bind(self.ws()?)
         .bind(id.to_string())
         .fetch_one(&self.pool)
         .await
@@ -814,10 +954,12 @@ impl Store {
     }
 
     pub async fn list_workflows(&self) -> CsResult<Vec<Workflow>> {
-        let rows = sqlx::query("SELECT * FROM workflows ORDER BY created_at DESC")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows =
+            sqlx::query("SELECT * FROM workflows WHERE workspace_id = ? ORDER BY created_at DESC")
+                .bind(self.ws()?)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
         let mut workflows = Vec::with_capacity(rows.len());
         for row in &rows {
             workflows.push(self.row_to_workflow(row).await?);
@@ -826,7 +968,8 @@ impl Store {
     }
 
     pub async fn get_workflow(&self, id: Uuid) -> CsResult<Workflow> {
-        let row = sqlx::query("SELECT * FROM workflows WHERE id = ?")
+        let row = sqlx::query("SELECT * FROM workflows WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -879,16 +1022,19 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflows WHERE id = ?)")
-                .bind(workflow.id.to_string())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_err)?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflows WHERE workspace_id = ? AND id = ?)",
+        )
+        .bind(self.ws()?)
+        .bind(workflow.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         if exists {
             let active: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id = ? AND status IN ('queued', 'running'))",
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workspace_id = ? AND workflow_id = ? AND status IN ('queued', 'running'))",
             )
+            .bind(self.ws()?)
             .bind(workflow.id.to_string())
             .fetch_one(&mut *tx)
             .await
@@ -901,7 +1047,7 @@ impl Store {
             sqlx::query(
                 "UPDATE workflows SET name = ?, description = ?, schedule_kind = ?, schedule_expr = ?, enabled = ?, \
                  disable_reason = CASE WHEN ? THEN NULL ELSE disable_reason END, \
-                 agent_ids = ?, notification = ?, updated_at = ? WHERE id = ?",
+                 agent_ids = ?, notification = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
             )
             .bind(&workflow.name)
             .bind(&workflow.description)
@@ -912,19 +1058,22 @@ impl Store {
             .bind("[]")
             .bind(encode_optional_json(workflow.notification.as_ref())?)
             .bind(to_ts(workflow.updated_at))
+            .bind(self.ws()?)
             .bind(workflow.id.to_string())
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-            sqlx::query("DELETE FROM workflow_steps WHERE workflow_id = ?")
+            sqlx::query("DELETE FROM workflow_steps WHERE workspace_id = ? AND workflow_id = ?")
+                .bind(self.ws()?)
                 .bind(workflow.id.to_string())
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         } else {
             sqlx::query(
-                "INSERT INTO workflows (id, name, description, schedule_kind, schedule_expr, enabled, created_at, updated_at, agent_ids, notification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO workflows (workspace_id, id, name, description, schedule_kind, schedule_expr, enabled, created_at, updated_at, agent_ids, notification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
+            .bind(self.ws()?)
             .bind(workflow.id.to_string())
             .bind(&workflow.name)
             .bind(&workflow.description)
@@ -943,8 +1092,9 @@ impl Store {
         for (position, step) in workflow.steps.iter().enumerate() {
             let definition = serde_json::to_string(step).map_err(CsError::internal)?;
             sqlx::query(
-                "INSERT INTO workflow_steps (id, workflow_id, position, definition) VALUES (?, ?, ?, ?)",
+                "INSERT INTO workflow_steps (workspace_id, id, workflow_id, position, definition) VALUES (?, ?, ?, ?, ?)",
             )
+            .bind(self.ws()?)
             .bind(step.id.to_string())
             .bind(workflow.id.to_string())
             .bind(position as i64)
@@ -960,11 +1110,12 @@ impl Store {
         let result = sqlx::query(
             "UPDATE workflows SET enabled = ?, \
              disable_reason = CASE WHEN ? THEN NULL ELSE disable_reason END, updated_at = ? \
-             WHERE id = ?",
+             WHERE workspace_id = ? AND id = ?",
         )
         .bind(i64::from(enabled))
         .bind(i64::from(enabled))
         .bind(to_ts(Utc::now()))
+        .bind(self.ws()?)
         .bind(id.to_string())
         .execute(&self.pool)
         .await
@@ -976,8 +1127,11 @@ impl Store {
     }
 
     pub async fn is_workflow_job(&self, id: Uuid) -> CsResult<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ? AND workflow_owned = 1)")
-            .bind(id.to_string())
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE workspace_id = ? AND id = ? AND workflow_owned = 1)",
+        )
+        .bind(self.ws()?)
+        .bind(id.to_string())
             .fetch_one(&self.pool)
             .await
             .map_err(db_err)
@@ -990,8 +1144,9 @@ impl Store {
             .await
             .map_err(db_err)?;
         let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id = ? AND status IN ('queued', 'running'))",
+            "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workspace_id = ? AND workflow_id = ? AND status IN ('queued', 'running'))",
         )
+        .bind(self.ws()?)
         .bind(id.to_string())
         .fetch_one(&mut *tx)
         .await
@@ -999,7 +1154,8 @@ impl Store {
         if active {
             return Err(CsError::conflict("工作流运行期间不能删除"));
         }
-        let result = sqlx::query("DELETE FROM workflows WHERE id = ?")
+        let result = sqlx::query("DELETE FROM workflows WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .execute(&mut *tx)
             .await
@@ -1017,12 +1173,14 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = ?")
-                .bind(id.to_string())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM workflow_runs WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(self.ws()?)
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let status =
             status.ok_or_else(|| CsError::not_found(format!("workflow run `{id}` not found")))?;
         let status = WorkflowRunStatus::from_str(&status)
@@ -1042,7 +1200,10 @@ impl Store {
                 .await
                 .map_err(db_err)?;
         for run_id in step_runs.into_iter().filter_map(|(run_id,)| run_id) {
-            match Self::remove_finished_run(&mut tx, parse_uuid(&run_id)?).await? {
+            match self
+                .remove_finished_run(&mut tx, parse_uuid(&run_id)?)
+                .await?
+            {
                 // An already pruned step run is not a reason to keep the record.
                 RunRemoval::Deleted | RunRemoval::Missing => {}
                 RunRemoval::Active => {
@@ -1052,7 +1213,8 @@ impl Store {
                 }
             }
         }
-        let result = sqlx::query("DELETE FROM workflow_runs WHERE id = ?")
+        let result = sqlx::query("DELETE FROM workflow_runs WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .execute(&mut *tx)
             .await
@@ -1066,8 +1228,9 @@ impl Store {
 
     pub async fn list_schedulable_workflows(&self) -> CsResult<Vec<Workflow>> {
         let rows = sqlx::query(
-            "SELECT * FROM workflows WHERE enabled = 1 AND schedule_kind IN ('cron', 'interval') ORDER BY created_at",
+            "SELECT * FROM workflows WHERE workspace_id = ? AND enabled = 1 AND schedule_kind IN ('cron', 'interval') ORDER BY created_at",
         )
+        .bind(self.ws()?)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1091,8 +1254,9 @@ impl Store {
         let run_id = Uuid::new_v4();
         let now = to_ts(Utc::now());
         sqlx::query(
-            "INSERT INTO workflow_runs (id, workflow_id, workflow_name, status, trigger, queued_at, notification) VALUES (?, ?, ?, 'queued', ?, ?, ?)",
+            "INSERT INTO workflow_runs (workspace_id, id, workflow_id, workflow_name, status, trigger, queued_at, notification) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)",
         )
+        .bind(self.ws()?)
         .bind(run_id.to_string())
         .bind(workflow.id.to_string())
         .bind(&workflow.name)
@@ -1113,12 +1277,13 @@ impl Store {
             let execution_job_id = Uuid::new_v4();
             sqlx::query(
                 "INSERT INTO jobs
-                 (id, name, description, command, working_dir, agent_ids, schedule_kind, schedule_expr,
+                 (workspace_id, id, name, description, command, working_dir, agent_ids, schedule_kind, schedule_expr,
                   enabled, max_concurrency, timeout_secs, labels, created_at, updated_at, script_path,
                   execution_mode, execution, notification, resident, resident_stopped, workflow_owned,
                   retry_policy)
-                 VALUES (?, ?, ?, ?, ?, ?, 'manual', '', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', '', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?)",
             )
+            .bind(self.ws()?)
             .bind(execution_job_id.to_string())
             .bind(&step.name)
             .bind(&step.description)
@@ -1154,8 +1319,9 @@ impl Store {
                 .map(|id| id.to_string())
                 .collect::<Vec<_>>();
             sqlx::query(
-                "INSERT INTO workflow_run_steps (id, workflow_run_id, job_id, job_name, position, status, depends_on) VALUES (?, ?, ?, ?, ?, 'waiting', ?)",
+                "INSERT INTO workflow_run_steps (workspace_id, id, workflow_run_id, job_id, job_name, position, status, depends_on) VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?)",
             )
+            .bind(self.ws()?)
             .bind(run_step_ids[&step.id].to_string())
             .bind(run_id.to_string())
             .bind(execution_job_id.to_string())
@@ -1196,11 +1362,13 @@ impl Store {
             "UPDATE workflow_run_steps SET
                  status = (SELECT CASE WHEN status = 'succeeded' THEN 'succeeded' ELSE 'failed' END FROM job_runs WHERE id = job_run_id),
                  finished_at = COALESCE((SELECT finished_at FROM job_runs WHERE id = job_run_id), ?)
-             WHERE status IN ('queued', 'running') AND job_run_id IN (
-                 SELECT id FROM job_runs WHERE status IN ('succeeded', 'failed', 'timeout', 'canceled')
+             WHERE workspace_id = ? AND status IN ('queued', 'running') AND job_run_id IN (
+                 SELECT id FROM job_runs WHERE workspace_id = ? AND status IN ('succeeded', 'failed', 'timeout', 'canceled')
              )",
         )
         .bind(to_ts(Utc::now()))
+        .bind(self.ws()?)
+        .bind(self.ws()?)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1208,8 +1376,9 @@ impl Store {
         // Settle every active run first: skip propagation may strand whole
         // branches, and only settled runs are allowed to queue more steps.
         let active: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM workflow_runs WHERE status IN ('queued', 'running')",
+            "SELECT id FROM workflow_runs WHERE workspace_id = ? AND status IN ('queued', 'running')",
         )
+        .bind(self.ws()?)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1235,7 +1404,8 @@ impl Store {
         let ready: Vec<String> = sqlx::query_scalar(
             "SELECT current.id FROM workflow_run_steps current
              JOIN workflow_runs r ON r.id = current.workflow_run_id
-             WHERE current.status = 'waiting' AND r.status IN ('queued', 'running')
+             WHERE current.workspace_id = ? AND r.workspace_id = ?
+               AND current.status = 'waiting' AND r.status IN ('queued', 'running')
                AND NOT EXISTS (
                  SELECT 1 FROM json_each(current.depends_on) dependency
                  LEFT JOIN workflow_run_steps upstream ON upstream.id = dependency.value
@@ -1243,6 +1413,8 @@ impl Store {
                )
              ORDER BY r.queued_at, current.position LIMIT 100",
         )
+        .bind(self.ws()?)
+        .bind(self.ws()?)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1371,12 +1543,14 @@ impl Store {
     }
 
     async fn workflow_step_job_id(&self, step_id: Uuid) -> CsResult<Uuid> {
-        let job_id: String =
-            sqlx::query_scalar("SELECT job_id FROM workflow_run_steps WHERE id = ?")
-                .bind(step_id.to_string())
-                .fetch_one(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let job_id: String = sqlx::query_scalar(
+            "SELECT job_id FROM workflow_run_steps WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(self.ws()?)
+        .bind(step_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
         parse_uuid(&job_id)
     }
 
@@ -1387,16 +1561,18 @@ impl Store {
         offset: i64,
     ) -> CsResult<(Vec<WorkflowRun>, i64)> {
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workflow_runs WHERE (? IS NULL OR workflow_id = ?)",
+            "SELECT COUNT(*) FROM workflow_runs WHERE workspace_id = ? AND (? IS NULL OR workflow_id = ?)",
         )
+        .bind(self.ws()?)
         .bind(workflow_id.map(|id| id.to_string()))
         .bind(workflow_id.map(|id| id.to_string()))
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
         let rows = sqlx::query(
-            "SELECT * FROM workflow_runs WHERE (? IS NULL OR workflow_id = ?) ORDER BY queued_at DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM workflow_runs WHERE workspace_id = ? AND (? IS NULL OR workflow_id = ?) ORDER BY queued_at DESC LIMIT ? OFFSET ?",
         )
+        .bind(self.ws()?)
         .bind(workflow_id.map(|id| id.to_string()))
         .bind(workflow_id.map(|id| id.to_string()))
         .bind(limit)
@@ -1412,7 +1588,8 @@ impl Store {
     }
 
     pub async fn get_workflow_run(&self, id: Uuid) -> CsResult<WorkflowRun> {
-        let row = sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+        let row = sqlx::query("SELECT * FROM workflow_runs WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -1504,9 +1681,10 @@ impl Store {
         // timestamp, otherwise the historical boundary keeps drifting.
         let result = sqlx::query(
             "UPDATE jobs SET deleted_at = COALESCE(deleted_at, ?), enabled = 0 \
-             WHERE id = ? AND deleted_at IS NULL",
+             WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL",
         )
         .bind(to_ts(Utc::now()))
+        .bind(self.ws()?)
         .bind(id.to_string())
         .execute(&self.pool)
         .await
@@ -1522,7 +1700,8 @@ impl Store {
         if self.is_workflow_job(id).await? {
             return Err(CsError::conflict("工作流执行快照不能作为普通任务删除"));
         }
-        let result = sqlx::query("DELETE FROM jobs WHERE id = ?")
+        let result = sqlx::query("DELETE FROM jobs WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .execute(&self.pool)
             .await
@@ -1538,7 +1717,8 @@ impl Store {
 
     /// Number of runs a job would take with it if it were purged.
     pub async fn count_job_runs(&self, id: Uuid) -> CsResult<i64> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM job_runs WHERE job_id = ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM job_runs WHERE workspace_id = ? AND job_id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .fetch_one(&self.pool)
             .await
@@ -1551,9 +1731,11 @@ impl Store {
         let row = sqlx::query(
             "SELECT (SELECT COUNT(*) FROM agents) AS total_agents,
                     (SELECT COUNT(*) FROM agents WHERE status = 'online') AS online_agents,
-                    (SELECT COUNT(*) FROM job_runs WHERE status = 'running') AS running_runs,
-                    (SELECT COUNT(*) FROM job_runs WHERE status = 'queued') AS queued_runs",
+                    (SELECT COUNT(*) FROM job_runs WHERE workspace_id = ? AND status = 'running') AS running_runs,
+                    (SELECT COUNT(*) FROM job_runs WHERE workspace_id = ? AND status = 'queued') AS queued_runs",
         )
+        .bind(self.ws()?)
+        .bind(self.ws()?)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1576,11 +1758,12 @@ impl Store {
                 .map_err(db_err)?;
             let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
                 "DELETE FROM job_runs WHERE id IN (
-                    SELECT id FROM job_runs WHERE finished_at < ?
+                    SELECT id FROM job_runs WHERE workspace_id = ? AND finished_at < ?
                     AND status IN ('succeeded', 'failed', 'timeout', 'canceled')
                     ORDER BY finished_at LIMIT 500
                  ) RETURNING id, job_id, log_hash",
             )
+            .bind(self.ws()?)
             .bind(to_ts(cutoff))
             .fetch_all(&mut *tx)
             .await
@@ -1617,7 +1800,7 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)?;
-        match Self::remove_finished_run(&mut tx, id).await? {
+        match self.remove_finished_run(&mut tx, id).await? {
             RunRemoval::Deleted => {}
             RunRemoval::Active => {
                 return Err(CsError::conflict(
@@ -1643,7 +1826,7 @@ impl Store {
             .map_err(db_err)?;
         let mut result = DeleteRunsResult::default();
         for id in ids {
-            match Self::remove_finished_run(&mut tx, *id).await? {
+            match self.remove_finished_run(&mut tx, *id).await? {
                 RunRemoval::Deleted => result.deleted += 1,
                 RunRemoval::Active => result.skipped_active += 1,
                 RunRemoval::Missing => result.missing += 1,
@@ -1660,15 +1843,18 @@ impl Store {
     /// cleanup. The caller commits the transaction before files are removed, so
     /// a restart can retry the filesystem work.
     async fn remove_finished_run(
+        &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         id: Uuid,
     ) -> CsResult<RunRemoval> {
-        let row: Option<(String, String, Option<String>)> =
-            sqlx::query_as("SELECT job_id, status, log_hash FROM job_runs WHERE id = ?")
-                .bind(id.to_string())
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(db_err)?;
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT job_id, status, log_hash FROM job_runs WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(self.ws()?)
+        .bind(id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
         let Some((job_id, status, hash)) = row else {
             return Ok(RunRemoval::Missing);
         };
@@ -1677,12 +1863,16 @@ impl Store {
         if status.is_active() {
             return Ok(RunRemoval::Active);
         }
-        sqlx::query("UPDATE workflow_run_steps SET job_run_id = NULL WHERE job_run_id = ?")
-            .bind(id.to_string())
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
-        sqlx::query("DELETE FROM job_runs WHERE id = ?")
+        sqlx::query(
+            "UPDATE workflow_run_steps SET job_run_id = NULL WHERE workspace_id = ? AND job_run_id = ?",
+        )
+        .bind(self.ws()?)
+        .bind(id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query("DELETE FROM job_runs WHERE workspace_id = ? AND id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .execute(&mut **tx)
             .await
@@ -1763,12 +1953,15 @@ impl Store {
             let ready: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM workflow_run_steps current
                  JOIN workflow_runs r ON r.id = current.workflow_run_id
-                 WHERE current.id = ? AND current.status = 'waiting' AND r.status IN ('queued', 'running')
+                 WHERE current.workspace_id = ? AND r.workspace_id = ?
+                   AND current.id = ? AND current.status = 'waiting' AND r.status IN ('queued', 'running')
                    AND NOT EXISTS (
                        SELECT 1 FROM json_each(current.depends_on) dependency
                        LEFT JOIN workflow_run_steps upstream ON upstream.id = dependency.value
                        WHERE upstream.id IS NULL OR upstream.status != 'succeeded'))",
             )
+            .bind(self.ws()?)
+            .bind(self.ws()?)
             .bind(step_id.to_string())
             .fetch_one(&mut *tx)
             .await
@@ -1797,10 +1990,13 @@ impl Store {
                         THEN active.commit_id END,
                      j.enabled = 1, j.agent_ids, j.labels,
                     (SELECT COUNT(DISTINCT COALESCE(r.trigger_id, r.id)) FROM job_runs r
-                     WHERE r.job_id = j.id AND r.status IN ('queued', 'running')) < j.max_concurrency
-                 FROM jobs j LEFT JOIN active ON 1 = 1 WHERE j.id = ? AND j.deleted_at IS NULL",
+                     WHERE r.workspace_id = j.workspace_id AND r.job_id = j.id
+                       AND r.status IN ('queued', 'running')) < j.max_concurrency
+                 FROM jobs j LEFT JOIN active ON 1 = 1
+                 WHERE j.workspace_id = ? AND j.id = ? AND j.deleted_at IS NULL",
             )
             .bind(&self.script_scope)
+            .bind(self.ws()?)
             .bind(&job_id)
             .fetch_optional(&mut *tx)
             .await
@@ -1809,16 +2005,19 @@ impl Store {
 
         if let Some(step_id) = workflow_step_run_id.filter(|_| !enabled) {
             let finished_at = to_ts(Utc::now());
-            let workflow_run_id: String =
-                sqlx::query_scalar("SELECT workflow_run_id FROM workflow_run_steps WHERE id = ?")
-                    .bind(step_id.to_string())
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+            let workflow_run_id: String = sqlx::query_scalar(
+                "SELECT workflow_run_id FROM workflow_run_steps WHERE workspace_id = ? AND id = ?",
+            )
+            .bind(self.ws()?)
+            .bind(step_id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
             sqlx::query(
-                "UPDATE workflow_run_steps SET status = 'failed', finished_at = ? WHERE id = ?",
+                "UPDATE workflow_run_steps SET status = 'failed', finished_at = ? WHERE workspace_id = ? AND id = ?",
             )
             .bind(&finished_at)
+            .bind(self.ws()?)
             .bind(step_id.to_string())
             .execute(&mut *tx)
             .await
@@ -1891,8 +2090,9 @@ impl Store {
         for target in targets {
             let run_id = Uuid::new_v4();
             sqlx::query("INSERT INTO job_runs
-                (id, job_id, status, trigger, queued_at, script_path, script_commit, target_agent_id, trigger_id, workflow_step_run_id)
-                VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)")
+                (workspace_id, id, job_id, status, trigger, queued_at, script_path, script_commit, target_agent_id, trigger_id, workflow_step_run_id)
+                VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)")
+                .bind(self.ws()?)
                 .bind(run_id.to_string())
                 .bind(&job_id)
                 .bind(trigger.as_str())
@@ -1909,9 +2109,10 @@ impl Store {
         }
         if let Some(step_id) = workflow_step_run_id {
             sqlx::query(
-                "UPDATE workflow_run_steps SET status = 'queued', job_run_id = ? WHERE id = ? AND status = 'waiting'",
+                "UPDATE workflow_run_steps SET status = 'queued', job_run_id = ? WHERE workspace_id = ? AND id = ? AND status = 'waiting'",
             )
             .bind(run_ids[0].to_string())
+            .bind(self.ws()?)
             .bind(step_id.to_string())
             .execute(&mut *tx)
             .await
@@ -1924,9 +2125,10 @@ impl Store {
     pub async fn get_run(&self, id: Uuid) -> CsResult<JobRun> {
         let sql = format!(
             "SELECT {RUN_COLUMNS}, r.lease_expired, r.log_hash FROM job_runs r \
-             LEFT JOIN jobs j ON j.id = r.job_id WHERE r.id = ?"
+             LEFT JOIN jobs j ON j.id = r.job_id WHERE r.workspace_id = ? AND r.id = ?"
         );
         let row = sqlx::query(&sql)
+            .bind(self.ws()?)
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -1948,9 +2150,10 @@ impl Store {
     }
 
     pub async fn list_runs(&self, filter: &RunFilter) -> CsResult<Page<JobRun>> {
-        let mut count_qb = QueryBuilder::<Sqlite>::new(
-            "SELECT COUNT(*) FROM job_runs r WHERE r.workflow_step_run_id IS NULL",
-        );
+        let ws = self.ws()?;
+        let mut count_qb = QueryBuilder::<Sqlite>::new(format!(
+            "SELECT COUNT(*) FROM job_runs r WHERE r.workspace_id = {ws} AND r.workflow_step_run_id IS NULL"
+        ));
         push_run_filters(&mut count_qb, filter);
         let total: i64 = count_qb
             .build_query_scalar()
@@ -1959,7 +2162,7 @@ impl Store {
             .map_err(db_err)?;
 
         let mut qb = QueryBuilder::<Sqlite>::new(format!(
-            "SELECT {RUN_COLUMNS}, r.lease_expired FROM job_runs r LEFT JOIN jobs j ON j.id = r.job_id WHERE r.workflow_step_run_id IS NULL"
+            "SELECT {RUN_COLUMNS}, r.lease_expired FROM job_runs r LEFT JOIN jobs j ON j.id = r.job_id WHERE r.workspace_id = {ws} AND r.workflow_step_run_id IS NULL"
         ));
         push_run_filters(&mut qb, filter);
         qb.push(" ORDER BY r.queued_at DESC LIMIT ")
@@ -2031,13 +2234,14 @@ impl Store {
             "SELECT r.id AS run_id, r.job_id, j.name AS job_name, j.command, j.working_dir, \
               j.timeout_secs, j.labels, j.execution, r.script_path, r.script_commit, j.resident
              FROM job_runs r JOIN jobs j ON j.id = r.job_id
-             WHERE r.status = 'queued' AND j.deleted_at IS NULL AND {eligibility}
+             WHERE r.workspace_id = ? AND r.status = 'queued' AND j.deleted_at IS NULL AND {eligibility}
                AND (j.execution IS NULL OR ?)
                AND (r.retry_at IS NULL OR r.retry_at <= ?)
              ORDER BY COALESCE(r.retry_at, r.queued_at) ASC
              LIMIT ?",
         );
         let candidates = sqlx::query(&select_sql)
+            .bind(self.ws()?)
             .bind(&agent_id)
             .bind(&agent_id)
             .bind(&agent_labels)
@@ -2051,9 +2255,10 @@ impl Store {
         let eligibility = run_eligibility("job_runs");
         let claim_sql = format!(
             "UPDATE job_runs SET status = 'running', agent_id = ?, started_at = ?, \
-              lease_expires_at = ?, last_reported_at = ? WHERE id = ? AND status = 'queued'
+              lease_expires_at = ?, last_reported_at = ? WHERE workspace_id = ? AND id = ? AND status = 'queued'
               AND EXISTS (
-                   SELECT 1 FROM jobs j WHERE j.id = job_runs.job_id AND j.deleted_at IS NULL
+                   SELECT 1 FROM jobs j WHERE j.id = job_runs.job_id
+                     AND j.workspace_id = job_runs.workspace_id AND j.deleted_at IS NULL
                      AND {eligibility}
                      AND (j.execution IS NULL OR ?)
              )"
@@ -2080,6 +2285,7 @@ impl Store {
                 .bind(to_ts(now))
                 .bind(to_ts(deadline))
                 .bind(reports_runs.then(|| to_ts(now)))
+                .bind(self.ws()?)
                 .bind(run_id.to_string())
                 .bind(&agent_id)
                 .bind(&agent_id)
@@ -2091,22 +2297,26 @@ impl Store {
 
             if result.rows_affected() == 1 {
                 if let Some(step_run_id) = sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT workflow_step_run_id FROM job_runs WHERE id = ?",
+                    "SELECT workflow_step_run_id FROM job_runs WHERE workspace_id = ? AND id = ?",
                 )
+                .bind(self.ws()?)
                 .bind(run_id.to_string())
                 .fetch_one(&self.pool)
                 .await
                 .map_err(db_err)?
                 {
-                    sqlx::query("UPDATE workflow_run_steps SET status = 'running' WHERE id = ? AND status = 'queued'")
+                    sqlx::query("UPDATE workflow_run_steps SET status = 'running' WHERE workspace_id = ? AND id = ? AND status = 'queued'")
+                        .bind(self.ws()?)
                         .bind(&step_run_id)
                         .execute(&self.pool)
                         .await
                         .map_err(db_err)?;
                     sqlx::query(
-                        "UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = (SELECT workflow_run_id FROM workflow_run_steps WHERE id = ?)",
+                        "UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?) WHERE workspace_id = ? AND id = (SELECT workflow_run_id FROM workflow_run_steps WHERE workspace_id = ? AND id = ?)",
                     )
                     .bind(to_ts(now))
+                    .bind(self.ws()?)
+                    .bind(self.ws()?)
                     .bind(step_run_id)
                     .execute(&self.pool)
                     .await
@@ -2147,10 +2357,11 @@ impl Store {
     ) -> CsResult<Option<String>> {
         let eligibility = run_eligibility("r");
         let sql = format!("SELECT r.script_commit FROM job_runs r JOIN jobs j ON j.id = r.job_id
-            WHERE r.status = 'queued' AND r.script_commit IS NOT NULL AND j.deleted_at IS NULL
+            WHERE r.workspace_id = ? AND r.status = 'queued' AND r.script_commit IS NOT NULL AND j.deleted_at IS NULL
             AND {eligibility}
             AND r.script_commit NOT IN (SELECT value FROM json_each(?)) ORDER BY r.queued_at LIMIT 1");
         sqlx::query_scalar(&sql)
+            .bind(self.ws()?)
             .bind(agent_id.to_string())
             .bind(agent_id.to_string())
             .bind(labels_to_json(labels)?)
@@ -2399,8 +2610,9 @@ impl Store {
             "SELECT r.job_id, r.attempt, r.trigger, r.script_path, r.script_commit, \
                     r.target_agent_id, r.trigger_id, r.workflow_step_run_id, \
                     j.retry_policy, j.enabled, j.resident, j.deleted_at
-             FROM job_runs r JOIN jobs j ON j.id = r.job_id WHERE r.id = ?",
+             FROM job_runs r JOIN jobs j ON j.id = r.job_id WHERE r.workspace_id = ? AND r.id = ?",
         )
+        .bind(self.ws()?)
         .bind(run_id.to_string())
         .fetch_optional(&mut **tx)
         .await
@@ -2434,10 +2646,11 @@ impl Store {
             row.try_get("workflow_step_run_id").map_err(db_err)?;
         sqlx::query(
             "INSERT INTO job_runs
-             (id, job_id, status, trigger, attempt, queued_at, retry_at, script_path,
+             (workspace_id, id, job_id, status, trigger, attempt, queued_at, retry_at, script_path,
               script_commit, target_agent_id, trigger_id, workflow_step_run_id)
-             VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
+        .bind(self.ws()?)
         .bind(retry_id.to_string())
         .bind(row.try_get::<String, _>("job_id").map_err(db_err)?)
         .bind(row.try_get::<String, _>("trigger").map_err(db_err)?)
@@ -2469,9 +2682,10 @@ impl Store {
             // Keep the workflow alive: the step now points at the new attempt.
             sqlx::query(
                 "UPDATE workflow_run_steps SET status = 'queued', job_run_id = ?, \
-                 finished_at = NULL WHERE id = ?",
+                 finished_at = NULL WHERE workspace_id = ? AND id = ?",
             )
             .bind(retry_id.to_string())
+            .bind(self.ws()?)
             .bind(step_id)
             .execute(&mut **tx)
             .await
@@ -2484,9 +2698,10 @@ impl Store {
     /// whether anything changed so long-polling agents can be woken once.
     pub async fn release_due_retries(&self, now: DateTime<Utc>) -> CsResult<bool> {
         let result = sqlx::query(
-            "UPDATE job_runs SET retry_at = NULL WHERE status = 'queued' \
+            "UPDATE job_runs SET retry_at = NULL WHERE workspace_id = ? AND status = 'queued' \
              AND retry_at IS NOT NULL AND retry_at <= ?",
         )
+        .bind(self.ws()?)
         .bind(to_ts(now))
         .execute(&self.pool)
         .await
@@ -2520,9 +2735,10 @@ impl Store {
     /// the streak — cancelling is a deliberate stop, not a failure.
     async fn consecutive_failed_batches(&self, job_id: Uuid) -> CsResult<u32> {
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT COALESCE(trigger_id, id), status FROM job_runs WHERE job_id = ? \
+            "SELECT COALESCE(trigger_id, id), status FROM job_runs WHERE workspace_id = ? AND job_id = ? \
              ORDER BY queued_at DESC, id DESC LIMIT 500",
         )
+        .bind(self.ws()?)
         .bind(job_id.to_string())
         .fetch_all(&self.pool)
         .await
@@ -2573,10 +2789,11 @@ impl Store {
         }
         let result = sqlx::query(
             "UPDATE jobs SET enabled = 0, disable_reason = ?, updated_at = ? \
-             WHERE id = ? AND enabled = 1 AND workflow_owned = 0 AND deleted_at IS NULL",
+             WHERE workspace_id = ? AND id = ? AND enabled = 1 AND workflow_owned = 0 AND deleted_at IS NULL",
         )
         .bind(DisableReason::ConsecutiveFailures.as_str())
         .bind(to_ts(Utc::now()))
+        .bind(self.ws()?)
         .bind(job_id.to_string())
         .execute(&self.pool)
         .await
@@ -2646,8 +2863,9 @@ impl Store {
         finished_at: &str,
     ) -> CsResult<()> {
         let workflow_step: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, workflow_run_id FROM workflow_run_steps WHERE job_run_id = ?",
+            "SELECT id, workflow_run_id FROM workflow_run_steps WHERE workspace_id = ? AND job_run_id = ?",
         )
+        .bind(self.ws()?)
         .bind(run_id.to_string())
         .fetch_optional(&mut **tx)
         .await
@@ -2660,10 +2878,13 @@ impl Store {
         } else {
             "failed"
         };
-        sqlx::query("UPDATE workflow_run_steps SET status = ?, finished_at = ? WHERE id = ?")
-            .bind(step_status)
-            .bind(finished_at)
-            .bind(&step_id)
+        sqlx::query(
+            "UPDATE workflow_run_steps SET status = ?, finished_at = ? WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(step_status)
+        .bind(finished_at)
+        .bind(self.ws()?)
+        .bind(&step_id)
             .execute(&mut **tx)
             .await
             .map_err(db_err)?;
@@ -2709,13 +2930,14 @@ impl Store {
         let job_id: Option<String> = sqlx::query_scalar(
             "UPDATE job_runs SET status = ?, exit_code = ?, log_hash = ?, output = NULL, error = NULL, \
              duration_ms = ?, finished_at = ?, lease_expires_at = NULL
-             WHERE id = ? AND agent_id = ? AND status = 'running' RETURNING job_id",
+             WHERE workspace_id = ? AND id = ? AND agent_id = ? AND status = 'running' RETURNING job_id",
         )
         .bind(status.as_str())
         .bind(result.exit_code)
         .bind(hash)
         .bind(result.duration_ms)
         .bind(to_ts(Utc::now()))
+        .bind(self.ws()?)
         .bind(result.run_id.to_string())
         .bind(result.agent_id.to_string())
         .fetch_optional(&mut *tx)
@@ -2734,8 +2956,11 @@ impl Store {
             if status == RunStatus::Succeeded
                 || (!retry_scheduled && matches!(status, RunStatus::Failed | RunStatus::Timeout))
             {
-                sqlx::query("UPDATE jobs SET resident_stopped = 1 WHERE id = ? AND resident = 1")
-                    .bind(&job_id)
+                sqlx::query(
+                    "UPDATE jobs SET resident_stopped = 1 WHERE workspace_id = ? AND id = ? AND resident = 1",
+                )
+                .bind(self.ws()?)
+                .bind(&job_id)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
@@ -2763,9 +2988,10 @@ impl Store {
 
         if retry_safe {
             let accepted: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM job_runs WHERE id = ? AND agent_id = ? AND status = ? \
+                "SELECT EXISTS(SELECT 1 FROM job_runs WHERE workspace_id = ? AND id = ? AND agent_id = ? AND status = ? \
                  AND exit_code IS ? AND log_hash IS ? AND lease_expired = 0 AND duration_ms IS ?)",
             )
+            .bind(self.ws()?)
             .bind(result.run_id.to_string()).bind(result.agent_id.to_string()).bind(status.as_str())
             .bind(result.exit_code).bind(hash).bind(result.duration_ms)
             .fetch_one(&mut *tx).await.map_err(db_err)?;
@@ -2775,7 +3001,8 @@ impl Store {
         }
 
         let existing: Option<String> =
-            sqlx::query_scalar("SELECT status FROM job_runs WHERE id = ?")
+            sqlx::query_scalar("SELECT status FROM job_runs WHERE workspace_id = ? AND id = ?")
+                .bind(self.ws()?)
                 .bind(result.run_id.to_string())
                 .fetch_optional(&mut *tx)
                 .await
@@ -2802,13 +3029,14 @@ impl Store {
                  lease_expires_at = CASE WHEN EXISTS (
                      SELECT 1 FROM jobs j WHERE j.id = job_runs.job_id AND j.resident = 1
                  ) THEN ? ELSE lease_expires_at END
-             WHERE agent_id = ? AND status = 'running'
+             WHERE workspace_id = ? AND agent_id = ? AND status = 'running'
                AND id IN (SELECT value FROM json_each(?))",
         )
         .bind(to_ts(Utc::now()))
         .bind(to_ts(
             Utc::now() + chrono::Duration::seconds(MAX_TASK_TIMEOUT_SECS),
         ))
+        .bind(self.ws()?)
         .bind(agent_id.to_string())
         .bind(serde_json::to_string(run_ids).map_err(CsError::internal)?)
         .execute(&self.pool)
@@ -2824,11 +3052,12 @@ impl Store {
         }
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT requested.value FROM json_each(?) requested
-             LEFT JOIN job_runs r ON r.id = requested.value AND r.agent_id = ? AND r.status = 'running'
+             LEFT JOIN job_runs r ON r.id = requested.value AND r.workspace_id = ? AND r.agent_id = ? AND r.status = 'running'
              LEFT JOIN jobs j ON j.id = r.job_id
              WHERE r.id IS NULL OR (j.resident = 1 AND j.enabled = 0) OR j.deleted_at IS NOT NULL",
         )
         .bind(serde_json::to_string(run_ids).map_err(CsError::internal)?)
+        .bind(self.ws()?)
         .bind(agent_id.to_string())
         .fetch_all(&self.pool)
         .await
@@ -2840,9 +3069,10 @@ impl Store {
     pub async fn expire_leases(&self, now: DateTime<Utc>, offline_secs: i64) -> CsResult<u64> {
         let cutoff = to_ts(now - chrono::Duration::seconds(offline_secs));
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM job_runs WHERE status = 'running' \
+            "SELECT id FROM job_runs WHERE workspace_id = ? AND status = 'running' \
              AND (lease_expires_at <= ? OR COALESCE(last_reported_at, started_at) <= ?)",
         )
+        .bind(self.ws()?)
         .bind(to_ts(now))
         .bind(&cutoff)
         .fetch_all(&self.pool)
@@ -2859,9 +3089,10 @@ impl Store {
                 .map_err(db_err)?;
             let result = sqlx::query(
                 "UPDATE job_runs SET status = 'failed', lease_expired = 1, finished_at = ?, \
-                 lease_expires_at = NULL WHERE id = ? AND status = 'running'",
+                 lease_expires_at = NULL WHERE workspace_id = ? AND id = ? AND status = 'running'",
             )
             .bind(to_ts(now))
+            .bind(self.ws()?)
             .bind(&raw_id)
             .execute(&mut *tx)
             .await
@@ -2878,19 +3109,23 @@ impl Store {
                     .await?;
                 // Resident task with no pending retry stops until re-enabled.
                 sqlx::query(
-                    "UPDATE jobs SET resident_stopped = 1 WHERE resident = 1 \
-                     AND id = (SELECT job_id FROM job_runs WHERE id = ?)",
+                    "UPDATE jobs SET resident_stopped = 1 WHERE workspace_id = ? AND resident = 1 \
+                     AND id = (SELECT job_id FROM job_runs WHERE workspace_id = ? AND id = ?)",
                 )
+                .bind(self.ws()?)
+                .bind(self.ws()?)
                 .bind(&raw_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             }
-            let job_id: String = sqlx::query_scalar("SELECT job_id FROM job_runs WHERE id = ?")
-                .bind(&raw_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            let job_id: String =
+                sqlx::query_scalar("SELECT job_id FROM job_runs WHERE workspace_id = ? AND id = ?")
+                    .bind(self.ws()?)
+                    .bind(&raw_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
             tx.commit().await.map_err(db_err)?;
             if !retry_scheduled {
                 let job_id = parse_uuid(&job_id)?;
@@ -2974,86 +3209,6 @@ impl Store {
         .map_err(db_err)?;
 
         Ok(id)
-    }
-
-    /// One-time upgrade for workspace databases created before Agent identity
-    /// became global. Remap task/run references and keep only workspace-local
-    /// release state; the workspace `agents` table is then removed.
-    pub async fn migrate_workspace_agents(&self, global: &Store) -> CsResult<()> {
-        let table_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
-        if !table_exists {
-            return Ok(());
-        }
-        let rows = sqlx::query(&format!(
-            "SELECT {AGENT_COLUMNS}, ready_releases, failed_releases, local_release FROM agents"
-        ))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        for row in rows {
-            let legacy = row_to_agent(&row)?;
-            let global_agent = match global.find_agent_by_name(&legacy.name).await? {
-                Some(agent) => agent,
-                None => {
-                    let id = global
-                        .register_agent(&AgentRegisterRequest {
-                            name: legacy.name.clone(),
-                            hostname: legacy.hostname.clone(),
-                            os: legacy.os.clone(),
-                            arch: legacy.arch.clone(),
-                            version: legacy.version.clone(),
-                            labels: legacy.labels.clone(),
-                            label: legacy.label.clone(),
-                            capacity: legacy.capacity,
-                            protocol_version: legacy.protocol_version,
-                        })
-                        .await?;
-                    global
-                        .set_agent_accepts_tasks(id, legacy.accepts_tasks)
-                        .await?;
-                    global.get_agent(id).await?
-                }
-            };
-            if legacy.id != global_agent.id {
-                self.remap_legacy_agent(legacy.id, global_agent.id).await?;
-                global
-                    .remap_console_agent_grant(legacy.id, global_agent.id)
-                    .await?;
-            }
-            sqlx::query(
-                "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release, reports_releases)
-                 VALUES (?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
-                    ready_releases = COALESCE(excluded.ready_releases, workspace_agent_releases.ready_releases),
-                    failed_releases = COALESCE(excluded.failed_releases, workspace_agent_releases.failed_releases),
-                    local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release),
-                    reports_releases = CASE WHEN excluded.reports_releases = 1 THEN 1 ELSE workspace_agent_releases.reports_releases END",
-            )
-            .bind(global_agent.id.to_string())
-            .bind(row.try_get::<Option<String>, _>("ready_releases").map_err(db_err)?)
-            .bind(row.try_get::<Option<String>, _>("failed_releases").map_err(db_err)?)
-            .bind(row.try_get::<Option<String>, _>("local_release").map_err(db_err)?)
-            .bind(row.try_get::<Option<String>, _>("ready_releases").map_err(db_err)?.is_some())
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-            if legacy.id != global_agent.id {
-                sqlx::query("DELETE FROM workspace_agent_releases WHERE agent_id = ?")
-                    .bind(legacy.id.to_string())
-                    .execute(&self.pool)
-                    .await
-                    .map_err(db_err)?;
-            }
-        }
-        sqlx::query("DROP TABLE agents")
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
     }
 
     async fn remap_legacy_agent(&self, old_id: Uuid, new_id: Uuid) -> CsResult<()> {
@@ -3232,14 +3387,15 @@ impl Store {
         };
         let reported_at = to_ts(Utc::now());
         sqlx::query(
-            "INSERT INTO workspace_agent_releases (agent_id, ready_releases, failed_releases, local_release, reported_at, reports_releases)
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET
+            "INSERT INTO workspace_agent_releases (workspace_id, agent_id, ready_releases, failed_releases, local_release, reported_at, reports_releases)
+             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, agent_id) DO UPDATE SET
                 ready_releases = CASE WHEN ? THEN excluded.ready_releases ELSE workspace_agent_releases.ready_releases END,
                 failed_releases = CASE WHEN ? THEN excluded.failed_releases ELSE workspace_agent_releases.failed_releases END,
                 local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release),
                 reported_at = CASE WHEN ? THEN excluded.reported_at ELSE workspace_agent_releases.reported_at END,
                 reports_releases = COALESCE(?, workspace_agent_releases.reports_releases)",
         )
+        .bind(self.ws()?)
         .bind(id.to_string())
         .bind(json(ready)?)
         .bind(json(failed)?)
@@ -3257,7 +3413,8 @@ impl Store {
     }
 
     pub async fn delete_workspace_agent_release(&self, id: Uuid) -> CsResult<()> {
-        sqlx::query("DELETE FROM workspace_agent_releases WHERE agent_id = ?")
+        sqlx::query("DELETE FROM workspace_agent_releases WHERE workspace_id = ? AND agent_id = ?")
+            .bind(self.ws()?)
             .bind(id.to_string())
             .execute(&self.pool)
             .await
@@ -3301,6 +3458,9 @@ impl Store {
     }
 
     pub async fn list_agents(&self) -> CsResult<Vec<AgentOverview>> {
+        // The workspace id is an i64, so splicing it in avoids positional binds
+        // that the CTE and the correlated subquery would otherwise number.
+        let ws = self.ws()?;
         let sql = format!(
             "WITH active AS (SELECT commit_id FROM script_publications WHERE scope = ? ORDER BY id DESC LIMIT 1)
              SELECT {AGENT_COLUMNS}, active.commit_id AS release_id, wr.local_release AS local_id,
@@ -3309,11 +3469,13 @@ impl Store {
                     EXISTS (SELECT 1 FROM json_each(wr.failed_releases) WHERE value = active.commit_id) AS failed,
                     wr.reported_at AS reported_at,
                     local.manifest ->> '$.version.summary' AS local_summary,
-                    (SELECT COUNT(*) FROM job_runs r WHERE r.agent_id = agents.id AND r.status = 'running') AS running_count,
+                    (SELECT COUNT(*) FROM job_runs r
+                      WHERE r.workspace_id = {ws} AND r.agent_id = agents.id AND r.status = 'running') AS running_count,
                     (SELECT published_at FROM script_publications WHERE commit_id = local.commit_id
                         ORDER BY id LIMIT 1) AS local_published_at
              FROM agents LEFT JOIN active ON 1 = 1
-             LEFT JOIN workspace_agent_releases wr ON wr.agent_id = agents.id
+             LEFT JOIN workspace_agent_releases wr
+                    ON wr.agent_id = agents.id AND wr.workspace_id = {ws}
              LEFT JOIN script_releases local ON local.commit_id = wr.local_release
              ORDER BY last_heartbeat_at DESC"
         );
@@ -3373,9 +3535,11 @@ impl Store {
                     local.manifest ->> '$.version.summary' AS local_summary,
                     (SELECT published_at FROM script_publications WHERE commit_id = local.commit_id ORDER BY id LIMIT 1) AS local_published_at
              FROM workspace_agent_releases wr LEFT JOIN active ON 1 = 1
-             LEFT JOIN script_releases local ON local.commit_id = wr.local_release",
+             LEFT JOIN script_releases local ON local.commit_id = wr.local_release
+             WHERE wr.workspace_id = ?",
         )
         .bind(&self.script_scope)
+        .bind(self.ws()?)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -3411,8 +3575,10 @@ impl Store {
 
     pub async fn running_agent_counts(&self) -> CsResult<BTreeMap<Uuid, i64>> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT agent_id, COUNT(*) FROM job_runs WHERE status = 'running' AND agent_id IS NOT NULL GROUP BY agent_id",
+            "SELECT agent_id, COUNT(*) FROM job_runs \
+             WHERE workspace_id = ? AND status = 'running' AND agent_id IS NOT NULL GROUP BY agent_id",
         )
+        .bind(self.ws()?)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -3588,27 +3754,30 @@ impl Store {
         queued_after: Option<DateTime<Utc>>,
     ) -> CsResult<DashboardSummary> {
         let queued_after = queued_after.map(to_ts);
-        let row = sqlx::query(
+        // The workspace id is an i64, so splicing it in keeps this many-subquery
+        // statement readable without ten positional binds.
+        let ws = self.ws()?;
+        let row = sqlx::query(&format!(
             "SELECT
-                (SELECT COUNT(*) FROM jobs WHERE workflow_owned = 0 AND deleted_at IS NULL) AS jobs_total,
-                (SELECT COUNT(*) FROM jobs WHERE workflow_owned = 0 AND deleted_at IS NULL AND enabled = 1) AS jobs_enabled,
+                (SELECT COUNT(*) FROM jobs WHERE workspace_id = {ws} AND workflow_owned = 0 AND deleted_at IS NULL) AS jobs_total,
+                (SELECT COUNT(*) FROM jobs WHERE workspace_id = {ws} AND workflow_owned = 0 AND deleted_at IS NULL AND enabled = 1) AS jobs_enabled,
                 0 AS agents_total,
                 0 AS agents_online,
                 (SELECT COUNT(*) FROM job_runs
-                  WHERE (? IS NULL OR queued_at >= ?)) AS runs_count,
+                  WHERE workspace_id = {ws} AND (? IS NULL OR queued_at >= ?)) AS runs_count,
                 (SELECT COUNT(*) FROM job_runs
-                  WHERE (? IS NULL OR queued_at >= ?) AND status = 'succeeded') AS runs_succeeded,
+                  WHERE workspace_id = {ws} AND (? IS NULL OR queued_at >= ?) AND status = 'succeeded') AS runs_succeeded,
                 (SELECT COUNT(*) FROM job_runs
-                  WHERE (? IS NULL OR queued_at >= ?) AND status = 'failed') AS runs_failed,
+                  WHERE workspace_id = {ws} AND (? IS NULL OR queued_at >= ?) AND status = 'failed') AS runs_failed,
                 (SELECT COUNT(*) FROM job_runs
-                  WHERE (? IS NULL OR queued_at >= ?) AND status = 'timeout') AS runs_timeout,
+                  WHERE workspace_id = {ws} AND (? IS NULL OR queued_at >= ?) AND status = 'timeout') AS runs_timeout,
                 (SELECT COUNT(*) FROM job_runs
-                  WHERE status = 'queued') AS runs_queued,
+                  WHERE workspace_id = {ws} AND status = 'queued') AS runs_queued,
                 (SELECT COUNT(*) FROM job_runs
-                  WHERE status = 'running') AS runs_running,
+                  WHERE workspace_id = {ws} AND status = 'running') AS runs_running,
                 (SELECT COUNT(*) FROM job_runs
-                  WHERE (? IS NULL OR queued_at >= ?) AND status = 'canceled') AS runs_canceled",
-        )
+                  WHERE workspace_id = {ws} AND (? IS NULL OR queued_at >= ?) AND status = 'canceled') AS runs_canceled",
+        ))
         .bind(&queued_after)
         .bind(&queued_after)
         .bind(&queued_after)
@@ -3623,15 +3792,15 @@ impl Store {
         .await
         .map_err(db_err)?;
 
-        let slow_task_rows = sqlx::query(
+        let slow_task_rows = sqlx::query(&format!(
             "SELECT j.name AS job_name, AVG(r.duration_ms) AS average_duration_ms,
                     MAX(r.duration_ms) AS max_duration_ms, COUNT(*) AS run_count
              FROM job_runs r JOIN jobs j ON j.id = r.job_id
-             WHERE (? IS NULL OR r.queued_at >= ?) AND r.duration_ms IS NOT NULL
+             WHERE r.workspace_id = {ws} AND (? IS NULL OR r.queued_at >= ?) AND r.duration_ms IS NOT NULL
              GROUP BY r.job_id, j.name
              ORDER BY average_duration_ms DESC, max_duration_ms DESC, run_count DESC, j.name ASC
              LIMIT 5",
-        )
+        ))
         .bind(&queued_after)
         .bind(&queued_after)
         .fetch_all(&self.pool)
@@ -3998,7 +4167,8 @@ fn unique_conflict(err: sqlx::Error) -> CsError {
     let message = err.to_string();
     // Only the name index is a user-visible conflict; a primary-key clash means
     // something else went wrong and should keep its database error.
-    if message.contains("UNIQUE constraint failed: job_groups.name") {
+    // The index covers (workspace_id, name), so SQLite reports both columns.
+    if message.contains("UNIQUE constraint failed: job_groups.") {
         CsError::conflict("同名分组已存在")
     } else {
         db_err(err)

@@ -1045,6 +1045,18 @@ pub struct CreateWorkspaceRequest {
     pub script_root: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWorkspaceRequest {
+    /// New unique name. Omit to keep the current name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New script directory visible to the server process. Omit to keep the
+    /// current directory.
+    #[serde(default)]
+    pub script_root: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceCatalog {

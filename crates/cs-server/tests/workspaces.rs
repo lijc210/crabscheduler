@@ -12,10 +12,7 @@ use tower::ServiceExt;
 mod common;
 
 #[tokio::test]
-async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
-    use cs_core::api::AgentRegisterRequest;
-    use cs_core::model::{Job, JobExecutionMode, ScheduleKind, TriggerKind};
-    use std::collections::BTreeMap;
+async fn legacy_workspace_database_is_merged_into_the_primary_one() {
     use uuid::Uuid;
 
     let temp = tempfile::tempdir().unwrap();
@@ -24,89 +21,65 @@ async fn legacy_workspace_agent_identity_is_rekeyed_and_removed() {
     let ops = base.join("ops-scripts");
     std::fs::create_dir(&default).unwrap();
     std::fs::create_dir(&ops).unwrap();
-    let workspace_db = base.join("data/crabscheduler.db.workspaces/ops.sqlite");
-    std::fs::create_dir_all(workspace_db.parent().unwrap()).unwrap();
-    let legacy_store = Store::connect_workspace(&workspace_db).await.unwrap();
-    let now = chrono::Utc::now();
-    let old_id = legacy_store
-        .register_agent(&AgentRegisterRequest {
-            name: "legacy-node".into(),
-            hostname: "legacy-host".into(),
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            version: "old".into(),
-            labels: BTreeMap::new(),
-            label: String::new(),
-            capacity: 1,
-            protocol_version: 0,
-        })
-        .await
-        .unwrap();
-    let legacy_agent = legacy_store.get_agent(old_id).await.unwrap();
-    let job = Job {
-        id: Uuid::new_v4(),
-        name: "legacy-target".into(),
-        description: String::new(),
-        command: "echo legacy".into(),
-        group_id: None,
-        script_path: None,
-        working_dir: None,
-        agent_ids: vec![old_id],
-        execution_mode: JobExecutionMode::All,
-        schedule_kind: ScheduleKind::Manual,
-        schedule_expr: String::new(),
-        enabled: true,
-        resident: false,
-        resident_stopped: false,
-        retry_policy: None,
-        max_concurrency: 1,
-        timeout_secs: 30,
-        labels: BTreeMap::new(),
-        execution: None,
-        notification: None,
-        created_at: now,
-        updated_at: now,
-        disable_reason: None,
-    };
-    legacy_store.insert_job(&job).await.unwrap();
-    let run_id = legacy_store
-        .create_runs(job.id, TriggerKind::Manual, &[legacy_agent])
-        .await
-        .unwrap()[0];
-    drop(legacy_store);
 
-    let roots = json!({"default":default,"ops":ops});
-    let (_catalog, states, _console) = workspaces::load(config(base, &roots)).await.unwrap();
-    let global_agent = states["default"]
-        .store
-        .find_agent_by_name("legacy-node")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(global_agent.id, old_id);
-    assert_eq!(
-        states["ops"].store.get_job(job.id).await.unwrap().agent_ids,
-        vec![global_agent.id]
-    );
-    assert_eq!(
-        states["ops"]
-            .store
-            .get_run(run_id)
-            .await
-            .unwrap()
-            .target_agent_id,
-        Some(global_agent.id)
-    );
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", workspace_db.display()))
+    // A database in the pre-1.0 layout: one file per workspace, named after it.
+    let legacy_db = base.join("data/crabscheduler.db.workspaces/ops.sqlite");
+    std::fs::create_dir_all(legacy_db.parent().unwrap()).unwrap();
+    // Run the embedded migrations so the file has the current schema, then
+    // insert through a plain pool: the store handle is workspace-scoped.
+    drop(Store::connect_workspace(&legacy_db).await.unwrap());
+    let legacy_pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", legacy_db.display()))
         .await
         .unwrap();
-    let has_agent_table: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",
+    let job_id = Uuid::new_v4();
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO jobs (workspace_id, id, name, command, schedule_kind, created_at, updated_at)
+         VALUES (0, ?, 'legacy-target', 'echo legacy', 'manual', ?, ?)",
     )
-    .fetch_one(&pool)
+    .bind(job_id.to_string())
+    .bind(&now)
+    .bind(&now)
+    .execute(&legacy_pool)
     .await
     .unwrap();
-    assert!(!has_agent_table);
+    legacy_pool.close().await;
+
+    let roots = json!({"default":default,"ops":ops});
+    let (catalog, states, _console) = workspaces::load(config(base, &roots)).await.unwrap();
+    let ops_id = catalog
+        .infos
+        .iter()
+        .find(|info| info.name == "ops")
+        .expect("ops workspace")
+        .id;
+
+    // The row is readable through the workspace scope it was merged into.
+    let merged = states["ops"].store.get_job(job_id).await.unwrap();
+    assert_eq!(merged.name, "legacy-target");
+    // The legacy file is archived, not deleted, so an operator can still recover it.
+    assert!(
+        !legacy_db.is_file(),
+        "legacy database should be merged away"
+    );
+    assert!(
+        base.join("data/crabscheduler.db.workspaces/ops.sqlite.merged")
+            .is_file(),
+        "the merged database should be kept for recovery"
+    );
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}/data/crabscheduler.db",
+        base.display()
+    ))
+    .await
+    .unwrap();
+    let workspace_id: i64 = sqlx::query_scalar("SELECT workspace_id FROM jobs WHERE id = ?")
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(workspace_id, ops_id);
     pool.close().await;
 }
 
@@ -193,57 +166,106 @@ async fn admin_creates_workspaces_and_checks_the_script_path() {
 const TOKEN: &str = "workspace-integration-test-token";
 
 #[tokio::test]
-async fn agents_are_merged_by_name_when_the_server_starts() {
-    use cs_core::api::AgentRegisterRequest;
-    use std::collections::BTreeMap;
-    use uuid::Uuid;
-
+async fn admin_edits_workspace_name_and_script_root() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
     let default = base.join("default-scripts");
-    std::fs::create_dir(&default).unwrap();
-    std::fs::create_dir_all(base.join("data")).unwrap();
-    let url = format!("sqlite://{}/data/crabscheduler.db", base.display());
-    let primary = Store::connect(&url).await.unwrap();
-    let live = primary
-        .register_agent(&AgentRegisterRequest {
-            name: "company-server".into(),
-            hostname: "new-host".into(),
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            version: "test".into(),
-            labels: BTreeMap::new(),
-            label: String::new(),
-            capacity: 4,
-            protocol_version: 3,
-        })
-        .await
-        .unwrap();
-    // A duplicate written by the old name + hostname identity.
-    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-    sqlx::query("DROP INDEX IF EXISTS idx_agents_name")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let stale = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO agents (id, name, hostname, os, arch, version, status, last_heartbeat_at, \
-         registered_at) VALUES (?, 'company-server', 'old-host', 'linux', 'x86_64', 'old', \
-         'offline', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
-    )
-    .bind(stale.to_string())
-    .execute(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
+    let ops = base.join("ops-scripts");
+    let moved = base.join("ops-moved");
+    for dir in [&default, &ops, &moved] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let moved = std::fs::canonicalize(&moved).unwrap();
 
-    let (_catalog, states, _console) = workspaces::load(config(base, &json!({"default": default})))
+    let (catalog, states, console) = workspaces::load(config(base, &json!({"default": default})))
         .await
         .unwrap();
-    let agents = states["default"].store.list_agents().await.unwrap();
-    assert_eq!(agents.len(), 1, "one row per node name after startup");
-    assert_eq!(agents[0].agent.id, live);
-    assert_eq!(agents[0].agent.hostname, "new-host");
+    let app = console_app(catalog, states, console).await;
+
+    post(
+        &app,
+        "/admin/workspaces",
+        json!({"name": "ops", "scriptRoot": ops}),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Rename and move in one request.
+    let updated = call(
+        &app,
+        "PUT",
+        "/admin/workspaces/ops",
+        json!({"name": "ops-renamed", "scriptRoot": moved}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["name"], "ops-renamed");
+    assert_eq!(updated["scriptRoot"], moved.to_string_lossy().as_ref());
+    assert_eq!(updated["isDefault"], false);
+
+    let listed = get(&app, "/admin/workspaces").await;
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|workspace| workspace["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"ops-renamed"), "{listed}");
+    assert!(!names.contains(&"ops"), "{listed}");
+
+    // The catalog drives the console's workspace picker.
+    let catalog = get(&app, "/workspaces").await;
+    assert!(catalog["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == "ops-renamed"));
+
+    // The rebuilt state answers on the new name and no longer on the old one.
+    let jobs = get(&app, "/workspaces/ops-renamed/jobs").await;
+    assert!(jobs.is_array(), "{jobs}");
+    call(
+        &app,
+        "GET",
+        "/workspaces/ops/jobs",
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    // Guards: duplicate name, overlapping directory, unknown workspace, bad name.
+    call(
+        &app,
+        "PUT",
+        "/admin/workspaces/ops-renamed",
+        json!({"name": "default"}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    call(
+        &app,
+        "PUT",
+        "/admin/workspaces/ops-renamed",
+        json!({"scriptRoot": default}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    call(
+        &app,
+        "PUT",
+        "/admin/workspaces/ghost",
+        json!({"name": "ghost-2"}),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    call(
+        &app,
+        "PUT",
+        "/admin/workspaces/ops-renamed",
+        json!({"name": "bad/name"}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
 }
 
 fn config(base: &Path, roots: &Value) -> Config {
@@ -1459,26 +1481,36 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     let ops_agent = &get(&app, "/workspaces/ops/agents").await[0];
     assert_eq!(ops_agent["label"], display_label);
     assert_eq!(ops_agent["labels"], json!({"env":"dev"}));
-    let ops_database = base.join("data/crabscheduler.db.workspaces/ops.sqlite");
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", ops_database.display()))
+    let ops_workspace_id = get(&app, "/admin/workspaces")
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|workspace| workspace["name"] == "ops")
+        .expect("ops workspace")["id"]
+        .as_i64()
+        .unwrap();
+    let ops_database = base.join(format!(
+        "data/crabscheduler.db.workspaces/{ops_workspace_id}.sqlite"
+    ));
+    // Workspace data lives in the primary database now, keyed by workspace_id;
+    // the old per-workspace file is merged away at startup.
+    let primary_database = base.join("data/crabscheduler.db");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", primary_database.display()))
         .await
         .unwrap();
-    let has_agent_table: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agents')",
+    assert!(
+        !ops_database.is_file(),
+        "the per-workspace database should be merged into the primary one"
+    );
+    let local_release_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workspace_agent_releases WHERE workspace_id = ? AND agent_id = ?",
     )
+    .bind(ops_workspace_id)
+    .bind(ops_node.as_str().unwrap())
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(
-        !has_agent_table,
-        "workspace DBs must not persist Agent identities"
-    );
-    let local_release_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM workspace_agent_releases WHERE agent_id = ?")
-            .bind(ops_node.as_str().unwrap())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
     assert_eq!(local_release_rows, 1);
     pool.close().await;
 
@@ -1514,9 +1546,6 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
             );
         }
     }
-    assert!(base
-        .join("data/crabscheduler.db.workspaces/ops.sqlite")
-        .is_file());
     let run_id = ops_run["runId"].as_str().unwrap();
     let path = format!("/workspaces/ops/runs/{run_id}");
     let detail = get(&app, &path).await;
@@ -1538,16 +1567,9 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
         StatusCode::NOT_FOUND,
     )
     .await;
-    let ops_logs = base
-        .join("data/crabscheduler.db.workspaces/ops.sqlite.run-logs")
-        .join(ops_id);
+    // Run logs of every workspace share the primary database's log directory.
+    let ops_logs = base.join("data/crabscheduler.db.run-logs").join(ops_id);
     assert_eq!(std::fs::read_dir(ops_logs).unwrap().count(), 1);
-    assert_eq!(
-        std::fs::read_dir(base.join("data/crabscheduler.db.run-logs"))
-            .unwrap()
-            .count(),
-        0
-    );
 }
 
 #[tokio::test]

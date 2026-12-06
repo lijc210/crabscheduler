@@ -15,6 +15,7 @@
           <th>空间名称</th>
           <th>脚本目录</th>
           <th>默认</th>
+          <th class="text-right">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -23,9 +24,20 @@
           <td><code>{{ workspace.name }}</code></td>
           <td><code>{{ workspace.scriptRoot }}</code></td>
           <td>{{ workspace.isDefault ? '是' : '否' }}</td>
+          <td class="text-right">
+            <v-btn
+              size="small"
+              variant="text"
+              color="primary"
+              prepend-icon="mdi-pencil-outline"
+              @click="openEdit(workspace)"
+            >
+              编辑
+            </v-btn>
+          </td>
         </tr>
         <tr v-if="!workspaces.length">
-          <td colspan="4" class="text-medium-emphasis">暂无工作空间</td>
+          <td colspan="5" class="text-medium-emphasis">暂无工作空间</td>
         </tr>
       </tbody>
     </v-table>
@@ -47,7 +59,7 @@
               <v-text-field
                 v-model="form.name"
                 label="空间名称"
-                hint="唯一；同时作为接口路径和授权中的空间标识，创建后不可修改"
+                hint="唯一；同时作为接口路径和授权中的空间标识，创建后仍可修改"
                 persistent-hint
                 variant="outlined"
                 :disabled="saving"
@@ -73,6 +85,65 @@
         </v-card-actions>
       </v-form>
     </v-card>
+
+    <v-dialog v-model="editing" max-width="560">
+      <v-card>
+        <v-card-title class="settings-card-title">
+          <v-avatar color="primary" variant="tonal" size="40"><v-icon icon="mdi-pencil-outline" /></v-avatar>
+          <div>
+            <div class="section-title">编辑工作空间</div>
+            <div class="text-caption text-medium-emphasis font-weight-regular">
+              修改后立即生效：该空间的调度与 Webhook 投递会按新配置重启
+            </div>
+          </div>
+        </v-card-title>
+        <v-card-text>
+          <v-text-field
+            v-model="editForm.name"
+            label="空间名称"
+            :rules="[nameRule]"
+            variant="outlined"
+            :disabled="editSaving"
+            autofocus
+          />
+          <v-text-field
+            v-model="editForm.scriptRoot"
+            label="脚本目录"
+            hint="服务器上的绝对路径；必须已存在且不与其他空间重叠"
+            persistent-hint
+            variant="outlined"
+            class="mt-4"
+            :disabled="editSaving"
+          />
+          <v-switch
+            :model-value="editTarget?.isDefault ?? false"
+            label="默认空间"
+            color="primary"
+            class="mt-2"
+            hide-details
+            readonly
+            disabled
+          />
+          <div class="text-caption text-medium-emphasis mt-1">
+            默认空间的数据存放在主数据库，切换默认需要迁移两个库的全部任务数据，
+            因此这里只读；如需调整请通过部署配置处理。
+          </div>
+        </v-card-text>
+        <v-card-actions class="px-4 pb-4">
+          <v-spacer />
+          <v-btn variant="text" :disabled="editSaving" @click="editing = false">取消</v-btn>
+          <v-btn
+            color="primary"
+            variant="flat"
+            :loading="editSaving"
+            :disabled="!editValid || !editDirty"
+            @click="saveEdit"
+          >
+            保存
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </div>
 </template>
 
@@ -92,14 +163,37 @@ const saving = ref(false)
 const error = ref('')
 const form = reactive<CreateWorkspaceRequest>({ name: '', scriptRoot: '' })
 
-const valid = computed(
-  () =>
-    form.name.trim().length > 0 &&
-    form.name.trim().length <= 64 &&
-    !form.name.trim().startsWith('.') &&
-    !/[\\/]|[\u0000-\u001f]/.test(form.name.trim()) &&
-    form.scriptRoot.trim().length > 0,
+const editing = ref(false)
+const editTarget = ref<WorkspaceInfo | null>(null)
+const editSaving = ref(false)
+const editForm = reactive({ name: '', scriptRoot: '' })
+
+function isValidName(value: string) {
+  const trimmed = value.trim()
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= 64 &&
+    !trimmed.startsWith('.') &&
+    !/[\\/]|[\u0000-\u001f]/.test(trimmed)
+  )
+}
+
+const nameRule = (value: string) =>
+  isValidName(value) || '不能为空、不能以 . 开头、不能包含 / \\ 或控制字符，最长 64 个字符'
+
+const valid = computed(() => isValidName(form.name) && form.scriptRoot.trim().length > 0)
+
+const editValid = computed(
+  () => isValidName(editForm.name) && editForm.scriptRoot.trim().length > 0,
 )
+
+const editDirty = computed(() => {
+  const target = editTarget.value
+  if (!target) return false
+  return (
+    editForm.name.trim() !== target.name || editForm.scriptRoot.trim() !== target.scriptRoot
+  )
+})
 
 async function load() {
   loading.value = true
@@ -132,6 +226,34 @@ async function submit() {
     emit('notify', err instanceof Error ? err.message : '创建工作空间失败', 'error')
   } finally {
     saving.value = false
+  }
+}
+
+function openEdit(workspace: WorkspaceInfo) {
+  editTarget.value = workspace
+  editForm.name = workspace.name
+  editForm.scriptRoot = workspace.scriptRoot
+  editing.value = true
+}
+
+async function saveEdit() {
+  const target = editTarget.value
+  if (!target || !editValid.value || !editDirty.value) return
+  editSaving.value = true
+  try {
+    await workspacesApi.update(target.name, {
+      name: editForm.name.trim(),
+      scriptRoot: editForm.scriptRoot.trim(),
+    })
+    editing.value = false
+    await load()
+    emit('notify', '工作空间已更新')
+    // 改名后当前空间标识也会变，让控制器重新解析一次。
+    window.dispatchEvent(new Event('cs-workspaces-changed'))
+  } catch (err) {
+    emit('notify', err instanceof Error ? err.message : '更新工作空间失败', 'error')
+  } finally {
+    editSaving.value = false
   }
 }
 

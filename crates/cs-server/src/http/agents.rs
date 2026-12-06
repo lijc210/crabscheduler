@@ -23,7 +23,7 @@ pub(super) async fn list(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
 ) -> Result<Json<Vec<AgentOverview>>, ApiError> {
-    let mut agents = state.primary_store.list_agents().await?;
+    let mut agents = state.store.list_agents().await?;
     let releases = state.store.workspace_agent_release_overviews().await?;
     let running = state.store.running_agent_counts().await?;
     let overrides = state.primary_store.agent_capacity_overrides().await?;

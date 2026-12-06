@@ -40,7 +40,7 @@ pub async fn summary(
         )
     };
     let mut summary = state.store.dashboard_summary(queued_after).await?;
-    let agents = state.primary_store.list_agents().await?;
+    let agents = state.store.list_agents().await?;
     summary.agents_total = agents.len() as i64;
     summary.agents_online = agents
         .iter()

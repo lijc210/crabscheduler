@@ -42,7 +42,9 @@ async fn application(store: &Store, root: &Path, data: &Path) -> AppState {
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
         .await
         .unwrap();
-    AppState::new(store.clone(), config, runtime_config).unwrap()
+    // Workspace data lives in the shared database now, so the handle must be
+    // scoped even when the loader is bypassed.
+    AppState::new(store.clone().with_workspace(1), config, runtime_config).unwrap()
 }
 
 async fn call(app: &Router, method: &str, path: &str, body: Value, status: StatusCode) -> Value {
