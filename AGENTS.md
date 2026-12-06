@@ -96,6 +96,10 @@ JSON 数组（`CS_AGENT_LABELS` 等）必须用单引号包住，否则 dotenvy 
 - 任务并发上限在 SQL 层校验，不在应用层先查再插。
 - 调度器重算下一次触发时以 `now` 为基准，避免补跑风暴。
 - 任何未匹配的 `/api/*` 路径必须返回 JSON 404，不能被 SPA fallback 吞掉。
+- `/assets/*` 不参与 SPA 回退：构建产物缺失时返回 404，不能回落 `index.html`。否则
+  浏览器拿到 `text/html` 的模块脚本，只报 "Failed to fetch dynamically imported module"，
+  真正原因（部署产物与 `index.html` 不同版本）被掩盖。`index.html` 发 `no-cache`，
+  `/assets/*` 发长缓存，避免发版后旧 HTML 指向已删除的 chunk。
 - 节点身份只由 `name` 决定，`hostname` 仅作展示；按 `hostname` 查重会让重建后的容器变成新节点。
 - 工作空间不自动创建：库里没有空间时服务端照常启动（控制台引导创建第一个），创建的第一个空间
   置 `is_default = 1` 并占用主库；没有默认空间时不注册未带前缀的兼容路由与 Agent 批量协议，

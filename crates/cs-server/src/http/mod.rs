@@ -19,6 +19,9 @@ pub mod workflows;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path, State};
+use axum::http::{header, HeaderValue};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{
     http::{Request, Uri},
@@ -29,7 +32,7 @@ use cs_core::api::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tower::ServiceExt;
+use tower::{ServiceBuilder, ServiceExt};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use utoipa_swagger_ui::SwaggerUi;
@@ -556,9 +559,26 @@ pub fn workspace_router(
     if index.is_file() {
         // Any unmatched path is handed to the SPA so client-side routes such as
         // `/jobs` load the Vue app instead of returning 404.
-        app = app.fallback_service(
-            ServeDir::new(&default.config.web_dir).fallback(ServeFile::new(index)),
-        );
+        //
+        // `/assets/*` is deliberately excluded from that fallback: when a build
+        // artifact is missing, serving `index.html` makes the browser receive
+        // HTML for a `<script type="module">` request, which fails strict MIME
+        // checking and surfaces as "Failed to fetch dynamically imported
+        // module". Returning a real 404 keeps the failure diagnosable.
+        app = app
+            .route_service(
+                "/assets/{*path}",
+                ServiceBuilder::new()
+                    .layer(middleware::from_fn(hashed_asset_cache))
+                    .service(ServeDir::new(&default.config.web_dir)),
+            )
+            .fallback_service(
+                ServiceBuilder::new()
+                    .layer(middleware::from_fn(spa_cache))
+                    .service(
+                        ServeDir::new(&default.config.web_dir).fallback(ServeFile::new(index)),
+                    ),
+            );
     } else {
         app = app.route("/", get(root_hint));
     }
@@ -585,6 +605,33 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 
 async fn api_not_found() -> ApiError {
     ApiError::not_found("API endpoint not found")
+}
+
+/// Vite writes content-hashed filenames under `/assets`, so a given URL never
+/// changes content and can be cached indefinitely.
+async fn hashed_asset_cache(request: Request<axum::body::Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    // Never let a transient miss stick: only successful responses are immutable.
+    if response.status().is_success() {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    response
+}
+
+/// `index.html` must be revalidated on every navigation. Without an explicit
+/// header the browser caches it heuristically and keeps requesting chunks from
+/// an older build that the server has already replaced.
+async fn spa_cache(request: Request<axum::body::Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if response.status().is_success() {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    response
 }
 
 async fn backup_policy(
