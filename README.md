@@ -59,33 +59,10 @@ flowchart LR
 ```bash
 cp .env.example .env
 # 填 CS_AGENT_TOKEN（openssl rand -hex 32）与 CS_ADMIN_PASSWORD；
-# 把 CS_UID / CS_GID 改成 `id -u` / `id -g` 的输出；按需调 CS_ENV / CS_COOKIE_SECURE
-mkdir -p data/crabscheduler-server scripts
 docker compose up -d --build
 ```
 
-停止用 `docker compose down`，跟踪日志用 `docker compose logs -f`。
-
-`CS_AGENT_TOKEN` 要填一个**随机**令牌（`openssl rand -hex 32`），服务端和 Agent 共用同一个值。
-`CS_ENV=production` 建议配 `CS_COOKIE_SECURE=true` 并把控制台放在 HTTPS 反向代理后面。
-允许在纯 HTTP 下用 `production` + `false` 启动，但启动日志与网页登录页会常驻警告：登录态会以明文传输；
-反之 `true` 却在明文 HTTP 下访问时，登录接口返回 `426 https_required`，服务端控制台与登录页同时说明原因
-（Cookie 会被浏览器丢弃，登录无法生效）。
-
-打开 <http://127.0.0.1:8080>。首次启动数据库里还没有任何工作空间，登录后控制台会引导你
-创建第一个空间：名称随意，脚本目录填 `/app/scripts`（对应宿主机的 `./scripts`，上面已经建好）。
-若本机 8080 已被占用：
-
-```bash
-CS_HOST_PORT=18080 docker compose up -d
-```
-
-镜像默认使用 `latest`。需要固定 Server / Agent 版本时，通过 `CS_SERVER_TAG` 和
-`CS_AGENT_TAG` 指定（也可写入项目根 `.env`）：
-
-```bash
-CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
-```
+打开 <http://127.0.0.1:8080>。
 
 ### Kubernetes（Helm）
 
@@ -178,31 +155,31 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 
 **Server**
 
-| 环境变量            | 默认值                       | 说明                                                       |
-| ------------------- | ---------------------------- | ---------------------------------------------------------- |
-| `CS_BIND`           | `127.0.0.1:8080`             | HTTP 监听地址                                              |
-| `CS_AGENT_TOKEN`    | —                            | 必填；与 Agent 的 `CS_AGENT_TOKEN` 相同的随机令牌           |
-| `CS_ADMIN_USERNAME` | —                            | 内置管理员用户名                                           |
-| `CS_ADMIN_PASSWORD` | —                            | 内置管理员密码，`CS_ENV=production` 时必填                 |
+| 环境变量            | 默认值                       | 说明                                                               |
+| ------------------- | ---------------------------- | ------------------------------------------------------------------ |
+| `CS_BIND`           | `127.0.0.1:8080`             | HTTP 监听地址                                                      |
+| `CS_AGENT_TOKEN`    | —                            | 必填；与 Agent 的 `CS_AGENT_TOKEN` 相同的随机令牌                  |
+| `CS_ADMIN_USERNAME` | —                            | 内置管理员用户名                                                   |
+| `CS_ADMIN_PASSWORD` | —                            | 内置管理员密码，`CS_ENV=production` 时必填                         |
 | `CS_COOKIE_SECURE`  | `false`                      | 置 `true` 时登录需 HTTPS；`false` 明文可登录但日志和登录页常驻警告 |
-| `CS_ENV`            | `production`                 | 运行环境，取 `production` 或 `dev`；`dev` 免登录           |
-| `CS_SERVER_LOG`     | `info`                       | 仅服务端；tracing 过滤规则，`RUST_LOG` 不生效              |
-| `CS_WEB_DIR`        | `web/dist`                   | 前端构建产物目录                                           |
-| `CS_DATA_DIR`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                           |
-| `CS_BACKUP_DIR`     | `CS_DATA_DIR` 下的 `backups` | YAML 配置备份目录；默认跟随 `CS_DATA_DIR`                  |
+| `CS_ENV`            | `production`                 | 运行环境，取 `production` 或 `dev`；`dev` 免登录                   |
+| `CS_SERVER_LOG`     | `info`                       | 仅服务端；tracing 过滤规则，`RUST_LOG` 不生效                      |
+| `CS_WEB_DIR`        | `web/dist`                   | 前端构建产物目录                                                   |
+| `CS_DATA_DIR`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                                   |
+| `CS_BACKUP_DIR`     | `CS_DATA_DIR` 下的 `backups` | YAML 配置备份目录；默认跟随 `CS_DATA_DIR`                          |
 
 **Agent**
 
-| 环境变量                                | 默认值                      | 说明                                                        |
-| --------------------------------------- | --------------------------- | ----------------------------------------------------------- |
-| `CS_SERVER_URL`                         | `http://127.0.0.1:8080`     | 控制平面地址                                                |
-| `CS_AGENT_TOKEN`                        | `dev-agent-token-change-me` | 务必改为与服务端相同的随机令牌                              |
-| `CS_DATA_DIR`                           | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此                        |
-| `CS_AGENT_NAME`                         | 主机名                      | 节点名称，也是节点身份（同名即同一节点）                    |
-| `CS_AGENT_CAPACITY`                     | `8`                         | 启动并发容量（1–256）                                       |
-| `CS_AGENT_LOG`                          | `info`                      | 仅 Agent；tracing 过滤规则，`RUST_LOG` 不生效               |
-| `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机      |
-| `CS_AGENT_LABELS`                       | `["env=dev","zone=local"]`  | 任务匹配标签，JSON 数组                                     |
+| 环境变量                                 | 默认值                      | 说明                                                   |
+| ---------------------------------------- | --------------------------- | ------------------------------------------------------ |
+| `CS_SERVER_URL`                          | `http://127.0.0.1:8080`     | 控制平面地址                                           |
+| `CS_AGENT_TOKEN`                         | `dev-agent-token-change-me` | 务必改为与服务端相同的随机令牌                         |
+| `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此                   |
+| `CS_AGENT_NAME`                          | 主机名                      | 节点名称，也是节点身份（同名即同一节点）               |
+| `CS_AGENT_CAPACITY`                      | `8`                         | 启动并发容量（1–256）                                  |
+| `CS_AGENT_LOG`                           | `info`                      | 仅 Agent；tracing 过滤规则，`RUST_LOG` 不生效          |
+| `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机 |
+| `CS_AGENT_LABELS`                        | `["env=dev","zone=local"]`  | 任务匹配标签，JSON 数组                                |
 
 请用 `openssl rand -hex 32` 分别生成管理员密码与 Agent 令牌。键名写错会被忽略而不是报错，以
 `.env.example` 为准；每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、

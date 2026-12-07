@@ -66,34 +66,10 @@ no config file is mounted:
 ```bash
 cp .env.example .env
 # fill CS_AGENT_TOKEN (openssl rand -hex 32) and CS_ADMIN_PASSWORD;
-# set CS_UID / CS_GID to `id -u` / `id -g`; adjust CS_ENV / CS_COOKIE_SECURE as needed
-mkdir -p data/crabscheduler-server scripts
 docker compose up -d --build
 ```
 
-Stop with `docker compose down`, follow logs with `docker compose logs -f`.
-
-`CS_AGENT_TOKEN` must be a **random** secret (`openssl rand -hex 32`) shared by the server and the
-agent. `CS_ENV=production` should pair with `CS_COOKIE_SECURE=true` and an HTTPS reverse proxy in
-front of the console. Plain-HTTP `production` + `false` is allowed, but the startup log and login page
-show a permanent warning that the session travels in the clear; the other way round (`true` over plain
-HTTP) returns `426 https_required` and writes the same explanation to the server console, because
-browsers drop the cookie and login cannot work.
-
-Open <http://127.0.0.1:8080>. A fresh database has no workspace, so the console asks for one:
-pick any name and use `/app/scripts` (the mounted `./scripts`) as the script directory.
-If port 8080 is taken:
-
-```bash
-CS_HOST_PORT=18080 docker compose up -d
-```
-
-Images use `latest` by default. Pin the server and agent versions with `CS_SERVER_TAG` and
-`CS_AGENT_TAG` (or put them in the project-root `.env`):
-
-```bash
-CS_SERVER_TAG=0.1.0 CS_AGENT_TAG=0.1.0 docker compose up -d
-```
+Open <http://127.0.0.1:8080>.
 
 ### Kubernetes (Helm)
 
