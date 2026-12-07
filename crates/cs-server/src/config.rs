@@ -211,7 +211,7 @@ impl EnvVars {
             web_dir: var("CS_WEB_DIR", dotenv).map(PathBuf::from),
             data_dir: var("CS_DATA_DIR", dotenv).map(PathBuf::from),
             backup_dir: var("CS_BACKUP_DIR", dotenv).map(PathBuf::from),
-            log: var("CS_LOG", dotenv),
+            log: var("CS_SERVER_LOG", dotenv),
             admin_username: var("CS_ADMIN_USERNAME", dotenv),
             admin_password: var("CS_ADMIN_PASSWORD", dotenv),
             cookie_secure: var("CS_COOKIE_SECURE", dotenv),
@@ -250,7 +250,7 @@ fn parse_dotenv(reader: impl Read) -> anyhow::Result<BTreeMap<String, String>> {
 }
 
 /// Read one variable, treating an empty value as unset: compose interpolations
-/// such as `${CS_LOG:-}` easily produce empty strings, and an empty `bind` would
+/// such as `${CS_SERVER_LOG:-}` easily produce empty strings, and an empty `bind` would
 /// be worse than falling back to the default.
 fn var(name: &str, dotenv: &BTreeMap<String, String>) -> Option<String> {
     std::env::var(name)
@@ -292,7 +292,7 @@ struct Args {
     #[arg(long)]
     backup_dir: Option<PathBuf>,
 
-    /// Tracing filter (`CS_LOG`).
+    /// Tracing filter (`CS_SERVER_LOG`).
     #[arg(long)]
     log: Option<String>,
 
@@ -460,7 +460,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::env::set_var("CS_BIND", "");
-        std::env::set_var("CS_LOG", "   ");
+        std::env::set_var("CS_SERVER_LOG", "   ");
         std::env::set_var("CS_AGENT_TOKEN", "t");
         std::env::set_var("CS_COOKIE_SECURE", "true");
         let config = Config::resolve(
@@ -469,7 +469,7 @@ mod tests {
         )
         .unwrap();
         std::env::remove_var("CS_BIND");
-        std::env::remove_var("CS_LOG");
+        std::env::remove_var("CS_SERVER_LOG");
         std::env::remove_var("CS_AGENT_TOKEN");
         std::env::remove_var("CS_COOKIE_SECURE");
         assert_eq!(config.bind, "127.0.0.1:8080");
@@ -484,7 +484,7 @@ mod tests {
         let file = parse_dotenv(std::io::Cursor::new(
             "CS_BIND=0.0.0.0:9300\n\
              CS_AGENT_TOKEN=file-token\n\
-             CS_LOG=debug\n\
+             CS_SERVER_LOG=debug\n\
              CS_COOKIE_SECURE=true\n",
         ))
         .unwrap();

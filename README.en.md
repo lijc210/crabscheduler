@@ -165,7 +165,7 @@ cd web && npm install && npm run dev
 
 `make run` / `make agent` set `CS_ENV=dev`, `CS_COOKIE_SECURE=false`, the same dev token
 `dev-local-token-0123456789abcdef`, and keep data in `data/crabscheduler-server` / `data/crabscheduler-agent`, so no
-config file is needed. Export a variable to override one, e.g. `CS_LOG=debug make run` or
+config file is needed. Export a variable to override one, e.g. `CS_SERVER_LOG=debug make run` or
 `CS_BIND=0.0.0.0:8080 make run`.
 
 Open <http://localhost:5173> (dev mode needs no login), create the first workspace in the guided
@@ -203,7 +203,7 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | `CS_ADMIN_PASSWORD` | —                             | Built-in admin password; required when `CS_ENV=production` |
 | `CS_COOKIE_SECURE`  | `false`                       | `true` requires HTTPS to log in; `false` warns in log and login page |
 | `CS_ENV`            | `production`                  | `production` or `dev`; `dev` disables console login        |
-| `CS_LOG`            | `info`                        | tracing filter; `RUST_LOG` has no effect                   |
+| `CS_SERVER_LOG`     | `info`                        | Server only; tracing filter, `RUST_LOG` has no effect       |
 | `CS_WEB_DIR`        | `web/dist`                    | Built frontend assets                                      |
 | `CS_DATA_DIR`       | `/data/crabscheduler-server`  | Data root: database, published files, backups              |
 | `CS_BACKUP_DIR`     | `backups` under `CS_DATA_DIR` | YAML configuration backup directory; follows `CS_DATA_DIR` |
@@ -217,7 +217,7 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | `CS_DATA_DIR`                            | `/data/crabscheduler-agent` | Agent data root; script release cache lives here                         |
 | `CS_AGENT_NAME`                          | hostname                    | Agent name, and its identity: the same name is the same node             |
 | `CS_AGENT_CAPACITY`                      | `8`                         | Startup concurrency capacity (1–256)                                     |
-| `CS_LOG`                                 | `info`                      | tracing filter; `RUST_LOG` has no effect                                 |
+| `CS_AGENT_LOG`                           | `info`                      | Agent only; tracing filter, `RUST_LOG` has no effect                     |
 | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | Hosts allowed to serve release sync over plain HTTP; `*` trusts any host |
 | `CS_AGENT_LABELS`                        | `["env=dev","zone=local"]`  | Task matching labels, JSON array                                         |
 
@@ -225,6 +225,18 @@ Generate independent secrets for the admin password and the agent token with
 `openssl rand -hex 32`. A misspelled key is silently ignored rather than rejected, so use
 `.env.example` as the reference; every key also has a matching flag (`--bind`, `--agent-token`,
 `--data-dir`, … — see `--help`).
+
+Request lines (method, path, status, latency) come from tower-http at `debug` level, so
+`CS_SERVER_LOG=info` hides them. To expose only requests while keeping the server's own `info` logs:
+
+```bash
+CS_SERVER_LOG=info,tower_http=debug make run
+```
+
+The server and the agent have separate log levels: `CS_SERVER_LOG` and `CS_AGENT_LOG`, both
+defaulting to `info`. Filtering reads only these keys (or each binary's `--log` flag; `RUST_LOG`
+has no effect). They are exempt from the defaults `make run` / `make agent` inject, so setting them
+in `.env` or as a command prefix both work.
 
 ## Features in detail
 

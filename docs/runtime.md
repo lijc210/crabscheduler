@@ -17,7 +17,7 @@ TOML 配置文件：Docker Compose、Helm、独立二进制和本机开发都用
 `.env.example`，每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、`--data-dir` 等，见 `--help`）。
 
 - `./crabscheduler-server` 与 `./crabscheduler-agent` 启动时默认读取**当前工作目录**的 `.env`，把它当作未导出变量的兜底。文件不存在时正常启动；文件语法错误会直接报错并指出 `.env`。已导出的环境变量优先于文件内容，Compose/Kubernetes 注入的值不会被 `.env` 覆盖；命令行参数仍然最高。
-- 环境变量以 `CS_*` 为前缀，映射关系直接看 `crates/*/src/config.rs` 里的 `EnvVars`。空值视为未设置，所以 compose 里 `${CS_LOG:-}` 这类插值不会把默认值冲掉。
+- 环境变量以 `CS_*` 为前缀，映射关系直接看 `crates/*/src/config.rs` 里的 `EnvVars`。空值视为未设置，所以 compose 里 `${CS_SERVER_LOG:-}` 这类插值不会把默认值冲掉。服务端与 Agent 的日志级别分别由 `CS_SERVER_LOG`、`CS_AGENT_LOG` 控制，互不影响。
 - 工作空间保存在数据库中，**不会自动创建**。全新安装（数据库里没有空间）可以正常启动，控制台会引导管理员创建第一个工作空间：先在服务器上准备好脚本目录并确认服务进程可读写，再在页面填写空间名称与该目录的绝对路径；创建的第一个空间自动成为默认空间（`defaultId`），空库期间 `/workspaces` 返回 `defaultId: null`，未带空间前缀的兼容接口返回 JSON 404。空间创建后不再读取任何空间环境变量，后续空间在「管理节点 → 工作空间」中创建。`--scripts-dir` 是可选的显式引导参数（例如自动化/测试）：仅在数据库还没有任何空间时生效，传了才按其中的 JSON 播种空间（单个空间时会先创建目录），已有数据后完全忽略。
 - 空安装上创建的第一个空间立即生效，无需重启服务端：控制台走 `/workspaces/{name}/...` 作用域路径；Agent 的批量协议（`/agent/contact` 等）与 legacy 单空间接口（`/agent/register`、`/agent/heartbeat`、`/agent/poll`、`/agent/runs/result`）都按请求从工作空间注册表解析当前默认空间，没有空间时返回 `409`。Agent 启动时若服务端还没有任何空间，会每 15 秒重试发现并打印一条 WARN，而不是退出。只有**未带前缀的旧业务路由**（`/api/v1/jobs` 等给老客户端用的兼容接口）在启动时按"有没有默认空间"决定是否注册，因此这类调用要等下一次重启服务端才可用。
 - 标签用 `CS_AGENT_LABELS`（或 `--labels`）传 JSON 数组，如 `["env=prod","zone=cn-north"]`。写进 `.env` 时要用单引号把整段 JSON 包住：`CS_AGENT_LABELS='["env=prod"]'`——不加引号时 dotenvy 会吃掉 JSON 里的双引号，值变成 `[env=prod]`，启动即报 `--labels must be a JSON array of strings`。`CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` 同理。Compose 用自己的解析器，会保留引号，所以这个坑只在直接运行二进制（含 `make agent`）时出现。
@@ -117,7 +117,7 @@ Agent 用单一节点身份进行批量上报，为各空间提交版本状态�
 | `succeeded` | 执行成功                                   | `succeeded`           |
 | `failed`    | 执行失败或超时                             | `failed` 或 `timeout` |
 
-取消不通知；多节点任务按每条执行记录分别通知。服务端异步向公网 HTTP(S) 地址发送 JSON POST，拒绝内网地址和重定向。请求体包含 `eventId`、`event`、`status`、`workspaceId`、`jobId`、`jobName`、`runId`、`agentId`、`trigger`、`exitCode`、`startedAt`、`finishedAt`，不包含日志或环境变量。接收端返回 2xx 即成功，其他情况最多重试两次（约 5 秒、30 秒后）；重试可能乱序或重复，可用 `eventId` 去重。服务重启不会丢失已入队的通知，移除 Webhook 后，尚未发送的通知将被跳过。投递结果不影响任务状态。
+取消不通知；多节点任务按每条执行记录分别通知。服务端异步向公网 HTTP(S) 地址发送 JSON POST，拒绝内网地址和重定向。请求体包含 `eventId`、`event`、`status`、`workspaceId`、`jobId`、`jobName`、`runId`、`agentId`、`trigger`、`exitCode`、`startedAt`、`finishedAt`，不包含日志或环境变量。`title` 是一行摘要，如「任务 error.sh 执行失败（退出码 1）」；`message` 是通知正文，**成功取标准输出的最后 50 行，失败取标准错误的最后 50 行**（该路为空时回退另一路，再回退失败原因，仍超过 4 KiB 时截尾）；`output`、`stderr`、`error` 保留脚本原文，不裁剪也不摘要，供只想取某一路的模板使用；`scriptPath` 是本次执行实际使用的脚本路径（取自执行记录，改绑定不影响历史通知；工作流事件与查不到的执行记录为空串），它在排队时就已确定，因此开始事件也有。`startedAt`、`finishedAt` 是执行记录里的开始/结束时间（UTC、RFC 3339）：开始事件只有前者，`finishedAt` 为 null。事件参数本身只有机器字段，没有正文——`title` 与 `message` 都是发送时现拼的，所以自定义模板写 `{"title":"{body.title}","body":"{body.message}"}` 就是一条完整通知。开始事件还没有执行结果，`message` 为空串、三路原文也为空。各路的长度上限由「设置 → 日志」里的行数与大小决定（默认每流 256 KiB），超出部分在采集阶段就已丢弃。接收端返回 2xx 即成功，其他情况最多重试两次（约 5 秒、30 秒后）；重试可能乱序或重复，可用 `eventId` 去重。服务重启不会丢失已入队的通知，移除 Webhook 后，尚未发送的通知将被跳过。投递结果不影响任务状态。
 
 ## 工作流
 

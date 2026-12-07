@@ -150,7 +150,7 @@ cd web && npm install && npm run dev
 
 `make run` / `make agent` 会带上 `CS_ENV=dev`、`CS_COOKIE_SECURE=false`、同一个开发令牌
 `dev-local-token-0123456789abcdef`，并把数据放在 `data/crabscheduler-server` / `data/crabscheduler-agent`，
-不需要任何配置文件；想换值就导出同名变量再执行，比如 `CS_LOG=debug make run`、`CS_BIND=0.0.0.0:8080 make run`。
+不需要任何配置文件；想换值就导出同名变量再执行，比如 `CS_SERVER_LOG=debug make run`、`CS_BIND=0.0.0.0:8080 make run`。
 
 打开 <http://localhost:5173>（dev 模式已免登录），先按页面引导创建工作空间，再创建一个间隔任务试试。
 生产模式下前端由服务端托管：
@@ -186,7 +186,7 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | `CS_ADMIN_PASSWORD` | —                            | 内置管理员密码，`CS_ENV=production` 时必填                 |
 | `CS_COOKIE_SECURE`  | `false`                      | 置 `true` 时登录需 HTTPS；`false` 明文可登录但日志和登录页常驻警告 |
 | `CS_ENV`            | `production`                 | 运行环境，取 `production` 或 `dev`；`dev` 免登录           |
-| `CS_LOG`            | `info`                       | tracing 过滤规则；`RUST_LOG` 不生效                        |
+| `CS_SERVER_LOG`     | `info`                       | 仅服务端；tracing 过滤规则，`RUST_LOG` 不生效              |
 | `CS_WEB_DIR`        | `web/dist`                   | 前端构建产物目录                                           |
 | `CS_DATA_DIR`       | `/data/crabscheduler-server` | 数据目录：数据库、发布文件、备份                           |
 | `CS_BACKUP_DIR`     | `CS_DATA_DIR` 下的 `backups` | YAML 配置备份目录；默认跟随 `CS_DATA_DIR`                  |
@@ -200,13 +200,24 @@ export CS_DATA_DIR=/var/lib/crabscheduler-server
 | `CS_DATA_DIR`                           | `/data/crabscheduler-agent` | Agent 数据目录，发布脚本缓存存放于此                        |
 | `CS_AGENT_NAME`                         | 主机名                      | 节点名称，也是节点身份（同名即同一节点）                    |
 | `CS_AGENT_CAPACITY`                     | `8`                         | 启动并发容量（1–256）                                       |
-| `CS_LOG`                                | `info`                      | tracing 过滤规则；`RUST_LOG` 不生效                         |
+| `CS_AGENT_LOG`                          | `info`                      | 仅 Agent；tracing 过滤规则，`RUST_LOG` 不生效               |
 | `CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS` | `["crabscheduler-server"]`  | 允许用明文 HTTP 同步脚本版本的主机名，`*` 表示任意主机      |
 | `CS_AGENT_LABELS`                       | `["env=dev","zone=local"]`  | 任务匹配标签，JSON 数组                                     |
 
 请用 `openssl rand -hex 32` 分别生成管理员密码与 Agent 令牌。键名写错会被忽略而不是报错，以
 `.env.example` 为准；每个键也可以改用同名命令行参数（`--bind`、`--agent-token`、
 `--data-dir` 等，见 `--help`）。
+
+请求日志（method、路径、状态、耗时）由 tower-http 产生，默认是 `debug` 级别，所以
+`CS_SERVER_LOG=info` 下看不到。排障时只放开请求日志、保留服务端自身的 info：
+
+```bash
+CS_SERVER_LOG=info,tower_http=debug make run
+```
+
+服务端与 Agent 的日志级别分开控制：`CS_SERVER_LOG` 和 `CS_AGENT_LOG`，默认都是 `info`。过滤
+只认这两个键（或各自的 `--log`），`RUST_LOG` 不生效。这两个键不受 `make run` / `make agent`
+的默认值约束，写进 `.env` 或作为命令前缀都能生效。
 
 ## 功能说明
 

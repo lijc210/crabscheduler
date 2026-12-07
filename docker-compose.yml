@@ -59,7 +59,7 @@ services:
     user: "${CS_UID:-1000}:${CS_GID:-1000}"
     environment:
       CS_BIND: ${CS_BIND:-0.0.0.0:8080}
-      CS_LOG: ${CS_LOG:-info}
+      CS_SERVER_LOG: ${CS_SERVER_LOG:-info}
       CS_ENV: ${CS_ENV:?set CS_ENV in .env (production or dev)}
       CS_COOKIE_SECURE: ${CS_COOKIE_SECURE:?set CS_COOKIE_SECURE in .env}
       CS_WEB_DIR: /app/web/dist
@@ -94,7 +94,7 @@ services:
       CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent}
       CS_AGENT_CAPACITY: ${CS_AGENT_CAPACITY:-8}
       CS_AGENT_LABELS: '${CS_AGENT_LABELS:-["env=dev","zone=local"]}'
-      CS_LOG: ${CS_LOG:-info}
+      CS_AGENT_LOG: ${CS_AGENT_LOG:-info}
       # HOME: /data/crabscheduler-agent/home
     volumes:
       - crabscheduler-agent-data:/data/crabscheduler-agent

@@ -164,7 +164,7 @@ impl EnvVars {
             labels: var("CS_AGENT_LABELS", dotenv),
             capacity: var("CS_AGENT_CAPACITY", dotenv),
             allow_plaintext_release_hosts: var("CS_AGENT_ALLOW_PLAINTEXT_RELEASE_HOSTS", dotenv),
-            log: var("CS_LOG", dotenv),
+            log: var("CS_AGENT_LOG", dotenv),
         }
     }
 }
@@ -199,7 +199,7 @@ fn parse_dotenv(reader: impl Read) -> anyhow::Result<BTreeMap<String, String>> {
 }
 
 /// Read one variable, treating an empty value as unset: compose interpolations
-/// such as `${CS_LOG:-}` easily produce empty strings, and an empty `server_url`
+/// such as `${CS_AGENT_LOG:-}` easily produce empty strings, and an empty `server_url`
 /// would be worse than falling back to the default.
 fn var(name: &str, dotenv: &BTreeMap<String, String>) -> Option<String> {
     std::env::var(name)
@@ -244,7 +244,7 @@ struct Args {
     #[arg(long = "allow-plaintext-release-hosts", value_name = "JSON")]
     allow_plaintext_release_hosts: Option<String>,
 
-    /// Tracing filter (`CS_LOG`).
+    /// Tracing filter (`CS_AGENT_LOG`).
     #[arg(long)]
     log: Option<String>,
 }
@@ -447,7 +447,7 @@ mod tests {
             "CS_SERVER_URL=http://dotenv.invalid:8080\n\
              CS_AGENT_TOKEN=file-token\n\
              CS_AGENT_CAPACITY=4\n\
-             CS_LOG=debug\n",
+             CS_AGENT_LOG=debug\n",
         ))
         .unwrap();
         let config = Config::resolve(
