@@ -2149,6 +2149,37 @@ impl Store {
         Ok(run)
     }
 
+    /// Point a seeded `job_runs` row at a log file, mirroring what `finish_run`
+    /// does, so tests can exercise the log readers without a real agent.
+    #[cfg(test)]
+    pub(crate) async fn seed_run_log(
+        &self,
+        run_id: Uuid,
+        output: Option<&str>,
+        error: Option<&str>,
+        stderr: Option<&str>,
+    ) -> CsResult<()> {
+        let job_id: String = sqlx::query_scalar("SELECT job_id FROM job_runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let log = EncodedLog::new(output, error, stderr)?;
+        let hash = log.as_ref().map(|log| log.hash.clone());
+        if let Some(log) = log {
+            self.run_logs
+                .write(parse_uuid(&job_id)?, run_id, log)
+                .await?;
+        }
+        sqlx::query("UPDATE job_runs SET log_hash = ? WHERE id = ?")
+            .bind(hash)
+            .bind(run_id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn list_runs(&self, filter: &RunFilter) -> CsResult<Page<JobRun>> {
         let ws = self.ws()?;
         let mut count_qb = QueryBuilder::<Sqlite>::new(format!(

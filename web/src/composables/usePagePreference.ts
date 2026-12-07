@@ -1,6 +1,6 @@
 import { shallowRef, watch } from 'vue'
 
-export type PreferencePage = 'dashboard' | 'runs' | 'workflow-runs' | 'agents'
+export type PreferencePage = 'dashboard' | 'runs' | 'workflow-runs' | 'webhook-runs' | 'agents'
 
 // Keep preferences across route changes even when browser storage is unavailable.
 const sessionValues = new Map<string, string>()

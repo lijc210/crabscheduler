@@ -262,8 +262,13 @@ in `.env` or as a command prefix both work.
   group and filters by group; groups can be renamed, reordered and deleted, with an option to move
   their jobs to ungrouped. Groups only organise the console and never affect scheduling.
 - **Webhook notifications**: job state changes can be delivered as webhooks (`started` / `succeeded` /
-  `failed`) with backoff retries; delivery failures never change job status. Settings offers a
-  "test send" button to verify a destination and its headers before saving.
+  `failed`) with backoff retries; delivery failures never change job status. The default body is the
+  built-in event JSON, and you can supply a custom body with its content type (JSON / form / plain
+  text). Headers and body both accept placeholders such as `{body.message}`, which makes
+  receivers such as Apprise workable. Settings offers a "test send" button to verify a destination,
+  its headers and its template before saving. Every send is recorded under "Runs → Callback log"
+  (administrators only) with the rendered request, receiver status code and response excerpt, so a
+  4xx/5xx can be diagnosed without reproducing it.
 - **Workflows and backups**: workflow steps declare prerequisites, forming a DAG with parallel
   branches; configuration management exports and restores jobs, workflows, settings and users as YAML.
 - **Execution logs**: agents truncate and report stdout/stderr, and the server stores them per workspace.

@@ -75,6 +75,13 @@ const router = createRouter({
           meta: { title: '工作流任务记录' },
         },
         {
+          path: 'webhook-runs',
+          name: 'webhook-runs',
+          component: () => import('@/views/WebhookDeliveriesView.vue'),
+          // 记录里带请求头与请求体，管理员之外不显示也不允许进入。
+          meta: { title: '回调记录', adminOnly: true },
+        },
+        {
           path: 'agents',
           name: 'agents',
           component: () => import('@/views/AgentsView.vue'),

@@ -13,6 +13,7 @@ pub(crate) mod script_releases;
 pub mod scripts;
 pub(crate) mod security;
 pub(crate) mod settings;
+pub(crate) mod webhook_deliveries;
 pub(crate) mod webhook_settings;
 pub mod workflows;
 
@@ -157,6 +158,15 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         .route("/runs/delete", post(runs::remove_many))
         .route("/runs/{id}", get(runs::get_one).delete(runs::remove))
         .route("/runs/{id}/logs", get(runs::logs))
+        // 回调记录带请求头与请求体（可能含接收端密钥），只对管理员开放。
+        .route(
+            "/webhook-deliveries",
+            get(webhook_deliveries::list).layer(middleware::from_fn(console::require_admin)),
+        )
+        .route(
+            "/webhook-deliveries/{id}",
+            get(webhook_deliveries::get_one).layer(middleware::from_fn(console::require_admin)),
+        )
         .route("/scripts", get(scripts::list).post(scripts::create))
         .route("/script-directories", post(scripts::create_directory))
         .route(

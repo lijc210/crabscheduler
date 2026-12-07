@@ -1,12 +1,17 @@
 <script setup lang="ts">
-// 执行记录的三类视图共享同一组顶部标签，顺序在此统一定义。
+// 执行记录的四类视图共享同一组顶部标签，顺序在此统一定义。
+// 回调记录含请求头与请求体（可能带接收端密钥），只对管理员展示。
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 
-const tabs = [
+import { isAdmin } from '@/api/auth'
+
+const tabs = computed(() => [
   { title: '定时任务记录', to: '/runs' },
   { title: '常驻任务记录', to: '/daemon-runs' },
   { title: '工作流任务记录', to: '/workflow-runs' },
-]
+  ...(isAdmin.value ? [{ title: '回调记录', to: '/webhook-runs' }] : []),
+])
 
 const route = useRoute()
 

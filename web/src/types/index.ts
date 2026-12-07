@@ -48,10 +48,50 @@ export interface WebhookOption {
   name: string
 }
 
+/** Encoding of a custom webhook body. Mirrors the server's BodyFormat. */
+export type WebhookBodyFormat = 'json' | 'form' | 'text'
+
 export interface Webhook extends WebhookOption {
   url: string
+  /** Header values may reference the same placeholders as the body. */
   headers: Record<string, string>
+  /** Body template; null keeps the built-in notification JSON. */
+  body: string | null
+  /** Encoding for `body`; null when no template is set. */
+  contentType: WebhookBodyFormat | null
   enabled: boolean
+}
+
+/** Result of one callback attempt. Mirrors the server's WebhookDeliveryOutcome. */
+export type WebhookDeliveryOutcome = 'succeeded' | 'failed' | 'exhausted' | 'skipped'
+
+/** List row of a recorded callback delivery. */
+export interface WebhookDelivery {
+  id: number
+  webhookId: string
+  /** Name and URL as they were when the request was sent. */
+  webhookName: string
+  url: string
+  event: string
+  runId?: string
+  outcome: WebhookDeliveryOutcome
+  statusCode?: number
+  error?: string
+  attempts: number
+  durationMs: number
+  createdAt: string
+}
+
+/** One delivery with the exact request that was sent. */
+export interface WebhookDeliveryDetail extends WebhookDelivery {
+  contentType: string
+  headers: Record<string, string>
+  /** Rendered body: placeholders are already substituted. */
+  body: string
+  /** Event payload the template was rendered from. */
+  payload: unknown
+  /** Receiver response excerpt, truncated by the server. */
+  response?: string
 }
 
 export interface Job {

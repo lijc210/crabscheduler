@@ -464,6 +464,91 @@ pub struct JobRun {
     pub lease_expires_at: Option<DateTime<Utc>>,
 }
 
+/// How one delivery attempt ended.
+///
+/// A failed attempt is not final: the outbox retries with backoff until the
+/// third try, which is recorded as `Exhausted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookDeliveryOutcome {
+    Succeeded,
+    Failed,
+    Exhausted,
+    /// The destination was deleted before this queued item was sent.
+    Skipped,
+}
+
+impl WebhookDeliveryOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Exhausted => "exhausted",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+impl fmt::Display for WebhookDeliveryOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WebhookDeliveryOutcome {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(match raw {
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "exhausted" => Self::Exhausted,
+            "skipped" => Self::Skipped,
+            other => return Err(format!("unknown delivery outcome `{other}`")),
+        })
+    }
+}
+
+/// List row for a recorded delivery; the request itself is in the detail.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookDeliverySummary {
+    pub id: i64,
+    pub webhook_id: Uuid,
+    /// Name and URL as they were when the request went out, so editing or
+    /// deleting the destination later does not rewrite history.
+    pub webhook_name: String,
+    pub url: String,
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub outcome: WebhookDeliveryOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub attempts: i64,
+    pub duration_ms: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One recorded attempt with the exact request that was sent.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookDeliveryDetail {
+    #[serde(flatten)]
+    pub summary: WebhookDeliverySummary,
+    pub content_type: String,
+    pub headers: BTreeMap<String, String>,
+    /// Rendered request body: placeholders are already substituted.
+    pub body: String,
+    /// Event payload the template was rendered from.
+    pub payload: serde_json::Value,
+    /// Receiver response excerpt, truncated to 1 KiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Workflow {

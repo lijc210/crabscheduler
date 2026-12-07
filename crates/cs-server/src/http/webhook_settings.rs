@@ -12,18 +12,29 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    webhooks::{self, Webhook},
+    webhooks::{self, BodyFormat, Webhook},
     workspaces::{WorkspaceRegistry, Workspaces},
     AppState,
 };
 
+/// Upper bound for a custom body template. Notifications are short; this keeps
+/// a runaway template from being stored and re-sent on every event.
+const MAX_WEBHOOK_BODY_BYTES: usize = 8 * 1024;
+
 #[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct WebhookInput {
     id: Option<Uuid>,
     name: String,
     url: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Request body template; omit or send `null` to keep the built-in JSON.
+    #[serde(default)]
+    body: Option<String>,
+    /// Encoding for [`WebhookInput::body`]; ignored when the body is empty.
+    #[serde(default)]
+    content_type: Option<BodyFormat>,
     #[serde(default = "crate::webhooks::default_enabled")]
     enabled: bool,
 }
@@ -41,17 +52,26 @@ pub(super) struct WebhookSettingsEntry {
     name: String,
     url: String,
     headers: BTreeMap<String, String>,
+    body: Option<String>,
+    content_type: Option<BodyFormat>,
     in_use: bool,
     enabled: bool,
 }
 
 impl WebhookSettingsEntry {
     fn new(hook: Webhook, in_use: bool) -> Self {
+        // A body always has an effective encoding; reporting it keeps the
+        // console from showing "no format" for records saved before templates.
+        let content_type = hook
+            .content_type
+            .or_else(|| hook.body.as_ref().map(|_| BodyFormat::Json));
         Self {
             id: hook.id,
             name: hook.name,
             url: hook.url,
             headers: hook.headers,
+            body: hook.body,
+            content_type,
             in_use,
             enabled: hook.enabled,
         }
@@ -215,6 +235,7 @@ pub(super) async fn save(
             ));
         }
         let headers = validate_headers(&entry.headers)?;
+        let body = normalize_body(entry.body, entry.content_type)?;
         if entry
             .id
             .is_some_and(|id| !existing.contains(&id) || !used.insert(id))
@@ -228,6 +249,8 @@ pub(super) async fn save(
             name,
             url,
             headers,
+            body,
+            content_type: entry.content_type,
             enabled: entry.enabled,
         });
     }
@@ -273,10 +296,15 @@ pub(super) async fn save(
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct WebhookTestRequest {
     url: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    content_type: Option<BodyFormat>,
 }
 
 #[utoipa::path(
@@ -300,10 +328,37 @@ pub(super) async fn test(
         ));
     }
     let headers = validate_headers(&request.headers)?;
-    webhooks::test_send(url, headers)
+    let body = normalize_body(request.body, request.content_type)?;
+    webhooks::test_send(url, headers, body, request.content_type)
         .await
         .map_err(|err| ApiError::bad_request(format!("测试发送失败：{err}")))?;
     Ok(Json(serde_json::json!({ "delivered": true })))
+}
+
+/// Trim a blank template down to `None` so "开关关掉" and "填了空字符串"
+/// behave the same, then enforce the limits the delivery path relies on.
+fn normalize_body(
+    body: Option<String>,
+    content_type: Option<BodyFormat>,
+) -> Result<Option<String>, ApiError> {
+    let body = body
+        .map(|body| body.trim().to_owned())
+        .filter(|body| !body.is_empty());
+    if body
+        .as_ref()
+        .is_some_and(|body| body.len() > MAX_WEBHOOK_BODY_BYTES)
+    {
+        return Err(ApiError::bad_request(format!(
+            "自定义请求体不能超过 {} KiB",
+            MAX_WEBHOOK_BODY_BYTES / 1024
+        )));
+    }
+    if body.is_none() && content_type.is_some_and(|format| format != BodyFormat::Json) {
+        return Err(ApiError::bad_request(
+            "填写自定义请求体后才能选择 JSON 之外的内容类型",
+        ));
+    }
+    Ok(body)
 }
 
 async fn webhook_usage(

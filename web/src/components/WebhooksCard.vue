@@ -23,13 +23,29 @@
               <v-text-field v-model="row.url" label="回调地址" placeholder="https://example.com/webhook"
                 type="url" autocomplete="off" maxlength="4096" :disabled="saving" required />
               <v-textarea v-model="row.headers" label="自定义请求头（JSON 对象）" :placeholder="headersPlaceholder"
-                hint='默认 {}。值须为字符串，例如 {"Authorization":"Bearer …","X-API-Key":"…"}。'
+                hint='默认 {}。值须为字符串，例如 {"Authorization":"Bearer …"}，可插入占位符。'
                 persistent-hint rows="3" :disabled="saving" />
+              <div>
+                <v-switch v-model="row.bodyEnabled" color="primary" density="compact" hide-details
+                  label="自定义请求体" :disabled="saving" />
+                <div class="text-caption text-medium-emphasis mb-2">
+                  关闭时发送内置的事件 JSON；开启后按下面的模板和内容类型发送。
+                </div>
+                <template v-if="row.bodyEnabled">
+                  <v-select v-model="row.contentType" :items="bodyFormatOptions" label="内容类型" density="compact"
+                    hide-details="auto" :disabled="saving" />
+                  <v-textarea v-model="row.body" label="请求体模板" :placeholder="bodyPlaceholder"
+                    :hint="bodyHint" persistent-hint rows="6" spellcheck="false" class="mt-3 webhook-body-input"
+                    :disabled="saving" />
+                </template>
+              </div>
             </div>
             <div class="d-flex flex-wrap align-center ga-1">
               <v-btn color="error" variant="text" :disabled="saving || row.inUse" @click="remove(index)">移除此 Webhook</v-btn>
               <v-switch v-model="row.enabled" color="primary" density="compact" hide-details
                 :label="row.enabled ? '通知已启用' : '通知已暂停'" class="ml-2" :disabled="saving" />
+              <v-btn variant="text" class="text-none" prepend-icon="mdi-help-circle-outline"
+                :disabled="saving" @click="placeholdersOpen = true">占位符说明</v-btn>
               <v-btn variant="text" prepend-icon="mdi-send-outline" :disabled="saving || !row.url.trim()"
                 :loading="testingKey === row.key" @click="testSend(row)">测试发送</v-btn>
             </div>
@@ -37,7 +53,7 @@
               正被任务、工作流或默认通知使用，先解除引用后才能移除。
             </div>
             <div class="text-caption text-medium-emphasis">
-              测试发送用当前填写的地址和请求头直接发一条 test 事件，不必先保存。暂停期间不发送任何通知，已排队的事件会在恢复后继续投递。
+              测试发送用当前填写的地址、请求头和请求体直接发一条 test 事件，不必先保存。暂停期间不发送任何通知，已排队的事件会在恢复后继续投递。
             </div>
           </div>
         </v-window-item>
@@ -56,6 +72,35 @@
         <v-btn type="submit" color="primary" variant="flat" :disabled="!dirty || saving" :loading="saving">保存回调配置</v-btn>
       </v-card-actions>
     </v-form>
+
+    <v-dialog v-model="placeholdersOpen" max-width="620" scrollable>
+      <v-card>
+        <v-card-title class="pt-5 px-6">占位符</v-card-title>
+        <v-card-text class="px-6">
+          <p class="text-body-2 mb-3">
+            写成 <code>{body.字段名}</code>，从事件 JSON 取值，支持点号嵌套（如 <code>{body.run.id}</code>）。
+            请求头和请求体都能用。
+          </p>
+          <ul class="text-caption text-medium-emphasis mb-4 pl-4">
+            <li>值按内容类型转义后插入：JSON 转义引号与换行，表单做 URL 编码，纯文本原样；请求头里的换行折成空格。</li>
+            <li>不带 <code>body.</code> 前缀的花括号、以及事件里没有的字段都按原文发送，接收端自己的
+              <code>{}</code> 语法不会被吃掉。</li>
+            <li>事件 JSON 以后新增字段，这里直接用即可，不必等页面更新。</li>
+          </ul>
+          <p class="text-body-2 font-weight-medium mb-2">示例</p>
+          <pre class="webhook-placeholder-example mb-4">{{ placeholderExample }}</pre>
+          <p class="text-body-2 font-weight-medium mb-2">事件字段</p>
+          <div v-for="field in placeholders" :key="field.key" class="d-flex align-start ga-2 mb-1">
+            <code class="text-caption flex-shrink-0">{{ field.key }}</code>
+            <span class="text-caption text-medium-emphasis flex-grow-1">{{ field.hint }}</span>
+          </div>
+        </v-card-text>
+        <v-card-actions class="px-6 pb-5">
+          <v-spacer />
+          <v-btn variant="text" @click="placeholdersOpen = false">关闭</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
 
     <v-dialog v-model="defaultsDialogOpen" max-width="560" :persistent="defaultsSaving">
       <v-card>
@@ -85,7 +130,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { webhooksApi, type WebhookInput, type WebhookSettingsEntry } from '@/api/webhooks'
 import { settingsApi } from '@/api/settings'
-import type { NotificationEvent, Webhook, WebhookDefaults } from '@/types'
+import type { NotificationEvent, Webhook, WebhookBodyFormat, WebhookDefaults } from '@/types'
 
 const emit = defineEmits<{ notify: [message: string, color?: 'success' | 'error'] }>()
 
@@ -95,6 +140,9 @@ interface WebhookDraft {
   name: string
   url: string
   headers: string
+  body: string
+  bodyEnabled: boolean
+  contentType: WebhookBodyFormat
   enabled: boolean
   inUse: boolean
 }
@@ -109,10 +157,42 @@ const loading = ref(false)
 const saving = ref(false)
 const defaultsSaving = ref(false)
 const defaultsDialogOpen = ref(false)
+const placeholdersOpen = ref(false)
 const testingKey = ref<number | null>(null)
 const error = ref('')
 let nextKey = 0
 const headersPlaceholder = '{\n  "Authorization": "Bearer …"\n}'
+const bodyPlaceholder = '{\n  "title": "{body.title}",\n  "body": "{body.message}"\n}'
+const bodyHint = '留空等价于关闭自定义请求体，可插入占位符。'
+const placeholderExample = '{\n  "title": "{body.title}",\n  "body": "{body.message}"\n}'
+const bodyFormatOptions: { title: string; value: WebhookBodyFormat }[] = [
+  { title: 'application/json', value: 'json' },
+  { title: 'application/x-www-form-urlencoded', value: 'form' },
+  { title: 'text/plain', value: 'text' },
+]
+const placeholders = [
+  { key: '{body.title}', hint: '通知标题，如「任务 error.sh 执行失败（退出码 1）」。' },
+  {
+    key: '{body.message}',
+    hint: '通知正文：执行成功取标准输出的最后 50 行，失败取标准错误的最后 50 行；开始事件为空。',
+  },
+  { key: '{body.output}', hint: '标准输出原文（不裁剪），开始事件为空。' },
+  { key: '{body.stderr}', hint: '标准错误原文（不裁剪），开始事件为空。' },
+  { key: '{body.error}', hint: '失败原因，成功时为空。' },
+  { key: '{body.scriptPath}', hint: '本次执行实际使用的脚本路径，工作流事件为空。' },
+  { key: '{body.event}', hint: 'started / succeeded / failed / test。' },
+  { key: '{body.status}', hint: '本次执行的终态，开始事件为 running。' },
+  { key: '{body.exitCode}', hint: '脚本退出码，开始事件为空。' },
+  { key: '{body.startedAt}', hint: '开始时间（RFC 3339，UTC）。' },
+  { key: '{body.finishedAt}', hint: '结束时间（RFC 3339，UTC），开始事件为 null。' },
+  { key: '{body.runId}', hint: '执行记录 ID，可用来回查控制台里的日志。' },
+  { key: '{body.jobName}', hint: '任务名称（工作流事件是 workflowName）。' },
+  { key: '{body.trigger}', hint: 'schedule（定时）或 manual（手动）。' },
+  { key: '{body.agentId}', hint: '执行该任务的节点 ID。' },
+  { key: '{body.workspaceId}', hint: '工作空间名称。' },
+  { key: '{body.eventId}', hint: 'runId:event，重试时不变，可用它去重。' },
+  { key: '{body.sentAt}', hint: '发送时间（RFC 3339），仅测试发送事件有。' },
+]
 const defaultEventOptions: { title: string; value: NotificationEvent }[] = [
   { title: '开始', value: 'started' },
   { title: '执行成功', value: 'succeeded' },
@@ -149,32 +229,42 @@ function parseHeaders(raw: string): Record<string, string> {
 
 const input = computed<WebhookInput[] | null>(() => {
   try {
-    return rows.value.map(({ id, name, url, headers, enabled }) => ({
+    return rows.value.map(({ id, name, url, headers, enabled, body, bodyEnabled, contentType }) => ({
       id,
       name,
       url,
       enabled,
       headers: parseHeaders(headers),
+      body: bodyEnabled ? body.trim() || null : null,
+      contentType: bodyEnabled ? contentType : null,
     }))
   } catch {
     return null
   }
 })
 const hooksDirty = computed(() => input.value === null || JSON.stringify(input.value) !== JSON.stringify(
-  (original.value ?? []).map(({ id, name, url, headers, enabled }) => ({ id, name, url, enabled, headers })),
+  (original.value ?? []).map(({ id, name, url, headers, enabled, body, contentType }) => ({
+    id, name, url, enabled, headers, body: body ?? null, contentType: contentType ?? null,
+  })),
 ))
 const dirty = computed(() => hooksDirty.value)
 
 function resetRows() {
   const activeRow = rows.value.find(row => row.key === activeTab.value)
-  rows.value = (original.value ?? []).map(hook => ({
-    ...hook,
-    key: rows.value.find(row => row.id === hook.id)?.key
-      ?? rows.value.find(row => !row.id && row.name === hook.name && row.url === hook.url)?.key
-      ?? nextKey++,
-    headers: JSON.stringify(hook.headers ?? {}, null, 2),
-    inUse: hook.inUse,
-  }))
+  rows.value = (original.value ?? []).map(hook => {
+    const body = hook.body ?? ''
+    return {
+      ...hook,
+      key: rows.value.find(row => row.id === hook.id)?.key
+        ?? rows.value.find(row => !row.id && row.name === hook.name && row.url === hook.url)?.key
+        ?? nextKey++,
+      headers: JSON.stringify(hook.headers ?? {}, null, 2),
+      body,
+      bodyEnabled: body.trim() !== '',
+      contentType: hook.contentType ?? 'json',
+      inUse: hook.inUse,
+    }
+  })
   activeTab.value = rows.value.find(row => row.id === activeRow?.id)?.key
     ?? rows.value.find(row => row.name === activeRow?.name && row.url === activeRow?.url)?.key
     ?? rows.value[0]?.key
@@ -202,7 +292,10 @@ function openDefaultsDialog() {
 
 function add() {
   const key = nextKey++
-  rows.value.push({ key, name: '', url: '', headers: '{}', enabled: true, inUse: false })
+  rows.value.push({
+    key, name: '', url: '', headers: '{}', body: '', bodyEnabled: false, contentType: 'json',
+    enabled: true, inUse: false,
+  })
   activeTab.value = key
 }
 
@@ -218,7 +311,8 @@ async function testSend(row: WebhookDraft) {
   testingKey.value = row.key
   try {
     const headers = parseHeaders(row.headers)
-    await webhooksApi.test(url, headers)
+    const body = row.bodyEnabled ? row.body.trim() || null : null
+    await webhooksApi.test(url, headers, body, row.bodyEnabled ? row.contentType : null)
     emit('notify', `测试通知已发送到 ${url}，请到接收方确认收到 test 事件。`)
   } catch (err) {
     emit('notify', `测试发送失败：${err instanceof Error ? err.message : String(err)}`, 'error')
@@ -300,4 +394,30 @@ onMounted(load)
   min-width: 0;
 }
 
+.webhook-placeholder-example {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: rgba(var(--v-border-color), 0.06);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.webhook-placeholder-example {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: rgba(var(--v-border-color), 0.06);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.webhook-body-input :deep(textarea) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
 </style>

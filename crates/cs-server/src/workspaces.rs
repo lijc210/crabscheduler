@@ -131,6 +131,7 @@ const WORKSPACE_TABLES: &[&str] = &[
     "workflow_runs",
     "workflow_run_steps",
     "webhook_outbox",
+    "webhook_deliveries",
     "workspace_agent_releases",
 ];
 
