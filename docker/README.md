@@ -10,7 +10,6 @@ Python 或容器运维能力的脚本任务。镜像不在 CI 中发布，需要
 | `agent-with-java/`   | `eclipse-temurin:${CS_JAVA_TAG}` | JDK 11（默认，可覆盖）             | 运行或编译 Java，含发布 JAR      |
 | `agent-with-docker/` | 官方 Agent 镜像直接叠加          | Docker CLI（默认 27）+ docker 组   | 容器运维脚本（重启、查询、日志） |
 
-
 ## 方式一：docker compose（推荐）
 
 变体已接入 `docker-compose.yml`，默认不启动，按 profile 启用。在仓库根目录的 `.env` 里配好
@@ -49,6 +48,3 @@ docker build -f docker/agent-with-docker/Dockerfile -t crabscheduler-agent-docke
 #   --build-arg CS_DOCKER_TAG=cli        # 跟随最新；默认 27-cli
 #   --build-arg CS_AGENT_TAG=<Agent 镜像版本，默认 latest>
 ```
-
-本地构建的 tag 统一用 `:local`，与 `docker-compose.yml` 里变体服务的 `image:` 一致；
-不要用 `latest`，那是 ghcr 发布镜像的 tag（`CS_AGENT_TAG` 控制的那个），避免混用。
