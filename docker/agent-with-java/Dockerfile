@@ -1,13 +1,17 @@
-# Agent 基础镜像版本由构建参数 CS_AGENT_TAG 指定，默认 latest，可用 --build-arg 固定版本。
-# BuildKit 不支持在 COPY --from 中展开变量，故用中间 stage 中转（官方建议写法）。
-# The agent base image tag comes from the CS_AGENT_TAG build arg.
-ARG CS_AGENT_TAG=latest
-FROM ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
-
+# Agent 基础镜像与 JDK 版本都由构建参数控制，可按需覆盖：
+#   --build-arg CS_AGENT_TAG=<Agent 镜像 tag>
+#   --build-arg CS_JAVA_TAG=<eclipse-temurin tag，如 25-jdk-noble>
 # JDK image supports running applications and compiling Java source files.
-FROM eclipse-temurin:11-jdk-noble
+ARG CS_AGENT_TAG=latest
+ARG CS_JAVA_TAG=11-jdk-noble
+FROM ghcr.io/lijic210/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
+
+FROM eclipse-temurin:${CS_JAVA_TAG}
 
 COPY --from=agent-base /usr/local/bin/crabscheduler-agent /usr/local/bin/crabscheduler-agent
+# tini 以 PID 1 回收任务脚本派生的孤儿进程；从 Agent 基础镜像一并拷来，
+# 运行时不再需要 --init。bookworm 的 glibc 低于这个基础镜像，向后兼容。
+COPY --from=agent-base /usr/bin/tini /usr/bin/tini
 
 RUN groupadd --gid 10001 crabscheduler \
     && useradd --uid 10001 --gid crabscheduler --create-home --home-dir /home/crabscheduler crabscheduler \
@@ -17,4 +21,4 @@ WORKDIR /app
 
 VOLUME ["/data/crabscheduler-agent"]
 USER crabscheduler
-ENTRYPOINT ["crabscheduler-agent"]
+ENTRYPOINT ["tini", "--", "crabscheduler-agent"]
