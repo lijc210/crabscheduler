@@ -39,9 +39,9 @@ docker compose --profile agent-python up -d --build   # 或 agent-java / agent-d
 在仓库根目录执行，用 `.` 作为构建上下文：
 
 ```bash
-docker build -f docker/agent-with-python/Dockerfile -t crabscheduler-agent-python:latest .
-docker build -f docker/agent-with-java/Dockerfile   -t crabscheduler-agent-java:latest   .
-docker build -f docker/agent-with-docker/Dockerfile -t crabscheduler-agent-docker:latest .
+docker build -f docker/agent-with-python/Dockerfile -t crabscheduler-agent-python:local .
+docker build -f docker/agent-with-java/Dockerfile   -t crabscheduler-agent-java:local   .
+docker build -f docker/agent-with-docker/Dockerfile -t crabscheduler-agent-docker:local .
 
 # 语言 / CLI 版本用构建参数覆盖，与 CS_AGENT_TAG 用法一致：
 #   --build-arg CS_PYTHON_TAG=3.13-slim-trixie
@@ -49,3 +49,6 @@ docker build -f docker/agent-with-docker/Dockerfile -t crabscheduler-agent-docke
 #   --build-arg CS_DOCKER_TAG=cli        # 跟随最新；默认 27-cli
 #   --build-arg CS_AGENT_TAG=<Agent 镜像版本，默认 latest>
 ```
+
+本地构建的 tag 统一用 `:local`，与 `docker-compose.yml` 里变体服务的 `image:` 一致；
+不要用 `latest`，那是 ghcr 发布镜像的 tag（`CS_AGENT_TAG` 控制的那个），避免混用。
