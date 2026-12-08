@@ -1,11 +1,10 @@
 # Agent 增强镜像变体 / Agent variants: agent-with-python / agent-with-java / agent-with-docker
 #
-# 这个文件**跟随主 compose 合并使用**（变体要能通过容器名访问 Server，必须与
-# docker-compose.yml 的服务在同一个 compose 项目 / 网络里），不要单独 up：
+# 由 docker-compose.yml 顶层 include 引入（需要 Docker Compose v2.20+），与主文件
+# 的服务在同一个项目 / 网络里，因此能通过容器名访问 Server；不要单独 up 本文件。
 #
 #   cp .env.example .env      # 填 CS_AGENT_TOKEN 等必填项；按需取消注释版本变量
-#   docker compose -f docker-compose.yml -f docker-compose.variants.yml \
-#     --profile agent-python up -d --build   # 或 agent-java / agent-docker
+#   docker compose --profile agent-python up -d --build   # 或 agent-java / agent-docker
 #
 # 版本由 CS_PYTHON_TAG / CS_JAVA_TAG / CS_DOCKER_TAG / CS_DOCKER_GID 控制（见 .env.example）；
 # 镜像说明见 docker/README.md。

@@ -50,10 +50,13 @@
 #   默认 latest，可用 CS_SERVER_TAG / CS_AGENT_TAG 固定版本（见 .env.example）。
 #
 # 增强镜像 / Agent variants:
-#   agent-python / agent-java / agent-docker 三个变体在 docker-compose.variants.yml，
-#   与本文件合并使用（服务才在同一网络里）：
-#     docker compose -f docker-compose.yml -f docker-compose.variants.yml \
-#       --profile agent-python up -d --build
+#   agent-python / agent-java / agent-docker 三个变体通过顶层 include 引入
+#   （需要 Docker Compose v2.20+），按 profile 启用：
+#     docker compose --profile agent-python up -d --build
+
+include:
+  - docker-compose.variants.yml
+
 services:
   crabscheduler-server:
     image: ghcr.io/lijc210/crabscheduler-server:${CS_SERVER_TAG:-latest}

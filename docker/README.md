@@ -12,13 +12,13 @@ Python 或容器运维能力的脚本任务。镜像不在 CI 中发布，需要
 
 ## 方式一：docker compose（推荐）
 
-变体在独立的 `docker-compose.variants.yml` 中，与主 compose 合并使用（服务才在同一网络里）。
-在仓库根目录的 `.env` 里配好版本（不配则用默认值），然后：
+变体在 `docker-compose.variants.yml` 中，由 `docker-compose.yml` 顶层 `include` 引入
+（需要 Docker Compose v2.20+），与主文件的服务在同一网络里。在仓库根目录的 `.env` 里
+配好版本（不配则用默认值），然后：
 
 ```bash
 cp .env.example .env               # 填 CS_AGENT_TOKEN 等必填项；按需取消注释版本变量
-docker compose -f docker-compose.yml -f docker-compose.variants.yml \
-  --profile agent-python up -d --build   # 或 agent-java / agent-docker
+docker compose --profile agent-python up -d --build   # 或 agent-java / agent-docker
 ```
 
 `.env` 里可用的版本变量（默认值见 `docker-compose.variants.yml`）：
