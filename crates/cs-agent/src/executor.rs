@@ -96,6 +96,18 @@ pub async fn execute(
     if let Some(execution) = &task.execution {
         command.envs(&execution.env);
     }
+    // A `docker` wrapper first on `PATH` tags the containers this run starts, so
+    // what it leaves running can be found afterwards. Set after the configured
+    // environment: an explicit `PATH` is kept, just behind the wrapper.
+    let shim = crate::containers::Shim::install(task.run_id);
+    if let Some(shim) = &shim {
+        let configured = task
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.env.get("PATH"))
+            .map(String::as_str);
+        command.env("PATH", shim.path(configured));
+    }
     command
         .env_remove("CS_AGENT_TOKEN")
         .env_remove("CS_ADMIN_USERNAME")
@@ -184,18 +196,34 @@ pub async fn execute(
     // so the console would report a success nobody can verify. The timeout path
     // already signalled the group; only a run that ended on its own can hide
     // leftovers. Kill them and fail the run.
+    //
+    // Containers are checked separately: dockerd owns them, so they are not in
+    // the run's process group. The wrapper's label says which ones this run
+    // started, and only this run's are touched.
     if ended_on_its_own {
-        if let Some(leftovers) = tree.kill_leftovers().await {
+        let mut leftovers = Vec::new();
+        if let Some(processes) = tree.kill_leftovers().await {
+            leftovers.push(format!(
+                "killed background processes left running after the task exited: {processes}"
+            ));
+        }
+        if let Some(shim) = &shim {
+            if let Some(containers) = shim.kill_leftovers().await {
+                leftovers.push(format!(
+                    "killed containers left running after the task exited: {containers}"
+                ));
+            }
+        }
+        if !leftovers.is_empty() {
+            let detail = leftovers.join("; ");
             tracing::warn!(
                 run = %task.run_id,
                 job = %task.job_name,
-                leftovers = %leftovers,
-                "run left background processes behind"
+                leftovers = %detail,
+                "run left background work behind"
             );
             status = RunStatus::Failed;
-            error = Some(format!(
-                "killed background processes left running after the task exited: {leftovers}"
-            ));
+            error = Some(detail);
         }
     }
 

@@ -241,7 +241,9 @@ in `.env` or as a command prefix both work.
   directly to the process, without a shell. Work that needs a flag before the script path (`docker run`,
   `java -jar`) belongs in the script itself, executed by Shell; `-d` is rejected on save and on publish.
 - **No background leftovers**: when processes are still running after a task exits, the agent kills them
-  and fails that run, reporting the leftover pids and command lines.
+  and fails that run, reporting the leftover pids and command lines. Containers are not in that process
+  group, so the agent also puts a `docker` wrapper first on the run's `PATH`: it labels every container
+  with the run id, and what the label finds still running afterwards is removed and fails the run too.
 - **Failure retries**: jobs and workflow steps can set a maximum attempt count, retry delay and fixed or
   exponential backoff. The server requeues failed or timed-out runs after the delay; canceled runs,
   disabled jobs and resident jobs are not retried.
