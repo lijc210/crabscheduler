@@ -10,6 +10,12 @@ Python 或容器运维能力的脚本任务。镜像不在 CI 中发布，需要
 | `agent-with-java/`   | `eclipse-temurin:${CS_JAVA_TAG}` | JDK 11（默认，可覆盖）             | 运行或编译 Java，含发布 JAR      |
 | `agent-with-docker/` | 官方 Agent 镜像直接叠加          | Docker CLI（默认 27）+ docker 组   | 容器运维脚本（重启、查询、日志） |
 
+所有镜像内置同一组网络排障工具：`curl` / `wget` / `ping` / `telnet` / `nc` / `dig` / `nslookup` /
+`ip` / `ss` / `ps`。官方 Agent 镜像在 runtime 阶段统一安装，Server 同样继承；`agent-with-java` /
+`agent-with-python` 各自安装同款包（基础镜像不继承官方镜像的层），`agent-with-docker` 直接继承。
+注意 `ping` 依赖 `CAP_NET_RAW`，Docker 默认授予该能力；收紧 capabilities 的环境里会报
+`Operation not permitted`，与镜像无关。
+
 ## 方式一：docker compose（推荐）
 
 变体在 `docker-compose.variants.yml` 中，由 `docker-compose.yml` 顶层 `include` 引入

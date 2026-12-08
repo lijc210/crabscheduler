@@ -4,7 +4,7 @@
 # BuildKit 不支持在 COPY --from 中展开变量，故用中间 stage 中转（官方建议写法）。
 ARG CS_AGENT_TAG=latest
 ARG CS_PYTHON_TAG=3.12-slim-trixie
-FROM ghcr.io/lijic210/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
+FROM ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG} AS agent-base
 
 FROM python:${CS_PYTHON_TAG}
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
@@ -12,6 +12,12 @@ COPY --from=agent-base /usr/local/bin/crabscheduler-agent /usr/local/bin/crabsch
 # tini 以 PID 1 回收任务脚本派生的孤儿进程；从 Agent 基础镜像一并拷来，
 # 运行时不再需要 --init。bookworm 的 glibc 低于这个基础镜像，向后兼容。
 COPY --from=agent-base /usr/bin/tini /usr/bin/tini
+
+# 与官方 Agent 镜像对齐的网络排障工具（官方镜像在 runtime 阶段内置同一组包）。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       curl wget iputils-ping telnet netcat-openbsd dnsutils iproute2 procps \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 10001 crabscheduler \
     && useradd --uid 10001 --gid crabscheduler --create-home --home-dir /home/crabscheduler crabscheduler \

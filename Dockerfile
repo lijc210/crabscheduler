@@ -12,8 +12,11 @@ COPY crates/ ./crates/
 RUN cargo build --locked --release -p cs-server -p cs-agent
 
 FROM debian:bookworm-slim AS runtime
+# 任务脚本里常需要网络排障命令，server 与 agent 统一内置（均为 --no-install-recommends 最小安装）：
+# curl/wget（HTTP）、ping、telnet、nc（端口探测）、dig/nslookup（DNS）、ip/ss（网络与端口）、ps（进程）。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
+       curl wget iputils-ping telnet netcat-openbsd dnsutils iproute2 procps \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 crabscheduler \
     && useradd --uid 10001 --gid 10001 --create-home crabscheduler
@@ -33,10 +36,8 @@ USER crabscheduler
 ENTRYPOINT ["tini", "--", "crabscheduler-agent"]
 
 FROM runtime AS server
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && install -d -o crabscheduler -g crabscheduler /data/crabscheduler-server /app/scripts
+# curl 已在 runtime 阶段装好（healthcheck 用）。
+RUN install -d -o crabscheduler -g crabscheduler /data/crabscheduler-server /app/scripts
 COPY --from=rust-build /src/target/release/crabscheduler-server /usr/local/bin/crabscheduler-server
 COPY --from=web-build /src/web/dist/ /app/web/dist/
 USER crabscheduler
