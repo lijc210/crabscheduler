@@ -7,7 +7,6 @@ use cs_core::api::{
 
 use crate::error::ApiError;
 use crate::script_filters::HideRules;
-use crate::script_guard;
 use crate::state::AppState;
 
 /// Apply the global hide rules before rendering the tree.
@@ -124,14 +123,13 @@ pub async fn get_one(
     security(("ConsoleSession" = [])),
     params(("name" = String, Path, description = "Script path relative to the scripts directory")),
     request_body = UpdateScriptRequest,
-    responses((status = 200, description = "Updated script", body = ScriptDetail), (status = 400, description = "The content backgrounds its work (`nohup`, `setsid`, `disown`, `&`, `docker run -d`)"))
+    responses((status = 200, description = "Updated script", body = ScriptDetail), (status = 400, description = "Invalid script path or content"))
 )]
 pub async fn update(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(request): Json<UpdateScriptRequest>,
 ) -> Result<Json<ScriptDetail>, ApiError> {
-    script_guard::check_content(&name, &request.content)?;
     let saved = state.scripts()?.write(&name, &request.content).await?;
     tracing::info!(script = %saved.name, size = saved.size, "script saved");
     Ok(Json(saved))

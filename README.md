@@ -216,7 +216,8 @@ CS_SERVER_LOG=info,tower_http=debug make run
   已入队运行锁定版本，回滚只需重新发布旧版本。
 - **任务运行时**：默认自带 Shell、Python、Node 三个运行时，可改可增，支持默认参数与环境变量，
   任务可覆盖；参数由 Agent 逐项传给进程，不经 Shell。容器化任务和 `java -jar` 这类需要
-  固定参数前置的用法写进脚本、用 Shell 运行（`docker run` 不要加 `-d`，会在保存/发布时被拦下）。
+  固定参数前置的用法写进脚本、用 Shell 运行（`docker run` 不要加 `-d`：容器比任务活得久，
+  执行结束后会被 Agent 清掉并把该次运行判失败）。
 - **后台进程不放过**：任务结束后仍有后台进程在跑时，Agent 会终止它们并把该次运行标记为失败，
   错误信息里给出残留进程的 PID 与命令行；`docker run -d` 起的容器不在任务进程组里，Agent 会在
   这一跑的 `PATH` 最前面放一个 `docker` wrapper，给容器打上本次运行的 label，结束后按 label

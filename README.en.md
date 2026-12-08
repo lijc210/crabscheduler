@@ -239,7 +239,8 @@ in `.env` or as a command prefix both work.
 - **Execution runtimes**: ships three runtimes (Shell, Python, Node) that can be edited or extended,
   each with default arguments and environment variables. Jobs can override both; agents pass arguments
   directly to the process, without a shell. Work that needs a flag before the script path (`docker run`,
-  `java -jar`) belongs in the script itself, executed by Shell; `-d` is rejected on save and on publish.
+  `java -jar`) belongs in the script itself, executed by Shell; avoid `-d` — the container outlives the
+  task, so the agent removes it afterwards and fails that run.
 - **No background leftovers**: when processes are still running after a task exits, the agent kills them
   and fails that run, reporting the leftover pids and command lines. Containers are not in that process
   group, so the agent also puts a `docker` wrapper first on the run's `PATH`: it labels every container

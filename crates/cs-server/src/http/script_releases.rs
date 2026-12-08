@@ -13,7 +13,6 @@ use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::error::ApiError;
-use crate::script_guard;
 use crate::script_releases;
 use crate::script_snapshots;
 use crate::state::AppState;
@@ -246,7 +245,7 @@ pub struct PublishRequest {
     tag = "Scripts",
     security(("ConsoleSession" = [])),
     request_body = PublishRequest,
-    responses((status = 201, description = "Published release", body = Publication), (status = 400, description = "A file in this version backgrounds its work (`nohup`, `setsid`, `disown`, `&`, `docker run -d`)"), (status = 404, description = "Version not found"))
+    responses((status = 201, description = "Published release", body = Publication), (status = 400, description = "The version cannot be published"), (status = 404, description = "Version not found"))
 )]
 pub async fn publish(
     State(state): State<AppState>,
@@ -286,13 +285,6 @@ pub async fn publish(
             .map_err(|err| ApiError::internal(err.to_string()))??
         }
     };
-    // Nothing is published before the whole version passes the guard: a script
-    // that predates it cannot be shipped either.
-    let blobs = state.config.script_release_dir();
-    let scanned = manifest.clone();
-    tokio::task::spawn_blocking(move || script_guard::check_release(&scanned.files, &blobs))
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))??;
     let publication = state.store.publish(&manifest).await?;
     state.queue_notify.notify_waiters();
     tracing::info!(commit = %publication.commit, "script version published");

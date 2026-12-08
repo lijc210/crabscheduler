@@ -1913,7 +1913,7 @@ async fn scripts_and_directories_can_be_deleted() {
 }
 
 #[tokio::test]
-async fn scripts_that_detach_a_container_cannot_be_saved() {
+async fn script_content_is_saved_verbatim() {
     use StatusCode as S;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1945,33 +1945,31 @@ async fn scripts_that_detach_a_container_cannot_be_saved() {
     )
     .await;
 
-    // The message names the file and the line, so the author can fix it.
-    let rejected = send(
+    // Content is not inspected: a detached container is caught after the run
+    // (by the container label), not by rejecting the save.
+    let content = "#!/bin/sh\ndocker run -d --name api api:latest\n";
+    send(
         &app,
         "PUT",
         "/scripts/deploy.sh",
-        json!({"content":"#!/bin/sh\ndocker run -d --name api api:latest\n"}),
-        &headers,
-        S::BAD_REQUEST,
-    )
-    .await;
-    let body = json_body(rejected).await;
-    let message = body["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("deploy.sh"), "{body}");
-    assert!(message.contains("第 2 行"), "{body}");
-
-    // Foreground containers and shell background jobs are left to the agent,
-    // which kills whatever a finished run leaves behind in its process group.
-    let saved = send(
-        &app,
-        "PUT",
-        "/scripts/deploy.sh",
-        json!({"content":"#!/bin/sh\nset -eu\ndocker run --rm api:latest echo hi\nnohup ./watch.sh &\n"}),
+        json!({"content": content}),
         &headers,
         S::OK,
     )
     .await;
-    assert_eq!(json_body(saved).await["name"], "deploy.sh");
+    let saved = json_body(
+        send(
+            &app,
+            "GET",
+            "/scripts/deploy.sh",
+            Value::Null,
+            &headers,
+            S::OK,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(saved["content"], content);
 }
 
 #[tokio::test]
