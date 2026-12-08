@@ -54,8 +54,11 @@ async fn main() -> anyhow::Result<()> {
     // started by `WorkspaceManager` when the router is built, so an edited
     // workspace can restart them against its new state.
     Scheduler::spawn_retention(states.clone(), console_state.clone());
+    let (app, registry) =
+        http::workspace_router(catalog, states, auth.clone(), console_state.clone());
+    // 定时备份从注册表取最新快照，运行时新建的工作空间也会被备份。
     let backups = cs_server::backups::BackupService::new(
-        states.clone(),
+        registry,
         console_state.clone(),
         config.backup_dir.clone(),
         auth.clone(),
@@ -70,12 +73,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    axum::serve(
-        listener,
-        http::workspace_router(catalog, states, auth, console_state),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
 
     tracing::info!("server stopped");
     Ok(())

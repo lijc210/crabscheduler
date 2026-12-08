@@ -1,20 +1,18 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">{{ isResidentView ? '常驻任务' : '定时任务' }}</h1>
+      <h1 class="page-title">{{ isResidentView ? $t('常驻任务') : $t('定时任务') }}</h1>
       <div class="page-subtitle">
         {{ isResidentView
-          ? '常驻任务由节点持续运行，异常退出自动退避重启；停用任务会停止进程'
-          : '定义调度规则与执行命令，任务由在线节点认领执行' }}
+          ? $t('常驻任务由节点持续运行，异常退出自动退避重启；停用任务会停止进程')
+          : $t('定义调度规则与执行命令，任务由在线节点认领执行') }}
       </div>
     </div>
     <div class="d-flex flex-wrap align-center ga-2">
       <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-folder-cog-outline"
-        @click="groupManagerOpen = true">
-        分组管理
-      </v-btn>
+        @click="groupManagerOpen = true">{{ $t('分组管理') }}</v-btn>
       <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate(isResidentView)">
-        {{ isResidentView ? '新建常驻任务' : '新建任务' }}
+        {{ isResidentView ? $t('新建常驻任务') : $t('新建任务') }}
       </v-btn>
     </div>
   </div>
@@ -34,35 +32,35 @@
 
   <v-card class="surface-card">
     <v-card-text class="d-flex flex-wrap align-center ga-3">
-      <v-text-field v-model="search" label="搜索任务" placeholder="名称、描述或命令"
+      <v-text-field v-model="search" :label="$t('搜索任务')" :placeholder="$t('名称、描述或命令')"
         prepend-inner-icon="mdi-magnify" clearable density="compact" variant="outlined" hide-details class="job-search-filter" />
-      <v-autocomplete v-model="filterAgent" :items="agentOptions" label="节点任务" clearable
-        placeholder="输入名称或主机名搜索" no-data-text="没有匹配的节点"
+      <v-autocomplete v-model="filterAgent" :items="agentOptions" :label="$t('节点任务')" clearable
+        :placeholder="$t('输入名称或主机名搜索')" :no-data-text="$t('没有匹配的节点')"
         density="compact" variant="outlined" hide-details class="job-list-filter" />
-      <v-select v-model="filterLabel" :items="labelOptions" label="标签任务" placeholder="全部标签" clearable
+      <v-select v-model="filterLabel" :items="labelOptions" :label="$t('标签任务')" :placeholder="$t('全部标签')" clearable
         density="compact" variant="outlined" hide-details class="job-list-filter" />
-      <v-select v-if="groups.length" v-model="filterGroup" :items="groupFilterOptions" label="分组" placeholder="全部分组" clearable
+      <v-select v-if="groups.length" v-model="filterGroup" :items="groupFilterOptions" :label="$t('分组')" :placeholder="$t('全部分组')" clearable
         density="compact" variant="outlined" hide-details class="job-list-filter" />
-      <v-switch v-if="groups.length" v-model="groupByGroup" color="primary" label="按分组显示" density="compact" hide-details
+      <v-switch v-if="groups.length" v-model="groupByGroup" color="primary" :label="$t('按分组显示')" density="compact" hide-details
         class="job-group-switch" />
       <v-btn v-if="showGroupHeaders" variant="text" size="small"
         :prepend-icon="allCollapsed ? 'mdi-unfold-more-horizontal' : 'mdi-unfold-less-horizontal'"
         @click="toggleAllGroups">
-        {{ allCollapsed ? '全部展开' : '全部收起' }}
+        {{ allCollapsed ? $t('全部展开') : $t('全部收起') }}
       </v-btn>
-      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">显示 {{ filteredJobs.length }} / {{ tabJobs.length }} 个任务</span>
-      <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">清除筛选</v-btn>
+      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">{{ $t('显示') }} {{ filteredJobs.length }} / {{ tabJobs.length }} 个任务</span>
+      <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">{{ $t('清除筛选') }}</v-btn>
     </v-card-text>
-    <ResponsiveTable label="任务列表">
+    <ResponsiveTable :label="$t('任务列表')">
       <thead>
         <tr>
-          <th class="text-left">任务</th>
-          <th class="text-left">描述</th>
-          <th class="text-left">调度</th>
-          <th class="text-left">启用</th>
-          <th class="text-left">下次运行</th>
-          <th class="text-left">并发 / 超时</th>
-          <th class="text-right">操作</th>
+          <th class="text-left">{{ $t('任务') }}</th>
+          <th class="text-left">{{ $t('描述') }}</th>
+          <th class="text-left">{{ $t('调度') }}</th>
+          <th class="text-left">{{ $t('启用') }}</th>
+          <th class="text-left">{{ $t('下次运行') }}</th>
+          <th class="text-left">{{ $t('并发 / 超时') }}</th>
+          <th class="text-right">{{ $t('操作') }}</th>
         </tr>
       </thead>
       <tbody v-for="section in displaySections" :key="section.key" role="rowgroup">
@@ -97,46 +95,46 @@
               </router-link>
             </div>
           </td>
-          <td role="cell" data-label="描述" class="job-desc-cell">
+          <td role="cell" :data-label="$t('描述')" class="job-desc-cell">
             <span v-if="job.description" :title="job.description">{{ job.description }}</span>
             <span v-else class="text-medium-emphasis">—</span>
           </td>
-          <td role="cell" data-label="调度">
+          <td role="cell" :data-label="$t('调度')">
             <div class="job-inline-meta">
               <v-chip size="small" variant="tonal" color="secondary" label>
-                {{ job.resident ? '常驻任务' : scheduleLabel(job.scheduleKind) }}
+                {{ job.resident ? $t('常驻任务') : scheduleLabel(job.scheduleKind) }}
               </v-chip>
               <span class="text-caption text-medium-emphasis mono">
-                {{ job.resident ? '异常退出自动重启' : job.scheduleExpr || '—' }}
+                {{ job.resident ? $t('异常退出自动重启') : job.scheduleExpr || '—' }}
               </span>
             </div>
           </td>
-          <td role="cell" data-label="启用">
+          <td role="cell" :data-label="$t('启用')">
             <v-switch
               :model-value="job.enabled"
               color="primary"
               density="compact"
               hide-details
-              :aria-label="`启用任务 ${job.name}`"
+              :aria-label="$t('启用任务') + ' ' + job.name"
               :disabled="!canWriteWorkspace || pendingId === job.id"
               @update:model-value="(value) => toggleEnabled(job, value === true)"
             />
           </td>
-          <td role="cell" data-label="下次运行" class="text-medium-emphasis">
+          <td role="cell" :data-label="$t('下次运行')" class="text-medium-emphasis">
             <div v-if="job.enabled" class="job-inline-meta">
               <span>{{ formatDateTime(job.nextRunAt) }}</span>
               <span class="text-caption">· {{ formatRelative(job.nextRunAt) }}</span>
             </div>
             <v-tooltip v-else-if="job.disableReason === 'consecutive_failures'" location="top" max-width="280"
-              text="连续失败达到上限后由系统自动停用，避免定时任务空转；排查原因后重新启用即可恢复调度">
+              :text="$t('连续失败达到上限后由系统自动停用，避免定时任务空转；排查原因后重新启用即可恢复调度')">
               <template #activator="{ props: tipProps }">
                 <v-chip v-bind="tipProps" size="small" color="warning" variant="tonal" label
-                  prepend-icon="mdi-shield-alert-outline">连续失败停用</v-chip>
+                  prepend-icon="mdi-shield-alert-outline">{{ $t('连续失败停用') }}</v-chip>
               </template>
             </v-tooltip>
-            <span v-else>已暂停</span>
+            <span v-else>{{ $t('已暂停') }}</span>
           </td>
-          <td role="cell" data-label="并发 / 超时" class="text-medium-emphasis job-num-cell">
+          <td role="cell" :data-label="$t('并发 / 超时')" class="text-medium-emphasis job-num-cell">
             {{ job.maxConcurrency }} / {{ job.resident ? '不限时' : `${job.timeoutSecs}s` }}
           </td>
           <td role="cell" class="text-right job-actions-cell">
@@ -153,39 +151,39 @@
               <v-list density="compact">
                 <v-list-item
                   prepend-icon="mdi-calendar-clock-outline"
-                  title="查看任务计划"
+                  :title="$t('查看任务计划')"
                   @click="previewTarget = job"
                 />
                 <v-list-item
                   v-if="canWriteWorkspace"
                   prepend-icon="mdi-play-circle-outline"
-                  title="立即运行"
+                  :title="$t('立即运行')"
                   :disabled="pendingId === job.id"
                   @click="trigger(job)"
                 />
                 <v-list-item
                   v-if="canWriteWorkspace"
                   prepend-icon="mdi-pencil-outline"
-                  title="编辑"
+                  :title="$t('编辑')"
                   @click="openEdit(job)"
                 />
                 <v-list-item
                   v-if="canWriteWorkspace"
                   prepend-icon="mdi-content-copy"
-                  title="克隆"
+                  :title="$t('克隆')"
                   :disabled="pendingId === job.id"
                   @click="cloneJob(job)"
                 />
                 <v-list-item
                   v-if="canWriteWorkspace"
                   prepend-icon="mdi-folder-move-outline"
-                  title="移动到分组"
+                  :title="$t('移动到分组')"
                   @click="openMoveGroup(job)"
                 />
                 <v-list-item
                   v-if="canWriteWorkspace"
                   prepend-icon="mdi-delete-outline"
-                  title="删除"
+                  :title="$t('删除')"
                   base-color="error"
                   @click="deleteTarget = job"
                 />
@@ -225,24 +223,22 @@
 
   <v-dialog v-model="previewOpen" max-width="520" aria-labelledby="schedule-preview-title">
     <v-card>
-      <v-card-title id="schedule-preview-title" class="pt-5 px-6">执行时间预览</v-card-title>
+      <v-card-title id="schedule-preview-title" class="pt-5 px-6">{{ $t('执行时间预览') }}</v-card-title>
       <v-card-text class="px-6">
         <div class="font-weight-medium">{{ previewTarget?.name }}</div>
         <div v-if="previewTarget" class="text-caption text-medium-emphasis mb-4">
           {{ scheduleText(previewTarget) }}
         </div>
-        <v-progress-linear v-if="previewLoading" indeterminate aria-label="正在加载执行时间" />
+        <v-progress-linear v-if="previewLoading" indeterminate :aria-label="$t('正在加载执行时间')" />
         <v-alert v-else-if="previewError" variant="tonal" type="error" density="compact">
           {{ previewError }}
         </v-alert>
         <template v-else-if="preview">
-          <p v-if="!preview.enabled">任务已暂停，不会自动触发。</p>
-          <p v-else-if="previewTarget?.scheduleKind === 'manual'">此任务仅手动触发，没有计划时间。</p>
-          <p v-else-if="!preview.runTimes.length">没有未来的计划触发时间。</p>
+          <p v-if="!preview.enabled">{{ $t('任务已暂停，不会自动触发。') }}</p>
+          <p v-else-if="previewTarget?.scheduleKind === 'manual'">{{ $t('此任务仅手动触发，没有计划时间。') }}</p>
+          <p v-else-if="!preview.runTimes.length">{{ $t('没有未来的计划触发时间。') }}</p>
           <template v-else>
-            <p class="text-caption text-medium-emphasis mb-2">
-              以下为预计触发时间（浏览器本地时间），实际执行受节点与并发限制影响。
-            </p>
+            <p class="text-caption text-medium-emphasis mb-2">{{ $t('以下为预计触发时间（浏览器本地时间），实际执行受节点与并发限制影响。') }}</p>
             <ol class="pl-6">
               <li v-for="time in preview.runTimes" :key="time" class="py-1">
                 <time :datetime="time" class="mono">{{ formatDateTime(time) }}</time>
@@ -253,31 +249,27 @@
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" @click="previewOpen = false">关闭</v-btn>
+        <v-btn variant="text" @click="previewOpen = false">{{ $t('关闭') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 
   <v-dialog v-model="deleteOpen" max-width="480">
     <v-card>
-      <v-card-title class="pt-5 px-6">删除任务</v-card-title>
-      <v-card-text class="px-6">
-        确认删除
-        <strong>{{ deleteTarget?.name }}</strong>
-        ？删除后不再调度，任务会从列表和统计中消失，但执行记录会保留，仍可查看。
-        <v-checkbox
+      <v-card-title class="pt-5 px-6">{{ $t('删除任务') }}</v-card-title>
+      <v-card-text class="px-6">{{ $t('确认删除') }}<strong>{{ deleteTarget?.name }}</strong>{{ $t('？删除后不再调度，任务会从列表和统计中消失，但执行记录会保留，仍可查看。') }}<v-checkbox
           v-model="purgeOnDelete"
           class="mt-4"
           density="compact"
           hide-details
           :disabled="deleting"
           color="error"
-          label="同时删除全部执行记录与日志（不可恢复）"
+          :label="$t('同时删除全部执行记录与日志（不可恢复）')"
         />
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="deleting" @click="deleteTarget = null">取消</v-btn>
+        <v-btn variant="text" :disabled="deleting" @click="deleteTarget = null">{{ $t('取消') }}</v-btn>
         <v-btn color="error" :loading="deleting" @click="confirmDelete">
           {{ purgeOnDelete ? '彻底删除' : '删除' }}
         </v-btn>
@@ -287,24 +279,20 @@
 
   <v-dialog v-model="moveGroupOpen" max-width="440">
     <v-card>
-      <v-card-title class="pt-5 px-6">移动到分组</v-card-title>
-      <v-card-text class="px-6">
-        选择 <strong>{{ moveGroupTarget?.name }}</strong> 的目标分组：
-        <v-select
+      <v-card-title class="pt-5 px-6">{{ $t('移动到分组') }}</v-card-title>
+      <v-card-text class="px-6">{{ $t('选择') }}<strong>{{ moveGroupTarget?.name }}</strong>{{ $t('的目标分组：') }}<v-select
           v-model="moveGroupId"
           class="mt-3"
           :items="moveGroupOptions"
-          label="目标分组"
+          :label="$t('目标分组')"
           hide-details="auto"
         />
-        <div class="text-caption text-medium-emphasis mt-3">
-          选择「未分组」可将任务移出当前分组；需要新建分组请到任务编辑或分组管理中操作。
-        </div>
+        <div class="text-caption text-medium-emphasis mt-3">{{ $t('选择「未分组」可将任务移出当前分组；需要新建分组请到任务编辑或分组管理中操作。') }}</div>
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="movingGroup" @click="moveGroupOpen = false">取消</v-btn>
-        <v-btn color="primary" :loading="movingGroup" @click="confirmMoveGroup">移动</v-btn>
+        <v-btn variant="text" :disabled="movingGroup" @click="moveGroupOpen = false">{{ $t('取消') }}</v-btn>
+        <v-btn color="primary" :loading="movingGroup" @click="confirmMoveGroup">{{ $t('移动') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -331,7 +319,9 @@ import JobNavTabs from '@/components/JobNavTabs.vue'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import type { AgentOverview, JobGroupView, JobSchedulePreview, JobView } from '@/types'
 import { formatDateTime, formatRelative, scheduleLabel, scheduleText, scriptLabel } from '@/utils/format'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 
@@ -350,12 +340,12 @@ const groupByGroup = ref(true)
 const collapsedGroups = ref(new Set<string>())
 const groupManagerOpen = ref(false)
 const groupFilterOptions = computed(() => [
-  { title: '未分组', value: 'none' },
+  { title: t('未分组'), value: 'none' },
   ...groups.value.map((group) => ({ title: group.name, value: group.id })),
 ])
 const agents = ref<AgentOverview[]>([])
 const agentOptions = computed(() => [
-  { title: '全部节点', value: '' },
+  { title: t('全部节点'), value: '' },
   ...agents.value.map((agent) => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id })),
 ])
 const labelOptions = computed(() => {
@@ -367,7 +357,7 @@ const labelOptions = computed(() => {
     }
   }
   return [
-    { title: '无标签', value: 'none' },
+    { title: t('无标签'), value: 'none' },
     ...Array.from(labels.values()).sort((left, right) => left.title.localeCompare(right.title, 'zh-CN')),
   ]
 })
@@ -408,7 +398,7 @@ const groupSections = computed<JobSection[]>(() => {
     jobs: [],
   }))
   const byId = new Map(sections.map((section) => [section.key, section]))
-  const ungrouped: JobSection = { key: 'none', name: '未分组', count: 0, jobs: [] }
+  const ungrouped: JobSection = { key: 'none', name: t('未分组'), count: 0, jobs: [] }
   for (const job of filteredJobs.value) {
     const target = (job.groupId && byId.get(job.groupId)) || ungrouped
     target.jobs.push(job)
@@ -434,7 +424,7 @@ const displaySections = computed<JobSection[]>(() => {
   ))
 })
 
-/// Without any named group the single "未分组" heading is only noise.
+/// Without any named group the single Ungrouped heading is only noise.
 const showGroupHeaders = computed(() => (
   groupByGroup.value
   && (groupSections.value.length > 1 || groupSections.value[0]?.key !== 'none')
@@ -516,7 +506,7 @@ const moveGroupId = ref<string>('none')
 const movingGroup = ref(false)
 const moveGroupOpen = ref(false)
 const moveGroupOptions = computed(() => [
-  { title: '未分组', value: 'none' },
+  { title: t('未分组'), value: 'none' },
   ...groups.value.map((group) => ({ title: group.name, value: group.id })),
 ])
 
@@ -617,7 +607,7 @@ async function handleSaved(job: JobView) {
   const switched = job.resident !== isResidentView.value
   if (switched) await router.replace(job.resident ? '/daemons' : '/jobs')
   await load()
-  notify(switched ? `任务已保存，已切换到${job.resident ? '常驻任务' : '定时任务'}` : '任务已保存')
+  notify(switched ? `任务已保存，已切换到${job.resident ? t('常驻任务') : t('定时任务')}` : t('任务已保存'))
 }
 
 async function trigger(job: JobView) {
@@ -650,7 +640,7 @@ async function toggleEnabled(job: JobView, enabled: boolean) {
     const updated = await jobsApi.update(job.id, { enabled })
     const index = jobs.value.findIndex((item) => item.id === job.id)
     if (index >= 0) jobs.value[index] = updated
-    notify(enabled ? '任务已启用' : '任务已暂停')
+    notify(enabled ? t('任务已启用') : t('任务已暂停'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   }
@@ -665,7 +655,7 @@ async function confirmDelete() {
     deleteTarget.value = null
     purgeOnDelete.value = false
     await load()
-    notify(purge ? '任务及执行记录已删除' : '任务已删除，执行记录已保留')
+    notify(purge ? t('任务及执行记录已删除') : t('任务已删除，执行记录已保留'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {

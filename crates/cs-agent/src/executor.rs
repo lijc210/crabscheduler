@@ -457,20 +457,21 @@ fn describe_processes(pids: &[i32]) -> String {
 fn leftover_error(containers: Option<&str>, processes: Option<&str>) -> String {
     let mut found = Vec::new();
     if let Some(containers) = containers {
-        found.push(format!("容器 {containers}"));
+        found.push(format!("container {containers}"));
     }
     if let Some(processes) = processes {
-        found.push(format!("后台进程 {processes}"));
+        found.push(format!("background process {processes}"));
     }
     format!(
-        "任务结束后仍有后台工作没有停止，已全部终止：{}。\
-         原因：任务进程退出时它们还在跑——容器由 dockerd 托管，不在任务的进程组里；\
-         nohup / & / setsid 起的进程也脱离了前台。这次运行的日志与退出码都不代表它们的结果，\
-         报成功等于没人知道它们是否成功。\
-         解决：容器去掉 -d / --detach，用前台方式运行（通常再加 --rm）；\
-         shell 命令不要用 nohup / & / setsid，前台等待它结束；\
-         需要长期驻留的容器或进程改用常驻任务。",
-        found.join("；")
+        "The job finished but background work was still running; all of it was terminated: {}. \
+         Reason: it was still running when the job process exited — containers are managed by \
+         dockerd and are not in the job's process group; processes started with nohup / & / \
+         setsid also detached from the foreground. This run's log and exit code do not represent \
+         their results, so reporting success would hide whether they succeeded. \
+         Fix: run containers in the foreground without -d / --detach (usually adding --rm); \
+         do not use nohup / & / setsid in shell commands — wait in the foreground; \
+         use a resident job for long-lived containers or processes.",
+        found.join("; ")
     )
 }
 
@@ -763,7 +764,8 @@ impl StreamCapture {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str(&format!("… [省略 {omitted} 行]\n"));
+            let line_word = if omitted == 1 { "line" } else { "lines" };
+            text.push_str(&format!("… [{omitted} {line_word} omitted]\n"));
         }
         if !tail.is_empty() && !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -773,13 +775,13 @@ impl StreamCapture {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str("… [达到字节上限，部分内容已截断]");
+            text.push_str("… [byte limit reached, content truncated]");
         }
         if wire_truncated {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str("… [达到回传大小上限，部分内容已截断]");
+            text.push_str("… [transfer size limit reached, content truncated]");
         }
         text
     }
@@ -845,26 +847,26 @@ mod tests {
     fn leftover_message_carries_the_reason_and_the_fix() {
         let containers = leftover_error(Some("80bea2121360 (api)"), None);
         assert!(
-            containers.contains("容器 80bea2121360 (api)"),
+            containers.contains("container 80bea2121360 (api)"),
             "{containers}"
         );
         assert!(containers.contains("dockerd"), "{containers}");
         assert!(containers.contains("--detach"), "{containers}");
-        assert!(containers.contains("原因：") && containers.contains("解决："));
-        assert!(!containers.contains("后台进程"), "{containers}");
+        assert!(containers.contains("Reason:") && containers.contains("Fix:"));
+        assert!(!containers.contains("background process"), "{containers}");
 
         let processes = leftover_error(None, Some("pid 1234 (sleep 30)"));
         assert!(
-            processes.contains("后台进程 pid 1234 (sleep 30)"),
+            processes.contains("background process pid 1234 (sleep 30)"),
             "{processes}"
         );
         assert!(processes.contains("nohup"), "{processes}");
-        assert!(processes.contains("原因：") && processes.contains("解决："));
+        assert!(processes.contains("Reason:") && processes.contains("Fix:"));
 
         // Both kinds are reported in one sentence, in a stable order.
         let both = leftover_error(Some("80bea2121360 (api)"), Some("pid 1234 (sleep 30)"));
         assert!(
-            both.contains("容器 80bea2121360 (api)；后台进程 pid 1234 (sleep 30)"),
+            both.contains("container 80bea2121360 (api); background process pid 1234 (sleep 30)"),
             "{both}"
         );
     }
@@ -1000,10 +1002,10 @@ mod tests {
         let error = result.error.unwrap_or_default();
         // The message has to explain itself: what was killed, why it fails the
         // run, and how to write the script instead.
-        assert!(error.contains("后台进程"), "{error}");
+        assert!(error.contains("background process"), "{error}");
         assert!(error.contains("sleep 30"), "{error}");
         assert!(
-            error.contains("原因：") && error.contains("解决："),
+            error.contains("Reason:") && error.contains("Fix:"),
             "{error}"
         );
 
@@ -1149,7 +1151,7 @@ mod tests {
         assert_eq!(capture(policy, 1024, &[b"A\nB\nC"]), "A\nB\nC");
         assert_eq!(
             capture(policy, 1024, &[b"A\r", b"\n\nC\n", b"D"]),
-            "A\r\n… [省略 1 行]\nC\nD"
+            "A\r\n… [1 line omitted]\nC\nD"
         );
     }
 
@@ -1167,7 +1169,7 @@ mod tests {
         };
         assert_eq!(
             capture(tail_only, 64, &[b"first\nlast"]),
-            "… [省略 1 行]\nlast"
+            "… [1 line omitted]\nlast"
         );
         let head_only = LogCapturePolicy {
             head_lines: 1,
@@ -1175,7 +1177,7 @@ mod tests {
         };
         assert_eq!(
             capture(head_only, 64, &[b"first\nlast"]),
-            "first\n… [省略 1 行]\n"
+            "first\n… [1 line omitted]\n"
         );
         let long = capture(
             LogCapturePolicy {
@@ -1191,7 +1193,7 @@ mod tests {
             ],
         );
         assert!(long.starts_with("head0123\n"));
-        assert!(long.contains("TAIL!\n… [达到字节上限"));
+        assert!(long.contains("TAIL!\n… [byte limit reached"));
     }
 
     #[tokio::test]
@@ -1216,7 +1218,7 @@ mod tests {
         )
         .await;
         assert_eq!(full.lines().next().unwrap().len(), max_bytes);
-        assert!(!full.contains("达到回传大小上限"));
+        assert!(!full.contains("transfer size limit reached"));
         let data = serde_json::to_vec(&[&full, &full]).unwrap();
         assert!(data.len() < MAX_AGENT_BATCH_RESULT_BYTES);
     }
@@ -1236,7 +1238,7 @@ mod tests {
         let output =
             read_stream(Some(log.as_bytes()), policy, None, RunLogStreamName::Stdout).await;
         assert!(output.starts_with("head"));
-        assert!(output.contains("end\n… [达到回传大小上限"));
+        assert!(output.contains("end\n… [transfer size limit reached"));
         let data = serde_json::to_vec(&[&output, &output]).unwrap();
         assert!(data.len() < MAX_AGENT_BATCH_RESULT_BYTES - 1024);
     }
@@ -1268,7 +1270,7 @@ mod tests {
             let lines = text.lines().collect::<Vec<_>>();
             assert_eq!(lines.len(), 1101);
             assert_eq!(lines[99], format!("{stream}:100"));
-            assert_eq!(lines[100], "… [省略 100 行]");
+            assert_eq!(lines[100], "… [100 lines omitted]");
             assert_eq!(lines[101], format!("{stream}:201"));
             assert_eq!(lines[1100], format!("{stream}:1200"));
         }
@@ -1302,8 +1304,14 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(result.output.as_deref(), Some("a1\n… [省略 1 行]\na3\n"));
-        assert_eq!(result.stderr.as_deref(), Some("b1\n… [省略 1 行]\nb3\n"));
+        assert_eq!(
+            result.output.as_deref(),
+            Some("a1\n… [1 line omitted]\na3\n")
+        );
+        assert_eq!(
+            result.stderr.as_deref(),
+            Some("b1\n… [1 line omitted]\nb3\n")
+        );
         assert_eq!(result.status, RunStatus::Failed);
         assert_eq!(result.exit_code, Some(5));
         assert!(result.error.is_some());

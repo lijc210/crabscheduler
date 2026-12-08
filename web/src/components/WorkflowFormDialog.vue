@@ -3,15 +3,15 @@
     <v-card>
       <v-card-title class="d-flex align-center ga-3 pt-5 px-6">
         <v-icon :icon="workflow ? 'mdi-pencil-outline' : 'mdi-plus-circle-outline'" color="primary" />
-        <span id="workflow-form-title">{{ workflow ? '编辑工作流' : '新建工作流' }}</span>
+        <span id="workflow-form-title">{{ workflow ? $t('编辑工作流') : $t('新建工作流') }}</span>
       </v-card-title>
       <v-card-text class="px-4 px-sm-6 break-anywhere">
         <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mb-4">{{ error }}</v-alert>
 
         <v-tabs v-model="activeTab" color="primary" grow class="mb-3">
-          <v-tab value="basic">基本</v-tab>
-          <v-tab value="steps">工作流步骤{{ steps.length ? `（${steps.length}）` : '' }}</v-tab>
-          <v-tab value="notifications">回调通知</v-tab>
+          <v-tab value="basic">{{ $t('基本') }}</v-tab>
+          <v-tab value="steps">{{ $t('工作流步骤') }}{{ steps.length ? `（${steps.length}）` : '' }}</v-tab>
+          <v-tab value="notifications">{{ $t('回调通知') }}</v-tab>
         </v-tabs>
 
         <!-- `tabbed-window` keeps the first field's floating label clear of the
@@ -19,16 +19,16 @@
         <v-window v-model="activeTab" :touch="false" class="tabbed-window">
           <v-window-item value="basic">
         <v-row dense>
-          <v-col cols="12"><v-text-field v-model="name" label="工作流名称" maxlength="120" autofocus /></v-col>
-          <v-col cols="12"><v-text-field v-model="description" label="描述（可选）" /></v-col>
-          <v-col cols="12" sm="6"><v-select v-model="scheduleKind" :items="scheduleOptions" label="启动方式" /></v-col>
+          <v-col cols="12"><v-text-field v-model="name" :label="$t('工作流名称')" maxlength="120" autofocus /></v-col>
+          <v-col cols="12"><v-text-field v-model="description" :label="$t('描述（可选）')" /></v-col>
+          <v-col cols="12" sm="6"><v-select v-model="scheduleKind" :items="scheduleOptions" :label="$t('启动方式')" /></v-col>
           <v-col v-if="scheduleKind !== 'manual'" cols="12" sm="6">
-            <v-text-field v-model="scheduleExpr" :label="scheduleKind === 'cron' ? 'Cron 表达式（UTC）' : '执行间隔'"
+            <v-text-field v-model="scheduleExpr" :label="scheduleKind === 'cron' ? $t('Cron 表达式（UTC）') : $t('执行间隔')"
               :placeholder="scheduleKind === 'cron' ? '0 0 2 * * *' : '5m'"
-              :hint="scheduleKind === 'cron' ? '支持 5 或 6 段 Cron' : '例如 30s、5m、2h、1d'" persistent-hint />
+              :hint="scheduleKind === 'cron' ? $t('支持 5 或 6 段 Cron') : $t('例如 30s、5m、2h、1d')" persistent-hint />
           </v-col>
           <v-col cols="12" class="mt-2">
-            <v-switch v-model="enabled" color="primary" label="启用工作流" density="compact" hide-details />
+            <v-switch v-model="enabled" color="primary" :label="$t('启用工作流')" density="compact" hide-details />
           </v-col>
         </v-row>
           </v-window-item>
@@ -37,18 +37,16 @@
             <v-row dense>
               <v-col cols="12" class="d-flex align-center justify-space-between mb-2">
                 <div>
-                  <div class="text-subtitle-1">工作流步骤</div>
-                  <div class="text-caption text-medium-emphasis">
-                    步骤按依赖编排：一个步骤的前置步骤全部成功后才会排入执行，没有前置步骤的步骤同时开始。
-                  </div>
+                  <div class="text-subtitle-1">{{ $t('工作流步骤') }}</div>
+                  <div class="text-caption text-medium-emphasis">{{ $t('步骤按依赖编排：一个步骤的前置步骤全部成功后才会排入执行，没有前置步骤的步骤同时开始。') }}</div>
                 </div>
-                <v-btn prepend-icon="mdi-plus" variant="tonal" @click="addStep">添加步骤</v-btn>
+                <v-btn prepend-icon="mdi-plus" variant="tonal" @click="addStep">{{ $t('添加步骤') }}</v-btn>
               </v-col>
               <v-col v-if="graphError" cols="12">
                 <v-alert type="warning" variant="tonal" density="compact">{{ graphError }}</v-alert>
               </v-col>
               <v-col v-if="steps.length > 1" cols="12">
-                <div class="text-caption text-medium-emphasis mb-1">执行顺序预览</div>
+                <div class="text-caption text-medium-emphasis mb-1">{{ $t('执行顺序预览') }}</div>
                 <div class="d-flex flex-wrap align-center ga-1">
                   <template v-for="(layer, layerIndex) in executionLayers" :key="layerIndex">
                     <v-icon v-if="layerIndex > 0" icon="mdi-arrow-right" size="14" />
@@ -79,111 +77,120 @@
               <v-expand-transition>
                 <v-row v-if="expandedStepIds.has(step.id!)" dense class="mt-2">
                 <v-col cols="12" sm="6">
-                  <v-text-field v-model="step.name" label="步骤名称" maxlength="120" hide-details="auto" />
+                  <v-text-field v-model="step.name" :label="$t('步骤名称')" maxlength="120" hide-details="auto" />
                 </v-col>
                 <v-col cols="12" sm="6">
-                  <v-select v-model="step.execution.runtimeId" :items="runtimeOptions" label="执行运行时"
-                    hint="选择运行时后可配置参数；默认运行时直接执行发布脚本" persistent-hint />
+                  <v-select v-model="step.execution.runtimeId" :items="runtimeOptions" :label="$t('执行运行时')"
+                    :hint="$t('选择运行时后可配置参数；默认运行时直接执行发布脚本')" persistent-hint />
                 </v-col>
                 <v-col cols="12">
                   <v-autocomplete :model-value="step.dependsOn" :items="dependencyOptions(step)" multiple chips
-                    closable-chips label="前置步骤" clearable
-                    hint="等所选步骤全部成功后执行；留空表示工作流开始时就执行。"
-                    persistent-hint no-data-text="没有其他步骤可作为前置"
+                    closable-chips :label="$t('前置步骤')" clearable
+                    :hint="$t('等所选步骤全部成功后执行；留空表示工作流开始时就执行。')"
+                    persistent-hint :no-data-text="$t('没有其他步骤可作为前置')"
                     @update:model-value="setStepDependsOn(step, $event)" />
                 </v-col>
                 <v-col cols="12" sm="6">
-                  <v-text-field v-model.number="step.timeoutSecs" type="number" min="1" max="86400" label="超时秒数" />
+                  <v-text-field v-model.number="step.timeoutSecs" type="number" min="1" max="86400" :label="$t('超时秒数')" />
                 </v-col>
                 <v-col cols="12" sm="6">
-                  <v-text-field v-model.number="step.maxConcurrency" type="number" min="1" label="最大并发数" />
+                  <v-text-field v-model.number="step.maxConcurrency" type="number" min="1" :label="$t('最大并发数')" />
                 </v-col>
                 <v-col cols="12">
                   <v-switch :model-value="!!step.retryPolicy" color="primary" density="compact" hide-details
-                    label="失败自动重试" @update:model-value="setStepRetry(step, $event)" />
-                  <div class="text-caption text-medium-emphasis">
-                    失败或超时后重新执行本步骤；重试未成功前，依赖它的步骤保持等待。
-                  </div>
+                    :label="$t('失败自动重试')" @update:model-value="setStepRetry(step, $event)" />
+                  <div class="text-caption text-medium-emphasis">{{ $t('失败或超时后重新执行本步骤；重试未成功前，依赖它的步骤保持等待。') }}</div>
                 </v-col>
                 <template v-if="step.retryPolicy">
                   <v-col cols="12" sm="4">
                     <v-text-field v-model.number="step.retryPolicy.maxAttempts" type="number" min="2" max="10"
-                      label="最多尝试次数（含首次）" hide-details="auto" />
+                      :label="$t('最多尝试次数（含首次）')" hide-details="auto" />
                   </v-col>
                   <v-col cols="12" sm="4">
                     <v-text-field v-model.number="step.retryPolicy.delaySecs" type="number" min="0" max="86400"
-                      label="重试间隔（秒）" hide-details="auto" />
+                      :label="$t('重试间隔（秒）')" hide-details="auto" />
                   </v-col>
                   <v-col cols="12" sm="4">
-                    <v-select v-model="step.retryPolicy.backoff" :items="retryBackoffOptions" label="退避方式"
+                    <v-select v-model="step.retryPolicy.backoff" :items="retryBackoffOptions" :label="$t('退避方式')"
                       hide-details="auto" />
                   </v-col>
                 </template>
                 <v-col cols="12" sm="6">
-                  <v-select v-model="step.executionMode" :items="executionOptions" label="执行方式"
-                    hint="每个步骤只执行一次；不能选择全部节点执行。" persistent-hint />
+                  <v-select v-model="step.executionMode" :items="executionOptions" :label="$t('执行方式')"
+                    :hint="$t('每个步骤只执行一次；不能选择全部节点执行。')" persistent-hint />
                 </v-col>
                 <v-col cols="12">
                   <v-autocomplete :model-value="step.agentIds" :items="nodeOptions(step)" multiple chips
                     closable-chips clearable :loading="agentsLoading" :disabled="agentsLoading"
-                    label="候选节点" hint="只在这些节点上执行；留空表示所有满足匹配标签的节点。与匹配标签同时设置时须同时满足。"
-                    persistent-hint no-data-text="尚未上报执行节点"
+                    :label="$t('候选节点')" :hint="$t('只在这些节点上执行；留空表示所有满足匹配标签的节点。与匹配标签同时设置时须同时满足。')"
+                    persistent-hint :no-data-text="$t('尚未上报执行节点')"
                     @update:model-value="setStepAgents(step, $event)" />
                 </v-col>
                 <v-col cols="12">
                   <v-autocomplete :model-value="stepLabelValues(step)" :items="labelOptions(step)"
                     :loading="agentsLoading" :disabled="agentsLoading" multiple chips closable-chips
-                    label="任务匹配标签" hint="节点必须匹配所有所选标签；与候选执行节点同时设置时须同时满足。"
-                    persistent-hint no-data-text="节点尚未上报任务匹配标签"
+                    :label="$t('任务匹配标签')" :hint="$t('节点必须匹配所有所选标签；与候选执行节点同时设置时须同时满足。')"
+                    persistent-hint :no-data-text="$t('节点尚未上报任务匹配标签')"
                     @update:model-value="setStepLabels(step, $event)" />
                   <div v-if="agentsError" class="text-caption text-error mt-1">{{ agentsError }}</div>
                 </v-col>
                 <v-col cols="12">
                   <ScriptPathPicker v-model="step.scriptPath" :paths="scriptPaths(step)" :loading="scriptsLoading"
-                    hint="从已发布版本选择要执行的脚本；步骤会在入队时绑定当前发布版本。"
-                    empty-text="还没有已发布脚本，请先到脚本管理中提交并发布脚本。" />
+                    :hint="$t('从已发布版本选择要执行的脚本；步骤会在入队时绑定当前发布版本。')"
+                    :empty-text="$t('还没有已发布脚本，请先到脚本管理中提交并发布脚本。')" />
                 </v-col>
                 <v-col v-if="!step.scriptPath" cols="12">
-                  <v-text-field v-model="step.command" label="命令（兼容已有命令步骤）"
-                    hint="新建步骤建议选择已发布脚本。" persistent-hint />
+                  <v-text-field v-model="step.command" :label="$t('命令（兼容已有命令步骤）')"
+                    :hint="$t('新建步骤建议选择已发布脚本。')" persistent-hint />
                 </v-col>
                 <v-col v-if="step.execution.runtimeId" cols="12">
-                  <v-text-field v-model="stepArgs[index]" label="运行参数"
-                    hint="以空格分隔；包含空格的参数请使用引号。" persistent-hint />
+                  <v-text-field v-model="stepArgs[index]" :label="$t('运行参数')"
+                    :hint="$t('以空格分隔；包含空格的参数请使用引号。')" persistent-hint />
                 </v-col>
                 <v-col cols="12">
-                  <v-textarea v-model="stepEnv[index]" label="环境变量（可选）" rows="2" auto-grow
-                    hint="每行一个 NAME=value；敏感变量不会包含在工作流备份中。" persistent-hint />
+                  <v-textarea v-model="stepEnv[index]" :label="$t('环境变量（可选）')" rows="2" auto-grow
+                    :hint="$t('每行一个 NAME=value；敏感变量不会包含在工作流备份中。')" persistent-hint />
                 </v-col>
                 </v-row>
               </v-expand-transition>
             </v-card>
           </v-col>
           <v-col v-if="!steps.length" cols="12">
-            <div class="empty-hint">至少添加一个步骤。</div>
+            <div class="empty-hint">{{ $t('至少添加一个步骤。') }}</div>
           </v-col>
             </v-row>
           </v-window-item>
 
           <v-window-item value="notifications">
             <v-row dense>
-              <v-col cols="12">
-                <v-select :model-value="notification?.webhookId ?? ''" :items="workflowWebhookOptions"
-                  label="工作流回调通知" :loading="webhooksLoading" :disabled="webhooksLoading || !!webhooksError"
-                  :error-messages="webhooksError ? [webhooksError] : []" hide-details="auto"
-                  @update:model-value="setWorkflowWebhook($event)" />
+              <v-col v-for="(entry, index) in notifications" :key="index" cols="12">
+                <div class="d-flex align-start ga-2">
+                  <v-select v-model="entry.webhookId"
+                    :items="entryWebhookOptions(index)"
+                    :label="notifications.length > 1 ? `${$t('工作流回调通知')} ${index + 1}` : $t('工作流回调通知')"
+                    :loading="webhooksLoading" :disabled="webhooksLoading || !!webhooksError"
+                    :error-messages="webhooksError ? [webhooksError] : []" hide-details="auto"
+                    class="flex-grow-1" />
+                  <v-select v-model="entry.events" :items="notificationOptions" :label="$t('通知事件')"
+                    multiple chips :disabled="webhooksLoading || !!webhooksError"
+                    hide-details="auto" class="flex-grow-1" />
+                  <v-btn icon="mdi-close" variant="text" size="small" :aria-label="$t('移除此通知')"
+                    :title="$t('移除此通知')" :disabled="webhooksLoading || !!webhooksError"
+                    class="mt-1" @click="notifications.splice(index, 1)" />
+                </div>
               </v-col>
-              <v-col v-if="notification?.webhookId" cols="12">
-                <v-select :model-value="notification.events" :items="notificationOptions" label="通知事件"
-                  multiple chips :disabled="webhooksLoading || !!webhooksError"
-                  @update:model-value="setNotificationEvents($event)" />
-                <div class="text-caption text-medium-emphasis mt-2">开始通知在首个步骤启动时发送；失败包含步骤失败和超时。</div>
+              <v-col cols="12">
+                <v-btn variant="tonal" prepend-icon="mdi-plus"
+                  :disabled="webhooksLoading || !!webhooksError"
+                  @click="notifications.push({ webhookId: '', events: [...defaultEvents] })">
+                  {{ $t('添加通知') }}
+                </v-btn>
+              </v-col>
+              <v-col cols="12">
+                <div class="text-caption text-medium-emphasis">{{ $t('开始通知在首个步骤启动时发送；失败包含步骤失败和超时。') }}</div>
               </v-col>
               <v-col v-if="!webhooksLoading && !webhooksError && !webhooks.length" cols="12">
-                <div class="text-body-2 text-medium-emphasis">
-                  尚未配置可用的 Webhook。请先到
-                  <router-link to="/settings" class="text-primary">管理节点 → 参数配置 → 回调通知</router-link>添加通知地址。
-                </div>
+                <div class="text-body-2 text-medium-emphasis">{{ $t('尚未配置可用的 Webhook。请先到') }}<router-link to="/settings" class="text-primary">{{ $t('管理节点 → 参数配置 → 回调通知') }}</router-link>{{ $t('添加通知地址。') }}</div>
               </v-col>
             </v-row>
           </v-window-item>
@@ -191,7 +198,7 @@
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="saving" @click="open = false">取消</v-btn>
+        <v-btn variant="text" :disabled="saving" @click="open = false">{{ $t('取消') }}</v-btn>
         <v-btn color="primary" :loading="saving" @click="submit">
           {{ workflow ? '保存修改' : '创建工作流' }}
         </v-btn>
@@ -201,7 +208,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch , ComputedRef} from 'vue'
 import { useDisplay } from 'vuetify'
 
 import { executionRuntimesApi } from '@/api/executionRuntimes'
@@ -211,8 +218,10 @@ import { webhooksApi } from '@/api/webhooks'
 import ScriptPathPicker from '@/components/ScriptPathPicker.vue'
 import { formatArgs, formatEnv, parseArgs, parseEnv } from '@/utils/executionOptions'
 import { dependencyLabels, orderedSteps, stepLayers } from '@/utils/workflowGraph'
-import type { Agent, ExecutionRuntimeOption, JobExecution, JobExecutionMode, JobNotification, NotificationEvent, SaveWorkflowInput, WebhookDefaults, WebhookOption, WorkflowStep, WorkflowView } from '@/types'
+import type { Agent, ExecutionRuntimeOption, JobExecution, JobExecutionMode, NotificationEvent, NotificationTarget, SaveWorkflowInput, WebhookDefaults, WebhookOption, WorkflowStep, WorkflowView } from '@/types'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 type EditableStep = Omit<WorkflowStep, 'id' | 'execution'> & { id: string; execution: JobExecution }
 
 const props = defineProps<{ modelValue: boolean; workflow: WorkflowView | null }>()
@@ -228,8 +237,9 @@ const description = ref('')
 const scheduleKind = ref<'cron' | 'interval' | 'manual'>('interval')
 const scheduleExpr = ref('5m')
 const enabled = ref(true)
-const notification = ref<JobNotification | null>(null)
-const notificationDefaults = ref<WebhookDefaults>({ webhookId: null, events: ['started', 'succeeded', 'failed'] })
+const notifications = ref<NotificationTarget[]>([])
+const defaultEvents: NotificationEvent[] = ['started', 'succeeded', 'failed']
+const notificationDefaults = ref<WebhookDefaults>({ webhooks: [] })
 const steps = ref<EditableStep[]>([])
 const stepArgs = ref<string[]>([])
 const stepEnv = ref<string[]>([])
@@ -250,30 +260,30 @@ const error = ref('')
 
 const scheduleOptions = computed(() => {
   const options = [
-  { title: '固定间隔', value: 'interval' },
-  { title: 'Cron 表达式', value: 'cron' },
+  { title: t('固定间隔'), value: 'interval' },
+  { title: t('Cron 表达式'), value: 'cron' },
   ]
   if (props.workflow?.scheduleKind === 'manual') {
-    options.push({ title: '仅手动触发（原有设置）', value: 'manual' })
+    options.push({ title: t('仅手动触发（原有设置）'), value: 'manual' })
   }
   return options
 })
 const runtimeOptions = computed(() => [
-  { title: '默认（Shell／直接执行发布脚本）', value: null },
+  { title: t('默认（Shell／直接执行发布脚本）'), value: null },
   ...runtimes.value.map((runtime) => ({ title: runtime.name, value: runtime.id })),
 ])
-const executionOptions: Array<{ title: string; value: JobExecutionMode }> = [
-  { title: '随机一个节点执行', value: 'random_one' },
-]
-const notificationOptions: Array<{ title: string; value: NotificationEvent }> = [
-  { title: '步骤开始', value: 'started' },
-  { title: '执行成功', value: 'succeeded' },
-  { title: '执行失败（含超时）', value: 'failed' },
-]
-const retryBackoffOptions = [
-  { title: '固定间隔', value: 'fixed' },
-  { title: '指数退避', value: 'exponential' },
-]
+const executionOptions: ComputedRef<Array<{ title: string; value: JobExecutionMode }>> = computed(() => [
+  { title: t('随机一个节点执行'), value: 'random_one' },
+])
+const notificationOptions: ComputedRef<Array<{ title: string; value: NotificationEvent }>> = computed(() => [
+  { title: t('步骤开始'), value: 'started' },
+  { title: t('执行成功'), value: 'succeeded' },
+  { title: t('执行失败（含超时）'), value: 'failed' },
+])
+const retryBackoffOptions = computed(() => [
+  { title: t('固定间隔'), value: 'fixed' },
+  { title: t('指数退避'), value: 'exponential' },
+])
 
 function setStepRetry(step: EditableStep, enabled: boolean | null) {
   step.retryPolicy = enabled
@@ -291,17 +301,17 @@ function blankStep(): EditableStep {
 }
 
 const executionLayers = computed(() => stepLayers(steps.value) ?? [])
-const graphError = computed(() => (stepLayers(steps.value) ? '' : '步骤依赖形成了循环，请调整前置步骤后再保存。'))
+const graphError = computed(() => (stepLayers(steps.value) ? '' : t('步骤依赖形成了循环，请调整前置步骤后再保存。')))
 
 function stepLabel(step: EditableStep) {
-  return step.name.trim() || '未命名步骤'
+  return step.name.trim() || t('未命名步骤')
 }
 
 function stepSummary(step: EditableStep) {
   const prerequisites = dependencyLabels(step, steps.value, stepLabel)
-  const parts = [prerequisites.length ? `前置：${prerequisites.join('、')}` : '入口步骤']
+  const parts = [prerequisites.length ? `前置：${prerequisites.join('、')}` : t('入口步骤')]
   if (step.agentIds.length) parts.push(`指定 ${step.agentIds.length} 个节点`)
-  parts.push(step.scriptPath || step.command || '尚未选择脚本')
+  parts.push(step.scriptPath || step.command || t('尚未选择脚本'))
   return parts.join(' · ')
 }
 
@@ -310,7 +320,7 @@ function nodeOptions(step: EditableStep) {
   const options = agents.value.map((agent) => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id }))
   const known = new Set(options.map((option) => option.value))
   for (const id of step.agentIds) {
-    if (!known.has(id)) options.push({ title: '已移除的节点', value: id })
+    if (!known.has(id)) options.push({ title: t('已移除的节点'), value: id })
   }
   return options
 }
@@ -368,35 +378,22 @@ function setStepLabels(step: EditableStep, values: unknown) {
   step.labels = labels
 }
 
-const workflowWebhookOptions = computed(() => {
-  const webhookId = notification.value?.webhookId
+function entryWebhookOptions(index: number) {
+  const chosen = new Set(
+    notifications.value
+      .filter((other, current) => current !== index && other.webhookId)
+      .map(other => other.webhookId),
+  )
+  const current = notifications.value[index]?.webhookId ?? ''
   return [
-    { title: '不发送通知', value: '' },
-    ...webhooks.value.map((webhook) => ({ title: webhook.name, value: webhook.id })),
-    ...(webhookId && !webhooks.value.some((webhook) => webhook.id === webhookId)
-      ? [{ title: webhooksError.value ? '已配置的 Webhook' : '已移除的 Webhook', value: webhookId }]
+    { title: t('不发送通知'), value: '' },
+    ...webhooks.value
+      .filter(webhook => !chosen.has(webhook.id))
+      .map(webhook => ({ title: webhook.name, value: webhook.id })),
+    ...(current && !webhooks.value.some((webhook) => webhook.id === current)
+      ? [{ title: webhooksError.value ? t('已配置的 Webhook') : t('已移除的 Webhook'), value: current }]
       : []),
   ]
-})
-
-function setWorkflowWebhook(webhookId: string) {
-  if (!webhookId) {
-    notification.value = null
-    return
-  }
-  notification.value = {
-    webhookId,
-    events: notification.value?.events.length
-      ? notification.value.events
-      : [...notificationDefaults.value.events],
-  }
-}
-
-function setNotificationEvents(events: unknown) {
-  if (!notification.value) return
-  notification.value.events = Array.isArray(events)
-    ? events.filter((event): event is NotificationEvent => ['started', 'succeeded', 'failed'].includes(String(event)))
-    : []
 }
 
 function scriptPaths(step: EditableStep): string[] {
@@ -444,13 +441,14 @@ async function loadOptions(workflow: WorkflowView | null) {
   if (agentsResult.status === 'fulfilled') agents.value = agentsResult.value
   else agentsError.value = agentsResult.reason instanceof Error ? agentsResult.reason.message : String(agentsResult.reason)
   if (webhooksResult.status === 'fulfilled') webhooks.value = webhooksResult.value
-  else webhooksError.value = '无法加载 Webhook，保存不会修改原有通知配置。'
+  else webhooksError.value = t('无法加载 Webhook，保存不会修改原有通知配置。')
   if (defaultsResult.status === 'fulfilled') {
     notificationDefaults.value = defaultsResult.value
     if (!workflow) {
-      notification.value = defaultsResult.value.webhookId
-        ? { webhookId: defaultsResult.value.webhookId, events: [...defaultsResult.value.events] }
-        : null
+      notifications.value = defaultsResult.value.webhooks.map(target => ({
+        webhookId: target.webhookId,
+        events: [...target.events],
+      }))
     }
   }
   scriptsLoading.value = false
@@ -473,7 +471,10 @@ watch(() => props.modelValue, async (visible) => {
   scheduleKind.value = workflow?.scheduleKind ?? 'interval'
   scheduleExpr.value = workflow?.scheduleExpr ?? '5m'
   enabled.value = workflow?.enabled ?? true
-  notification.value = workflow?.notification ? { ...workflow.notification, events: [...workflow.notification.events] } : null
+  notifications.value = (workflow?.notification?.webhooks ?? []).map(target => ({
+    webhookId: target.webhookId,
+    events: [...target.events],
+  }))
   steps.value = (workflow?.steps ?? []).map((step) => ({
     ...step,
     retryPolicy: step.retryPolicy ?? null,
@@ -490,12 +491,12 @@ watch(() => props.modelValue, async (visible) => {
 async function submit() {
   error.value = ''
   if (!name.value.trim()) {
-    error.value = '请填写工作流名称'
+    error.value = t('请填写工作流名称')
     activeTab.value = 'basic'
     return
   }
   if (!steps.value.length) {
-    error.value = '至少添加一个步骤'
+    error.value = t('至少添加一个步骤')
     activeTab.value = 'steps'
     return
   }
@@ -504,7 +505,7 @@ async function submit() {
     // Send steps in dependency order so the server stores a top-down position
     // the list view can reuse; the editor order only drives error messages.
     const ordered = orderedSteps(steps.value)
-    if (!ordered) throw new Error('步骤依赖形成了循环，请调整前置步骤后再保存。')
+    if (!ordered) throw new Error(t('步骤依赖形成了循环，请调整前置步骤后再保存。'))
     const editorIndex = new Map(steps.value.map((step, index) => [step.id, index]))
     const knownIds = new Set(steps.value.map((step) => step.id))
     payloadSteps = ordered.map((step) => {
@@ -539,10 +540,23 @@ async function submit() {
     activeTab.value = 'steps'
     return
   }
-  if (notification.value && !notification.value.events.length) {
-    error.value = '请选择至少一个工作流通知事件，或关闭回调通知。'
-    activeTab.value = 'notifications'
-    return
+  if (notifications.value.length) {
+    const incomplete = notifications.value.some(
+      entry => !entry.webhookId || !entry.events.length,
+    )
+    const duplicates = notifications.value.some(
+      (entry, index) => notifications.value.findIndex(other => other.webhookId === entry.webhookId) !== index,
+    )
+    if (incomplete) {
+      error.value = t('每个通知须选择回调渠道和至少一个通知事件，或移除该通知。')
+      activeTab.value = 'notifications'
+      return
+    }
+    if (duplicates) {
+      error.value = t('同一个回调不能重复添加')
+      activeTab.value = 'notifications'
+      return
+    }
   }
   const payload: SaveWorkflowInput = {
     name: name.value.trim(),
@@ -550,7 +564,9 @@ async function submit() {
     scheduleKind: scheduleKind.value,
     scheduleExpr: scheduleKind.value === 'manual' ? '' : scheduleExpr.value.trim(),
     enabled: enabled.value,
-    notification: notification.value,
+    notification: notifications.value.length
+      ? { webhooks: notifications.value.map(target => ({ webhookId: target.webhookId, events: [...target.events] })) }
+      : null,
     steps: payloadSteps,
   }
   saving.value = true

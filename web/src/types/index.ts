@@ -33,14 +33,20 @@ export interface JobRetryPolicy {
   backoff: RetryBackoff
 }
 
-export interface JobNotification {
+/** One callback destination and the events that trigger it. */
+export interface NotificationTarget {
   webhookId: string
   events: NotificationEvent[]
 }
 
+/** Notifications of a task or workflow: several destinations at once. */
+export interface JobNotification {
+  webhooks: NotificationTarget[]
+}
+
+/** Default notifications prefilled in the new-entry forms. */
 export interface WebhookDefaults {
-  webhookId: string | null
-  events: NotificationEvent[]
+  webhooks: NotificationTarget[]
 }
 
 export interface WebhookOption {
@@ -74,6 +80,8 @@ export interface WebhookDelivery {
   url: string
   event: string
   runId?: string
+  /** 任务名（来自触发它的执行记录）；工作流与测试发送没有任务。 */
+  jobName?: string
   outcome: WebhookDeliveryOutcome
   statusCode?: number
   error?: string

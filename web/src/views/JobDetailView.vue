@@ -1,6 +1,6 @@
 <template>
   <div class="d-flex align-center ga-2 mb-3">
-    <v-btn prepend-icon="mdi-arrow-left" variant="text" size="small" :to="listPath">返回任务列表</v-btn>
+    <v-btn prepend-icon="mdi-arrow-left" variant="text" size="small" :to="listPath">{{ $t('返回任务列表') }}</v-btn>
   </div>
 
   <v-alert
@@ -26,10 +26,10 @@
             label
             :prepend-icon="autoDisabled ? 'mdi-shield-alert-outline' : undefined"
           >
-            {{ job.enabled ? '已启用' : autoDisabled ? '连续失败停用' : '已暂停' }}
+            {{ job.enabled ? $t('已启用') : autoDisabled ? $t('连续失败停用') : $t('已暂停') }}
           </v-chip>
           <v-chip size="small" variant="tonal" color="secondary" label>
-            {{ job.resident ? '常驻任务' : scheduleLabel(job.scheduleKind) }}
+            {{ job.resident ? $t('常驻任务') : scheduleLabel(job.scheduleKind) }}
           </v-chip>
           <v-chip
             v-if="job.groupName"
@@ -42,7 +42,7 @@
             {{ job.groupName }}
           </v-chip>
         </div>
-        <div class="page-subtitle">{{ job.description || '暂无描述' }}</div>
+        <div class="page-subtitle">{{ job.description || $t('暂无描述') }}</div>
       </div>
       <div class="d-flex ga-2 flex-wrap">
         <v-btn
@@ -51,46 +51,36 @@
           prepend-icon="mdi-play"
           :loading="triggering"
           @click="trigger"
-        >
-          立即运行
-        </v-btn>
-        <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-pencil" @click="formOpen = true">
-          编辑
-        </v-btn>
+        >{{ $t('立即运行') }}</v-btn>
+        <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-pencil" @click="formOpen = true">{{ $t('编辑') }}</v-btn>
         <v-btn
           v-if="canWriteWorkspace"
           variant="tonal"
           prepend-icon="mdi-content-copy"
           :loading="cloning"
           @click="cloneJob"
-        >
-          克隆
-        </v-btn>
+        >{{ $t('克隆') }}</v-btn>
         <v-btn
           variant="tonal"
           prepend-icon="mdi-refresh"
           :loading="loading"
           @click="loadAll"
-        >
-          刷新
-        </v-btn>
+        >{{ $t('刷新') }}</v-btn>
         <v-btn
           v-if="canWriteWorkspace"
           color="error"
           variant="text"
           prepend-icon="mdi-delete"
           @click="deleteOpen = true"
-        >
-          删除
-        </v-btn>
+        >{{ $t('删除') }}</v-btn>
       </div>
     </div>
 
     <v-alert v-if="autoDisabled" type="warning" variant="tonal" class="mb-5">
       <div class="d-flex flex-wrap align-center ga-3">
-        <span>该任务连续多个执行批次全部失败，已被「连续失败保护」自动停用，定时调度已停止。排查失败原因后重新启用即可恢复。</span>
+        <span>{{ $t('该任务连续多个执行批次全部失败，已被「连续失败保护」自动停用，定时调度已停止。排查失败原因后重新启用即可恢复。') }}</span>
         <v-btn v-if="canWriteWorkspace" size="small" variant="tonal" color="warning" :loading="enabling"
-          prepend-icon="mdi-play" @click="reenable">重新启用</v-btn>
+          prepend-icon="mdi-play" @click="reenable">{{ $t('重新启用') }}</v-btn>
       </div>
     </v-alert>
 
@@ -98,18 +88,16 @@
       <v-col cols="12" lg="7">
         <v-card class="surface-card h-100">
           <v-card-title class="px-5 pt-5">
-            <span class="section-title">执行脚本</span>
+            <span class="section-title">{{ $t('执行脚本') }}</span>
           </v-card-title>
           <v-card-text class="px-5">
             <template v-if="job.execution?.runtimeId">
-              <div class="mb-1">运行时：<code>{{ job.execution.runtimeId }}</code></div>
+              <div class="mb-1">{{ $t('运行时：') }}<code>{{ job.execution.runtimeId }}</code></div>
               <pre v-if="job.scriptPath" class="code-block mono">{{ job.scriptPath }}</pre>
               <pre v-if="job.execution.args.length" class="code-block mono">{{ formatArgs(job.execution.args) }}</pre>
             </template>
             <pre v-else class="code-block mono">{{ job.scriptPath || job.command }}</pre>
-            <div class="text-caption text-medium-emphasis mt-3 break-anywhere">
-              工作目录：
-              <span class="mono">{{ job.workingDir || '（Agent 默认目录）' }}</span>
+            <div class="text-caption text-medium-emphasis mt-3 break-anywhere">{{ $t('工作目录：') }}<span class="mono">{{ job.workingDir || '（Agent 默认目录）' }}</span>
             </div>
           </v-card-text>
         </v-card>
@@ -118,42 +106,42 @@
       <v-col cols="12" lg="5">
         <v-card class="surface-card h-100">
           <v-card-title class="px-5 pt-5">
-            <span class="section-title">调度信息</span>
+            <span class="section-title">{{ $t('调度信息') }}</span>
           </v-card-title>
           <v-card-text class="px-5">
             <div class="info-row">
-              <span class="info-label">分组</span>
+              <span class="info-label">{{ $t('分组') }}</span>
               <span>{{ job.groupName || '未分组' }}</span>
             </div>
             <div v-if="!job.resident" class="info-row">
-              <span class="info-label">调度表达式</span>
+              <span class="info-label">{{ $t('调度表达式') }}</span>
               <span class="mono">{{ job.scheduleExpr || '—' }}</span>
             </div>
             <div v-if="!job.resident" class="info-row">
-              <span class="info-label">下次运行</span>
+              <span class="info-label">{{ $t('下次运行') }}</span>
               <span>
                 {{ formatDateTime(job.nextRunAt) }}
                 <span class="text-medium-emphasis">（{{ formatRelative(job.nextRunAt) }}）</span>
               </span>
             </div>
             <div class="info-row">
-              <span class="info-label">最大并发批次</span>
+              <span class="info-label">{{ $t('最大并发批次') }}</span>
               <span>{{ job.maxConcurrency }}</span>
             </div>
             <div v-if="!job.resident" class="info-row">
-              <span class="info-label">超时</span>
+              <span class="info-label">{{ $t('超时') }}</span>
               <span>{{ job.timeoutSecs }} 秒</span>
             </div>
             <div v-else class="info-row">
-              <span class="info-label">重启策略</span>
+              <span class="info-label">{{ $t('重启策略') }}</span>
               <span>{{ residentRestartText }}</span>
             </div>
             <div class="info-row">
-              <span class="info-label">执行方式</span>
+              <span class="info-label">{{ $t('执行方式') }}</span>
               <span>{{ job.executionMode === 'all' ? '全部匹配节点执行' : '随机一个节点执行' }}</span>
             </div>
             <div class="info-row">
-              <span class="info-label">候选节点</span>
+              <span class="info-label">{{ $t('候选节点') }}</span>
               <span v-if="!job.agentIds.length" class="text-medium-emphasis">{{ Object.keys(job.labels).length ? '按标签匹配' : '不限节点' }}</span>
               <span v-else class="d-flex flex-wrap ga-1">
                 <v-chip v-for="id in job.agentIds" :key="id" size="x-small" variant="tonal" label>
@@ -162,7 +150,7 @@
               </span>
             </div>
             <div class="info-row">
-              <span class="info-label">节点标签</span>
+              <span class="info-label">{{ $t('节点标签') }}</span>
               <span class="d-flex flex-wrap ga-1">
                 <v-chip
                   v-for="(value, key) in job.labels"
@@ -174,18 +162,16 @@
                 >
                   {{ key }}={{ value }}
                 </v-chip>
-                <span v-if="Object.keys(job.labels).length === 0" class="text-medium-emphasis">
-                  无要求
-                </span>
+                <span v-if="Object.keys(job.labels).length === 0" class="text-medium-emphasis">{{ $t('无要求') }}</span>
               </span>
             </div>
             <v-divider class="my-3" />
             <div class="info-row">
-              <span class="info-label">创建时间</span>
+              <span class="info-label">{{ $t('创建时间') }}</span>
               <span>{{ formatDateTime(job.createdAt) }}</span>
             </div>
             <div class="info-row">
-              <span class="info-label">更新时间</span>
+              <span class="info-label">{{ $t('更新时间') }}</span>
               <span>{{ formatDateTime(job.updatedAt) }}</span>
             </div>
           </v-card-text>
@@ -195,20 +181,20 @@
 
     <v-card class="surface-card mt-5">
       <v-card-title class="d-flex align-center px-5 pt-5">
-        <span class="section-title">运行历史</span>
+        <span class="section-title">{{ $t('运行历史') }}</span>
         <v-spacer />
         <v-chip size="small" variant="tonal">共 {{ totalRuns }} 次</v-chip>
       </v-card-title>
 
-      <ResponsiveTable label="任务运行历史">
+      <ResponsiveTable :label="$t('任务运行历史')">
         <thead>
           <tr>
-            <th class="text-left">状态</th>
-            <th class="text-left">触发</th>
-            <th class="text-left">开始时间</th>
-            <th class="text-left">耗时</th>
-            <th class="text-left">退出码</th>
-            <th class="text-left">节点</th>
+            <th class="text-left">{{ $t('状态') }}</th>
+            <th class="text-left">{{ $t('触发') }}</th>
+            <th class="text-left">{{ $t('开始时间') }}</th>
+            <th class="text-left">{{ $t('耗时') }}</th>
+            <th class="text-left">{{ $t('退出码') }}</th>
+            <th class="text-left">{{ $t('节点') }}</th>
           </tr>
         </thead>
         <tbody role="rowgroup">
@@ -221,23 +207,23 @@
             @click="openRun(run)"
             @keydown.enter.self="openRun(run)"
           >
-            <td role="cell" data-label="状态"><StatusChip :status="run.status" /></td>
-            <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
-            <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
-            <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
-            <td role="cell" data-label="退出码" class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
-            <td role="cell" data-label="节点" class="text-medium-emphasis"
+            <td role="cell" :data-label="$t('状态')"><StatusChip :status="run.status" /></td>
+            <td role="cell" :data-label="$t('触发')" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
+            <td role="cell" :data-label="$t('开始时间')" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
+            <td role="cell" :data-label="$t('耗时')" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
+            <td role="cell" :data-label="$t('退出码')" class="mono text-medium-emphasis">{{ run.exitCode ?? '—' }}</td>
+            <td role="cell" :data-label="$t('节点')" class="text-medium-emphasis"
               :title="run.agentId ?? run.targetAgentId ?? undefined">
               <div>
                 {{ runAgentLabel(run) }}
                 <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
-                  @click.stop="openRun(run)">查看输出</v-btn>
+                  @click.stop="openRun(run)">{{ $t('查看输出') }}</v-btn>
               </div>
             </td>
           </tr>
           <tr v-if="!loading && runs.length === 0" role="row">
             <td colspan="6" role="cell">
-              <div class="empty-hint">该任务还没有运行记录。</div>
+              <div class="empty-hint">{{ $t('该任务还没有运行记录。') }}</div>
             </td>
           </tr>
         </tbody>
@@ -250,7 +236,7 @@
         <v-spacer />
         <v-btn
           icon="mdi-chevron-left"
-          aria-label="上一页"
+          :aria-label="$t('上一页')"
           variant="text"
           size="small"
           :disabled="runOffset === 0"
@@ -258,7 +244,7 @@
         />
         <v-btn
           icon="mdi-chevron-right"
-          aria-label="下一页"
+          :aria-label="$t('下一页')"
           variant="text"
           size="small"
           :disabled="runOffset + runLimit >= totalRuns"
@@ -275,22 +261,20 @@
 
   <v-dialog v-model="deleteOpen" max-width="480">
     <v-card>
-      <v-card-title class="pt-5 px-6">删除任务</v-card-title>
-      <v-card-text class="px-6">
-        确认删除 <strong>{{ job?.name }}</strong>？删除后不再调度，任务会从列表和统计中消失，但执行记录会保留，仍可查看。
-        <v-checkbox
+      <v-card-title class="pt-5 px-6">{{ $t('删除任务') }}</v-card-title>
+      <v-card-text class="px-6">{{ $t('确认删除') }}<strong>{{ job?.name }}</strong>{{ $t('？删除后不再调度，任务会从列表和统计中消失，但执行记录会保留，仍可查看。') }}<v-checkbox
           v-model="purgeOnDelete"
           class="mt-4"
           density="compact"
           hide-details
           :disabled="deleting"
           color="error"
-          label="同时删除全部执行记录与日志（不可恢复）"
+          :label="$t('同时删除全部执行记录与日志（不可恢复）')"
         />
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
+        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">{{ $t('取消') }}</v-btn>
         <v-btn color="error" :loading="deleting" @click="confirmDelete">
           {{ purgeOnDelete ? '彻底删除' : '删除' }}
         </v-btn>
@@ -320,6 +304,8 @@ import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import RunDetailDialog from '@/components/RunDetailDialog.vue'
 import StatusChip from '@/components/StatusChip.vue'
 import type { AgentOverview, JobRun, JobView } from '@/types'
+import { useI18n } from 'vue-i18n'
+const { t } = useI18n()
 import {
   formatDateTime,
   formatDuration,
@@ -337,9 +323,9 @@ const job = ref<JobView | null>(null)
 
 const residentRestartText = computed(() => {
   const policy = job.value?.retryPolicy
-  if (!policy) return '失败后停止，需手动启用或立即运行'
-  const attempts = policy.maxAttempts > 0 ? `最多 ${policy.maxAttempts} 次` : '不限次数'
-  const backoff = policy.backoff === 'exponential' ? '，指数退避' : ''
+  if (!policy) return t('失败后停止，需手动启用或立即运行')
+  const attempts = policy.maxAttempts > 0 ? `最多 ${policy.maxAttempts} 次` : t('不限次数')
+  const backoff = policy.backoff === 'exponential' ? t('，指数退避') : ''
   return `失败后自动重试（${attempts}，间隔 ${policy.delaySecs} 秒${backoff}）；正常退出后停止`
 })
 /// 常驻任务有独立列表页，返回与删除后的跳转都跟随任务类型。
@@ -394,7 +380,7 @@ async function reenable() {
   try {
     await jobsApi.update(job.value.id, { enabled: true })
     await loadAll()
-    notify('任务已重新启用，定时调度恢复')
+    notify(t('任务已重新启用，定时调度恢复'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
@@ -465,7 +451,7 @@ async function trigger() {
 
 async function handleSaved() {
   await loadAll()
-  notify('任务已保存')
+  notify(t('任务已保存'))
 }
 
 async function cloneJob() {

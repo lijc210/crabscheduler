@@ -1,30 +1,24 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">脚本管理</h1>
-      <div class="page-subtitle">{{ canWriteWorkspace ? '读取并编辑脚本目录下的文件，保存后立即写回磁盘' : '查看脚本目录下的文件' }}</div>
+      <h1 class="page-title">{{ $t('脚本管理') }}</h1>
+      <div class="page-subtitle">{{ canWriteWorkspace ? $t('读取并编辑脚本目录下的文件，保存后立即写回磁盘') : $t('查看脚本目录下的文件') }}</div>
     </div>
     <div class="d-flex flex-wrap ga-2">
-      <v-btn variant="tonal" prepend-icon="mdi-eye-off-outline" @click="openFilters">
-        隐藏规则
-        <v-chip v-if="hiddenCount" class="ms-2" size="x-small" variant="flat">
+      <v-btn variant="tonal" prepend-icon="mdi-eye-off-outline" @click="openFilters">{{ $t('隐藏规则') }}<v-chip v-if="hiddenCount" class="ms-2" size="x-small" variant="flat">
           {{ hiddenCount }}
         </v-chip>
       </v-btn>
       <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-source-commit"
-        :color="dirty || changedPaths.length ? 'warning' : undefined" :disabled="saving || creating" @click="openCommit">
-        提交版本
-        <v-chip v-if="dirty || changedPaths.length" class="ms-2" size="x-small" color="warning" variant="flat">
-          {{ changedPaths.length ? `${changedPaths.length} 个改动` : '未保存' }}
+        :color="dirty || changedPaths.length ? 'warning' : undefined" :disabled="saving || creating" @click="openCommit">{{ $t('提交版本') }}<v-chip v-if="dirty || changedPaths.length" class="ms-2" size="x-small" color="warning" variant="flat">
+          {{ changedPaths.length ? $t('') + changedPaths.length + $t(' 个改动') : $t('未保存') }}
         </v-chip>
       </v-btn>
       <v-btn variant="tonal" prepend-icon="mdi-source-branch" @click="openVersions()">
-        {{ canWriteWorkspace ? '版本与发布' : '版本历史' }}
+        {{ canWriteWorkspace ? $t('版本与发布') : $t('版本历史') }}
       </v-btn>
-      <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-folder-plus-outline" @click="openCreate('directory')">
-        新建目录
-      </v-btn>
-      <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate('script')">新建脚本</v-btn>
+      <v-btn v-if="canWriteWorkspace" variant="tonal" prepend-icon="mdi-folder-plus-outline" @click="openCreate('directory')">{{ $t('新建目录') }}</v-btn>
+      <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate('script')">{{ $t('新建脚本') }}</v-btn>
     </div>
   </div>
 
@@ -44,34 +38,34 @@
       <v-card class="surface-card h-100">
         <v-card-title class="px-4 pt-4 d-flex align-center ga-2">
           <div class="min-w-0">
-            <div class="section-title">脚本目录</div>
+            <div class="section-title">{{ $t('脚本目录') }}</div>
             <div v-if="releaseInfoLoaded" class="text-caption text-medium-emphasis workspace-version-summary"
               :title="currentReleaseTitle">
               <div class="workspace-version-line">
-                当前版本：{{ releasedVersion ? releasedVersion.summary || '（无版本说明）' : '尚未发布' }}
+                {{ $t('当前版本：') }}{{ releasedVersion ? releasedVersion.summary || $t('（无版本说明）') : $t('尚未发布') }}
               </div>
               <div class="workspace-version-time">
-                {{ releasePublishedAt ? `发布于 ${formatDateTime(releasePublishedAt)}` : releasedVersion ? '发布时间暂不可用' : '' }}
+                {{ releasePublishedAt ? $t('发布于') + formatDateTime(releasePublishedAt) : releasedVersion ? $t('发布时间暂不可用') : '' }}
               </div>
             </div>
           </div>
           <v-spacer />
           <v-chip size="x-small" variant="tonal" color="secondary">{{ scripts.length }}</v-chip>
           <v-btn icon="mdi-refresh" size="small" variant="text" :loading="refreshing"
-            :disabled="saving || creating" aria-label="刷新脚本目录和当前文件" title="刷新脚本目录和当前文件"
+            :disabled="saving || creating" :aria-label="$t('刷新脚本目录和当前文件')" :title="$t('刷新脚本目录和当前文件')"
             @click="refreshScripts" />
           <v-btn v-if="compact && activeName" size="small" variant="text" aria-controls="script-directory"
             :aria-expanded="directoryOpen" :append-icon="directoryOpen ? 'mdi-chevron-up' : 'mdi-chevron-down'"
-            :aria-label="directoryOpen ? '收起脚本目录' : '展开脚本目录'"
-            @click="directoryOpen = !directoryOpen">{{ directoryOpen ? '收起' : '展开' }}</v-btn>
+            :aria-label="directoryOpen ? $t('收起脚本目录') : $t('展开脚本目录')"
+            @click="directoryOpen = !directoryOpen">{{ directoryOpen ? $t('收起') : $t('展开') }}</v-btn>
         </v-card-title>
         <div v-show="!compact || !activeName || directoryOpen" id="script-directory">
-          <div class="dir-path px-4 pb-3 mono text-caption">{{ dir || '尚未配置脚本目录' }}</div>
+          <div class="dir-path px-4 pb-3 mono text-caption">{{ dir || $t('尚未配置脚本目录') }}</div>
           <v-divider />
 
           <v-progress-linear v-if="loading" indeterminate color="primary" height="2" />
 
-          <v-list v-if="visibleEntries.length" nav density="compact" class="py-1 script-tree" role="group" aria-label="脚本文件与目录">
+          <v-list v-if="visibleEntries.length" nav density="compact" class="py-1 script-tree" role="group" :aria-label="$t('脚本文件与目录')">
             <v-list-item
               v-for="entry in visibleEntries"
               :key="entry.name"
@@ -130,8 +124,8 @@
           <v-card-title class="px-4 px-sm-5 pt-4 d-flex align-center flex-wrap ga-2 text-wrap">
             <v-icon icon="mdi-file-code-outline" size="18" />
             <span ref="editorHeading" tabindex="-1" class="mono break-anywhere editor-heading">{{ activeName }}</span>
-            <v-chip v-if="dirty" size="x-small" color="warning" variant="tonal">未保存</v-chip>
-            <v-btn size="small" variant="text" @click="openVersions(activeName, true)">脚本历史</v-btn>
+            <v-chip v-if="dirty" size="x-small" color="warning" variant="tonal">{{ $t('未保存') }}</v-chip>
+            <v-btn size="small" variant="text" @click="openVersions(activeName, true)">{{ $t('脚本历史') }}</v-btn>
             <v-spacer />
             <span class="text-caption text-medium-emphasis">
               {{ formatBytes(currentSize) }} · 修改于 {{ formatDateTime(savedModifiedAt) }}
@@ -150,36 +144,28 @@
               spellcheck="false"
               autocapitalize="off"
               autocomplete="off"
-              aria-label="脚本内容"
+              :aria-label="$t('脚本内容')"
             />
           </v-card-text>
 
           <v-card-actions v-if="canWriteWorkspace" class="px-5 py-4">
-            <v-btn variant="text" prepend-icon="mdi-undo" :disabled="!dirty" @click="resetContent">
-              还原
-            </v-btn>
+            <v-btn variant="text" prepend-icon="mdi-undo" :disabled="!dirty" @click="resetContent">{{ $t('还原') }}</v-btn>
             <v-spacer />
-            <span class="text-caption text-medium-emphasis mr-3 d-none d-sm-inline">
-              Tab 缩进 · Ctrl/⌘ + S 保存
-            </span>
+            <span class="text-caption text-medium-emphasis mr-3 d-none d-sm-inline">{{ $t('Tab 缩进 · Ctrl/⌘ + S 保存') }}</span>
             <v-btn
               color="primary"
               prepend-icon="mdi-content-save"
               :disabled="!dirty"
               :loading="saving"
               @click="save"
-            >
-              保存
-            </v-btn>
+            >{{ $t('保存') }}</v-btn>
           </v-card-actions>
         </template>
 
         <div v-else class="empty-editor">
           <v-icon icon="mdi-file-document-edit-outline" size="44" class="mb-3 text-medium-emphasis" />
           <div class="text-medium-emphasis">从脚本目录选择一个文件{{ canWriteWorkspace ? '开始编辑' : '查看内容' }}</div>
-          <div v-if="canWriteWorkspace" class="text-caption text-medium-emphasis mt-1">
-            可新建目录整理脚本，也可以直接在根目录新建脚本。
-          </div>
+          <div v-if="canWriteWorkspace" class="text-caption text-medium-emphasis mt-1">{{ $t('可新建目录整理脚本，也可以直接在根目录新建脚本。') }}</div>
         </div>
       </v-card>
     </v-col>
@@ -187,16 +173,14 @@
 
   <v-dialog v-model="filtersOpen" max-width="560" scrollable :persistent="filterSaving">
     <v-card class="surface-card">
-      <v-card-title class="px-5 pt-5">隐藏规则</v-card-title>
+      <v-card-title class="px-5 pt-5">{{ $t('隐藏规则') }}</v-card-title>
       <v-card-text class="px-5">
-        <p class="text-body-2 text-medium-emphasis mb-4">
-          一行一条通配符，类似 <code class="mono">.gitignore</code>。规则对所有工作空间生效；被隐藏的文件仍可被任务执行，只是不出现在脚本列表和选择器中。
-        </p>
+        <p class="text-body-2 text-medium-emphasis mb-4">{{ $t('一行一条通配符，类似') }}<code class="mono">.gitignore</code>{{ $t('。规则对所有工作空间生效；被隐藏的文件仍可被任务执行，只是不出现在脚本列表和选择器中。') }}</p>
         <v-textarea
           v-model="filterText"
           class="filter-text mono"
-          label="隐藏规则"
-          placeholder="*.pyc&#10;__pycache__&#10;# 以 # 开头的行是注释&#10;macos/*.log"
+          :label="$t('隐藏规则')"
+          :placeholder="$t('*.pyc\n__pycache__\n# 以 # 开头的行是注释\nmacos/*.log')"
           variant="outlined"          :rows="12"
           no-resize
           hide-details
@@ -204,26 +188,26 @@
           autocapitalize="off"
           autocomplete="off"
           :readonly="!isAdmin"
-          aria-label="隐藏规则，一行一条"
+          :aria-label="$t('隐藏规则，一行一条')"
         />
         <div class="text-caption text-medium-emphasis mt-3 filter-help">
-          <div><code>*</code> 匹配同一层内的任意字符，<code>?</code> 匹配单个字符，<code>**</code> 可跨目录；空行和 <code>#</code> 注释会被忽略。</div>
-          <div>不含 <code>/</code> 的规则匹配任意层级的文件或目录名，例如 <code>*.pyc</code>、<code>__pycache__</code>；</div>
-          <div>含 <code>/</code> 的规则匹配相对路径，例如 <code>macos/*.log</code>；以 <code>/</code> 开头则只匹配脚本根目录。</div>
+          <div><code>*</code>{{ $t('匹配同一层内的任意字符，') }}<code>?</code>{{ $t('匹配单个字符，') }}<code>**</code>{{ $t('可跨目录；空行和') }}<code>#</code>{{ $t('注释会被忽略。') }}</div>
+          <div>{{ $t('不含') }}<code>/</code>{{ $t('的规则匹配任意层级的文件或目录名，例如') }}<code>*.pyc</code>、<code>__pycache__</code>；</div>
+          <div>{{ $t('含') }}<code>/</code>{{ $t('的规则匹配相对路径，例如') }}<code>macos/*.log</code>{{ $t('；以') }}<code>/</code>{{ $t('开头则只匹配脚本根目录。') }}</div>
         </div>
         <p v-if="filterError" class="text-error text-body-2 mt-3" role="status">{{ filterError }}</p>
         <p v-else-if="filterInvalid" class="text-error text-body-2 mt-3" role="status">{{ filterInvalid }}</p>
-        <p v-else-if="!isAdmin" class="text-caption text-medium-emphasis mt-3">只有管理员可以修改隐藏规则。</p>
+        <p v-else-if="!isAdmin" class="text-caption text-medium-emphasis mt-3">{{ $t('只有管理员可以修改隐藏规则。') }}</p>
       </v-card-text>
       <v-card-actions class="px-5 pb-4">
         <span class="text-caption text-medium-emphasis">
           {{ draftPatterns.length }} 条规则<template v-if="hiddenCount"> · 当前隐藏 {{ hiddenCount }} 个文件</template>
         </span>
         <v-spacer />
-        <v-btn v-if="isAdmin" variant="text" :disabled="filterSaving" @click="fillDefaultFilters">填入默认规则</v-btn>
-        <v-btn variant="text" :disabled="filterSaving" @click="filtersOpen = false">关闭</v-btn>
+        <v-btn v-if="isAdmin" variant="text" :disabled="filterSaving" @click="fillDefaultFilters">{{ $t('填入默认规则') }}</v-btn>
+        <v-btn variant="text" :disabled="filterSaving" @click="filtersOpen = false">{{ $t('关闭') }}</v-btn>
         <v-btn v-if="isAdmin" color="primary" :loading="filterSaving" :disabled="!filterDirty || !!filterInvalid"
-          @click="saveFilters">保存</v-btn>
+          @click="saveFilters">{{ $t('保存') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -241,12 +225,12 @@
           :error-messages="createError"
           @keyup.enter="createEntry"
         />
-        <v-select v-model="createParent" :items="directoryOptions" label="保存位置" class="mt-3" hide-details />
+        <v-select v-model="createParent" :items="directoryOptions" :label="$t('保存位置')" class="mt-3" hide-details />
       </v-card-text>
       <v-card-actions class="px-5 pb-4">
         <v-spacer />
-        <v-btn variant="text" :disabled="creating" @click="createOpen = false">取消</v-btn>
-        <v-btn color="primary" :loading="creating" @click="createEntry">创建</v-btn>
+        <v-btn variant="text" :disabled="creating" @click="createOpen = false">{{ $t('取消') }}</v-btn>
+        <v-btn color="primary" :loading="creating" @click="createEntry">{{ $t('创建') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -258,22 +242,20 @@
         <div class="text-caption text-medium-emphasis mono mb-2">{{ renameTarget?.name }}</div>
         <v-text-field
           v-model="renameName"
-          label="新名称"
+          :label="$t('新名称')"
           placeholder="deploy.sh"
           autofocus
           hide-details="auto"
           :error-messages="renameError"
           @keyup.enter="confirmRename"
         />
-        <v-select v-model="renameParent" :items="directoryOptions" label="所在目录" class="mt-3" hide-details />
-        <p class="text-caption text-medium-emphasis mt-3">
-          重命名目录会连同其中的文件一起移动。已发布版本中的路径不会自动更新，需要重新提交并发布。
-        </p>
+        <v-select v-model="renameParent" :items="directoryOptions" :label="$t('所在目录')" class="mt-3" hide-details />
+        <p class="text-caption text-medium-emphasis mt-3">{{ $t('重命名目录会连同其中的文件一起移动。已发布版本中的路径不会自动更新，需要重新提交并发布。') }}</p>
       </v-card-text>
       <v-card-actions class="px-5 pb-4">
         <v-spacer />
-        <v-btn variant="text" :disabled="renaming" @click="renameOpen = false">取消</v-btn>
-        <v-btn color="primary" :loading="renaming" @click="confirmRename">保存</v-btn>
+        <v-btn variant="text" :disabled="renaming" @click="renameOpen = false">{{ $t('取消') }}</v-btn>
+        <v-btn color="primary" :loading="renaming" @click="confirmRename">{{ $t('保存') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -283,29 +265,27 @@
       <v-card-title class="px-5 pt-5">删除{{ deleteTarget?.directory ? '目录' : '脚本' }}？</v-card-title>
       <v-card-text class="px-5 text-medium-emphasis">
         <p class="text-body-2 mb-2">{{ deleteDescription }}</p>
-        <p v-if="deleteAffectsOpenFile" class="text-body-2 text-warning mb-2">
-          当前正在编辑的文件也在删除范围内，未保存的修改会一并丢失。
-        </p>
-        <p class="text-caption">此操作不可恢复。</p>
+        <p v-if="deleteAffectsOpenFile" class="text-body-2 text-warning mb-2">{{ $t('当前正在编辑的文件也在删除范围内，未保存的修改会一并丢失。') }}</p>
+        <p class="text-caption">{{ $t('此操作不可恢复。') }}</p>
       </v-card-text>
       <v-card-actions class="px-5 pb-4">
         <v-spacer />
-        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
-        <v-btn color="error" variant="tonal" :loading="deleting" @click="confirmDelete">删除</v-btn>
+        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">{{ $t('取消') }}</v-btn>
+        <v-btn color="error" variant="tonal" :loading="deleting" @click="confirmDelete">{{ $t('删除') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 
   <v-dialog v-model="confirmOpen" max-width="420">
     <v-card class="surface-card">
-      <v-card-title class="px-5 pt-5">放弃未保存的修改？</v-card-title>
+      <v-card-title class="px-5 pt-5">{{ $t('放弃未保存的修改？') }}</v-card-title>
       <v-card-text class="px-5 text-medium-emphasis">
         「{{ activeName }}」还有未保存的内容，继续操作会丢失这些修改。
       </v-card-text>
       <v-card-actions class="px-5 pb-4">
         <v-spacer />
-        <v-btn variant="text" @click="confirmOpen = false">取消</v-btn>
-        <v-btn color="warning" variant="tonal" @click="discardAndContinue">放弃修改</v-btn>
+        <v-btn variant="text" @click="confirmOpen = false">{{ $t('取消') }}</v-btn>
+        <v-btn color="warning" variant="tonal" @click="discardAndContinue">{{ $t('放弃修改') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -315,15 +295,15 @@
 
   <v-dialog v-model="commitOpen" max-width="500" :persistent="committing">
     <v-card>
-      <v-card-title>提交版本</v-card-title>
+      <v-card-title>{{ $t('提交版本') }}</v-card-title>
       <v-card-text>
         <p class="mb-3 text-body-2">
           {{ versionSource === 'snapshot'
             ? '保存当前目录中脚本及依赖的快照。清单相对于上一次提交，不自动发布。'
             : '提交仓库中所有 Git 改动（包括新增和删除，不含 Git 忽略的未跟踪文件）。只创建本地提交，不推送，也不发布。' }}
         </p>
-        <v-alert v-if="dirty" type="warning" variant="tonal" class="mb-3">当前脚本尚未保存。请先关闭弹窗并保存。</v-alert>
-        <p v-if="checkingChanges" class="mb-3" role="status">正在检查改动…</p>
+        <v-alert v-if="dirty" type="warning" variant="tonal" class="mb-3">{{ $t('当前脚本尚未保存。请先关闭弹窗并保存。') }}</v-alert>
+        <p v-if="checkingChanges" class="mb-3" role="status">{{ $t('正在检查改动…') }}</p>
         <v-alert v-else-if="changesError" type="error" variant="tonal" class="mb-3">{{ changesError }}</v-alert>
         <template v-else-if="changedPaths.length">
           <p class="text-body-2">待提交：{{ changedPaths.length }} 个文件</p>
@@ -333,16 +313,16 @@
             </li>
           </ul>
         </template>
-        <p v-else class="mb-3 text-body-2">没有可提交的改动。</p>
-        <v-textarea v-model="commitMessage" label="提交说明" maxlength="1000" rows="3" auto-grow max-rows="6" autofocus
+        <p v-else class="mb-3 text-body-2">{{ $t('没有可提交的改动。') }}</p>
+        <v-textarea v-model="commitMessage" :label="$t('提交说明')" maxlength="1000" rows="3" auto-grow max-rows="6" autofocus
           :disabled="committing || checkingChanges || !changedPaths.length" :error-messages="commitError" />
       </v-card-text>
       <v-card-actions>
-        <v-btn :disabled="committing || checkingChanges" @click="refreshChanges()">刷新清单</v-btn>
+        <v-btn :disabled="committing || checkingChanges" @click="refreshChanges()">{{ $t('刷新清单') }}</v-btn>
         <v-spacer />
-        <v-btn :disabled="committing" @click="commitOpen = false">取消</v-btn>
+        <v-btn :disabled="committing" @click="commitOpen = false">{{ $t('取消') }}</v-btn>
         <v-btn color="primary" variant="flat" :loading="committing" :disabled="!canCommit"
-          @click="commitVersion">提交</v-btn>
+          @click="commitVersion">{{ $t('提交') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -363,7 +343,9 @@ import ScriptReleaseDialog from '@/components/ScriptReleaseDialog.vue'
 import type { GitVersion, ScriptChanges, ScriptFilters, ScriptSummary, ScriptVersionSource } from '@/types'
 import { formatBytes, formatDateTime, formatRelative } from '@/utils/format'
 import { scriptChangeLabels } from '@/utils/scriptVersions'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const scripts = ref<ScriptSummary[]>([])
 const hiddenCount = ref(0)
 const { smAndDown: compact } = useDisplay()
@@ -535,7 +517,7 @@ const filterInvalid = computed(() => {
   }
   for (const raw of filterText.value.split('\n')) {
     const pattern = raw.trim()
-    if (pattern && pattern.replaceAll('/', '') === '') return '单条规则不能只包含 /。'
+    if (pattern && pattern.replaceAll('/', '') === '') return t('单条规则不能只包含 /。')
     if (pattern.length > MAX_HIDE_PATTERN_CHARS) {
       return `单条规则不能超过 ${MAX_HIDE_PATTERN_CHARS} 个字符。`
     }
@@ -561,8 +543,8 @@ async function saveFilters(): Promise<void> {
 }
 
 const currentReleaseTitle = computed(() => releasedVersion.value
-  ? `当前版本：${releasedVersion.value.summary || '（无版本说明）'} · 版本 ID：${releasedVersion.value.id}${releasePublishedAt.value ? ` · 发布于 ${formatDateTime(releasePublishedAt.value)}` : ''}`
-  : '当前空间尚无已发布版本')
+  ? `当前版本：${releasedVersion.value.summary || t('（无版本说明）')} · 版本 ID：${releasedVersion.value.id}${releasePublishedAt.value ? ` · 发布于 ${formatDateTime(releasePublishedAt.value)}` : ''}`
+  : t('当前空间尚无已发布版本'))
 
 const dirty = computed(() => activeName.value !== null && content.value !== savedContent.value)
 const canCommit = computed(() => !dirty.value && !saving.value && !checkingChanges.value &&
@@ -570,7 +552,7 @@ const canCommit = computed(() => !dirty.value && !saving.value && !checkingChang
 const currentSize = computed(() => new TextEncoder().encode(content.value).length)
 
 const directoryOptions = computed(() => [
-  { title: '根目录', value: '' },
+  { title: t('根目录'), value: '' },
   ...directories.value.map((name) => ({ title: name, value: name })),
 ])
 
@@ -626,7 +608,7 @@ const visibleEntries = computed(() => {
 let pendingAction: (() => void | Promise<void>) | null = null
 
 function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : '请求失败'
+  return err instanceof Error ? err.message : t('请求失败')
 }
 
 function parentPath(name: string): string {
@@ -808,11 +790,11 @@ async function createEntry(): Promise<void> {
   if (creating.value) return
   const name = newName.value.trim()
   if (!name) {
-    createError.value = createKind.value === 'directory' ? '请输入目录名' : '请输入文件名'
+    createError.value = createKind.value === 'directory' ? t('请输入目录名') : t('请输入文件名')
     return
   }
   if (/[\\/:]/.test(name)) {
-    createError.value = '请输入名称，使用「保存位置」选择上级目录'
+    createError.value = t('请输入名称，使用「保存位置」选择上级目录')
     return
   }
 
@@ -861,11 +843,11 @@ async function confirmRename(): Promise<void> {
   if (!target || renaming.value) return
   const name = renameName.value.trim()
   if (!name) {
-    renameError.value = '请输入名称'
+    renameError.value = t('请输入名称')
     return
   }
   if (/[\\/:]/.test(name)) {
-    renameError.value = '名称不能包含路径分隔符，使用「所在目录」选择位置'
+    renameError.value = t('名称不能包含路径分隔符，使用「所在目录」选择位置')
     return
   }
   const to = renameParent.value ? `${renameParent.value}/${name}` : name
@@ -883,7 +865,7 @@ async function confirmRename(): Promise<void> {
     const loaded = await loadList()
     renameOpen.value = false
     if (!loaded) {
-      notify(error.value ?? '重命名后刷新列表失败', 'error')
+      notify(error.value ?? t('重命名后刷新列表失败'), 'error')
       return
     }
     notify(`已重命名为 ${renamed.name}`)
@@ -923,7 +905,7 @@ async function confirmDelete(): Promise<void> {
     else await scriptsApi.delete(target.name)
     const loaded = await loadList()
     if (!loaded) {
-      notify(error.value ?? '删除后刷新列表失败', 'error')
+      notify(error.value ?? t('删除后刷新列表失败'), 'error')
       return
     }
     if (deleteAffectsOpenFile.value) {
@@ -933,7 +915,7 @@ async function confirmDelete(): Promise<void> {
       savedModifiedAt.value = ''
     }
     deleteOpen.value = false
-    notify(`已删除${target.directory ? '目录' : '脚本'} ${target.name}`)
+    notify(`已删除${target.directory ? t('目录') : t('脚本')} ${target.name}`)
   } catch (err) {
     notify(messageOf(err), 'error')
   } finally {

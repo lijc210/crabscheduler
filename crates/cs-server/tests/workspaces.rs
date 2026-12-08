@@ -89,7 +89,7 @@ async fn console_app(
     console: cs_server::state::AppState,
 ) -> Router {
     let auth = common::auth(&console.store).await;
-    common::authenticated(http::workspace_router(catalog, states, auth, console)).await
+    common::authenticated(http::workspace_router(catalog, states, auth, console).0).await
 }
 
 #[tokio::test]
@@ -560,16 +560,17 @@ async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
         S::CREATED,
     )
     .await;
-    let entry = post(&app, "/backups/tasks", Value::Null, S::OK).await;
+    let entry = post(&app, "/backups/bundles", Value::Null, S::OK).await;
     let file = get(
         &app,
-        &format!("/backups/tasks/{}", entry["id"].as_str().unwrap()),
+        &format!("/backups/bundles/{}", entry["id"].as_str().unwrap()),
     )
     .await;
+    // A stored backup is the same all-categories bundle as the export.
     assert!(file["content"]
         .as_str()
         .unwrap()
-        .contains("crabscheduler.io/backup/v1"));
+        .contains("crabscheduler.io/backup-bundle/v1"));
 
     let document = json!({
         "apiVersion":"crabscheduler.io/backup/v1",
@@ -634,10 +635,10 @@ async fn workflow_backups_keep_dependencies_and_chain_legacy_documents() {
     assert_eq!(steps[2]["dependsOn"].as_array().unwrap().len(), 2);
     assert_eq!(steps[2]["agentIds"].as_array().unwrap().len(), 1);
 
-    let entry = post(&app, "/backups/workflows", Value::Null, S::OK).await;
+    let entry = post(&app, "/backups/bundles", Value::Null, S::OK).await;
     let file = get(
         &app,
-        &format!("/backups/workflows/{}", entry["id"].as_str().unwrap()),
+        &format!("/backups/bundles/{}", entry["id"].as_str().unwrap()),
     )
     .await;
     assert!(file["content"].as_str().unwrap().contains("dependsOn"));
@@ -1683,10 +1684,10 @@ async fn task_backups_export_and_restore_job_groups() {
     let job_id = job["id"].as_str().unwrap().to_owned();
     assert_eq!(job["groupName"], "Ops");
 
-    let entry = post(&app, "/backups/tasks", Value::Null, S::OK).await;
+    let entry = post(&app, "/backups/bundles", Value::Null, S::OK).await;
     let document = get(
         &app,
-        &format!("/backups/tasks/{}", entry["id"].as_str().unwrap()),
+        &format!("/backups/bundles/{}", entry["id"].as_str().unwrap()),
     )
     .await;
     let content = document["content"].as_str().unwrap();
@@ -2161,31 +2162,21 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
     .await;
     assert_eq!(resident["resident"], true, "{resident}");
 
-    // The exported YAML carries the variables and the callback reference.
-    let entry = post(&app, "/backups/tasks", Value::Null, S::OK).await;
-    let tasks_file = get(
+    // The exported bundle carries the variables and the callback reference.
+    let entry = post(&app, "/backups/bundles", Value::Null, S::OK).await;
+    let backup_file = get(
         &app,
-        &format!("/backups/tasks/{}", entry["id"].as_str().unwrap()),
+        &format!("/backups/bundles/{}", entry["id"].as_str().unwrap()),
     )
     .await;
-    let tasks_yaml = tasks_file["content"].as_str().unwrap();
+    let backup_yaml = backup_file["content"].as_str().unwrap();
     for expected in ["APP_ENV", "API_SECRET", "secret-value", hook_id.as_str()] {
         assert!(
-            tasks_yaml.contains(expected),
-            "task backup should contain {expected}: {tasks_yaml}"
+            backup_yaml.contains(expected),
+            "task backup should contain {expected}: {backup_yaml}"
         );
     }
-
-    let entry = post(&app, "/backups/settings", Value::Null, S::OK).await;
-    let settings_file = get(
-        &app,
-        &format!("/backups/settings/{}", entry["id"].as_str().unwrap()),
-    )
-    .await;
-    assert!(settings_file["content"]
-        .as_str()
-        .unwrap()
-        .contains("https://example.com/hook"));
+    assert!(backup_yaml.contains("https://example.com/hook"));
 
     // Settings are restorable server-side now, callbacks keep their identifier.
     let settings_document = json!({
@@ -2288,7 +2279,7 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
     assert_eq!(names, ["scheduled-env"], "{jobs}");
     // The variables came back with the task, not just with the file.
     assert_eq!(jobs[0]["execution"]["env"]["API_SECRET"], "secret-value");
-    assert_eq!(jobs[0]["notification"]["webhookId"], hook_id);
+    assert_eq!(jobs[0]["notification"]["webhooks"][0]["webhookId"], hook_id);
 
     let second = post(
         &app,

@@ -81,6 +81,7 @@ pub fn router(state: AppState, console: ConsoleAuth) -> Router {
         console,
         state,
     )
+    .0
 }
 
 fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id: String) -> Router {
@@ -334,7 +335,7 @@ pub fn workspace_router(
     states: Workspaces,
     console: ConsoleAuth,
     console_state: AppState,
-) -> Router {
+) -> (Router, WorkspaceRegistry) {
     // Console/health/agent-auth routes run on this state. It is the default
     // workspace's state once one exists; on a fresh installation it is a
     // workspace-less state backed by the primary database.
@@ -375,7 +376,7 @@ pub fn workspace_router(
         .route_layer(middleware::from_fn(console::require_admin))
         .with_state(console.clone());
     let backup_service = BackupService::new(
-        (*states).clone(),
+        registry.clone(),
         default.clone(),
         default.config.backup_dir.clone(),
         console.clone(),
@@ -388,7 +389,7 @@ pub fn workspace_router(
             ),
         )
         .route(
-            "/backups/{kind}",
+            "/backups/bundles",
             get(list_backups)
                 .merge(post(create_backup).layer(middleware::from_fn(auth::require_same_origin)))
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -399,7 +400,7 @@ pub fn workspace_router(
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
                 .layer(middleware::from_fn(auth::require_same_origin)),
         )
-        .route("/backups/{kind}/{id}", get(read_backup))
+        .route("/backups/bundles/{id}", get(read_backup))
         .route(
             "/backups/{kind}/restore",
             post(restore_backup)
@@ -625,7 +626,7 @@ pub fn workspace_router(
         app = app.route("/", get(root_hint));
     }
 
-    app
+    (app, registry)
 }
 
 #[utoipa::path(
@@ -691,18 +692,14 @@ async fn save_backup_policy(
 
 async fn list_backups(
     State(backups): State<BackupService>,
-    Path(kind): Path<String>,
 ) -> Result<Json<Vec<crate::backups::BackupEntry>>, ApiError> {
-    let kind = kind.parse::<BackupKind>()?;
-    Ok(Json(backups.list(kind).await?))
+    Ok(Json(backups.list().await?))
 }
 
 async fn create_backup(
     State(backups): State<BackupService>,
-    Path(kind): Path<String>,
 ) -> Result<Json<crate::backups::BackupEntry>, ApiError> {
-    let kind = kind.parse::<BackupKind>()?;
-    Ok(Json(backups.create(kind).await?))
+    Ok(Json(backups.create().await?))
 }
 
 async fn create_backup_bundle(
@@ -713,10 +710,9 @@ async fn create_backup_bundle(
 
 async fn read_backup(
     State(backups): State<BackupService>,
-    Path((kind, id)): Path<(String, String)>,
+    Path(id): Path<String>,
 ) -> Result<Json<crate::backups::BackupFile>, ApiError> {
-    let kind = kind.parse::<BackupKind>()?;
-    Ok(Json(backups.read(kind, &id).await?))
+    Ok(Json(backups.read(&id).await?))
 }
 
 async fn restore_backup(

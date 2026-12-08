@@ -2,13 +2,11 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">{{ pageTitle }}</h1>
-      <div class="page-subtitle">{{ recordKindLabel }}的运行历史，点击行查看输出详情</div>
+      <div class="page-subtitle">{{ $t('') }}{{ recordKindLabel }}{{ $t('的运行历史，点击行查看输出详情') }}</div>
     </div>
     <div class="d-flex align-center flex-wrap ga-2">
       <RefreshIntervalSelect v-model="refreshSecs" />
-      <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">
-        刷新
-      </v-btn>
+      <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" @click="load">{{ $t('刷新') }}</v-btn>
     </div>
   </div>
 
@@ -32,9 +30,9 @@
         :items="jobOptions"
         item-title="title"
         item-value="value"
-        label="任务"
-        placeholder="输入任务名称搜索"
-        no-data-text="没有匹配的任务"
+        :label="$t('任务')"
+        :placeholder="$t('输入任务名称搜索')"
+        :no-data-text="$t('没有匹配的任务')"
         density="compact"
         variant="outlined"
         hide-details
@@ -43,7 +41,7 @@
       <v-select
         v-model="filterAgent"
         :items="agentOptions"
-        label="节点"
+        :label="$t('节点')"
         density="compact"
         variant="outlined"
         hide-details
@@ -54,7 +52,7 @@
         :items="statusOptions"
         item-title="title"
         item-value="value"
-        label="状态"
+        :label="$t('状态')"
         density="compact"
         variant="outlined"
         hide-details
@@ -66,13 +64,13 @@
   <v-card class="surface-card">
     <div v-if="canWriteWorkspace && selectedIds.length" class="bulk-bar d-flex flex-wrap align-center ga-2 px-5 pt-4">
       <v-icon icon="mdi-check-circle-outline" color="primary" size="18" />
-      <span class="text-body-2">已选 {{ selectedIds.length }} 条</span>
-      <v-btn size="small" variant="text" @click="clearSelection">取消选择</v-btn>
+      <span class="text-body-2">{{ $t('已选') }} {{ selectedIds.length }} {{ $t('条') }}</span>
+      <v-btn size="small" variant="text" @click="clearSelection">{{ $t('取消选择') }}</v-btn>
       <v-spacer />
       <v-btn size="small" color="error" variant="tonal" prepend-icon="mdi-delete-sweep-outline"
-        @click="bulkDeleteOpen = true">批量删除</v-btn>
+        @click="bulkDeleteOpen = true">{{ $t('批量删除') }}</v-btn>
     </div>
-    <ResponsiveTable label="执行记录列表">
+    <ResponsiveTable :label="$t('执行记录列表')">
       <thead>
         <tr>
           <th v-if="canWriteWorkspace" class="text-left run-select-cell">
@@ -81,18 +79,18 @@
               :model-value="allSelected"
               :indeterminate="someSelected"
               :disabled="selectableRuns.length === 0"
-              aria-label="选择本页可删除的记录"
+              :aria-label="$t('选择本页可删除的记录')"
               @update:model-value="toggleAll"
             />
           </th>
-          <th class="text-left">任务</th>
-          <th class="text-left">状态</th>
-          <th class="text-left">触发</th>
-          <th class="text-left">节点</th>
-          <th class="text-left">开始时间</th>
-          <th class="text-left">耗时</th>
-          <th class="text-left">退出码</th>
-          <th v-if="canWriteWorkspace" class="text-left">操作</th>
+          <th class="text-left">{{ $t('任务') }}</th>
+          <th class="text-left">{{ $t('状态') }}</th>
+          <th class="text-left">{{ $t('触发') }}</th>
+          <th class="text-left">{{ $t('节点') }}</th>
+          <th class="text-left">{{ $t('开始时间') }}</th>
+          <th class="text-left">{{ $t('耗时') }}</th>
+          <th class="text-left">{{ $t('退出码') }}</th>
+          <th v-if="canWriteWorkspace" class="text-left">{{ $t('操作') }}</th>
         </tr>
       </thead>
       <tbody role="rowgroup">
@@ -110,7 +108,7 @@
               density="compact"
               :model-value="selectedIds.includes(run.id)"
               :disabled="!isDeletable(run)"
-              :aria-label="`选择执行记录 ${run.id}`"
+              :aria-label="$t('选择执行记录') + ' ' + run.id"
               @update:model-value="toggleRow(run)"
             />
           </td>
@@ -124,37 +122,37 @@
             </router-link>
             <div class="text-caption text-medium-emphasis mono">{{ run.id.slice(0, 8) }}</div>
           </td>
-          <td role="cell" data-label="状态">
+          <td role="cell" :data-label="$t('状态')">
             <StatusChip :status="run.status" />
-            <div v-if="run.attempt > 1" class="text-caption text-medium-emphasis">第 {{ run.attempt }} 次</div>
+            <div v-if="run.attempt > 1" class="text-caption text-medium-emphasis">{{ $t('第') }} {{ run.attempt }} {{ $t('次') }}</div>
           </td>
-          <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
-          <td role="cell" data-label="节点" class="text-medium-emphasis"
+          <td role="cell" :data-label="$t('触发')" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
+          <td role="cell" :data-label="$t('节点')" class="text-medium-emphasis"
             :title="run.agentId ?? run.targetAgentId ?? undefined">
             {{ agentLabel(run) }}
           </td>
-          <td role="cell" data-label="开始时间" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
-          <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
-          <td role="cell" data-label="退出码" class="mono text-medium-emphasis">
+          <td role="cell" :data-label="$t('开始时间')" class="text-medium-emphasis">{{ formatDateTime(run.startedAt) }}</td>
+          <td role="cell" :data-label="$t('耗时')" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
+          <td role="cell" :data-label="$t('退出码')" class="mono text-medium-emphasis">
             <div>
               <span>{{ run.exitCode ?? '—' }}</span>
               <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
-                @click.stop="openRun(run)">查看输出</v-btn>
+                @click.stop="openRun(run)">{{ $t('查看输出') }}</v-btn>
             </div>
           </td>
-          <td v-if="canWriteWorkspace" role="cell" data-label="操作">
+          <td v-if="canWriteWorkspace" role="cell" :data-label="$t('操作')">
             <v-btn icon="mdi-delete-outline" variant="text" size="small" color="error"
               :disabled="run.status === 'queued' || run.status === 'running'"
-              :aria-label="`删除执行记录 ${run.id}`"
+              :aria-label="$t('删除执行记录') + ' ' + run.id"
               :title="run.status === 'queued' || run.status === 'running'
-                ? '请先取消或等待执行结束后再删除'
-                : '删除这条执行记录及其输出'"
+                ? $t('请先取消或等待执行结束后再删除')
+                : $t('删除这条执行记录及其输出')"
               @click.stop="openDelete(run)" />
           </td>
         </tr>
         <tr v-if="!loading && runs.length === 0" role="row">
           <td :colspan="canWriteWorkspace ? 9 : 7" role="cell">
-            <div class="empty-hint">没有符合条件的{{ recordKindLabel }}记录。</div>
+            <div class="empty-hint">{{ $t('没有符合条件的') }}{{ recordKindLabel }}{{ $t('记录。') }}</div>
           </td>
         </tr>
       </tbody>
@@ -162,12 +160,12 @@
 
     <v-card-actions class="px-5 pb-4">
       <span class="text-caption text-medium-emphasis">
-        第 {{ page }} / {{ pages }} 页 · 共 {{ total }} 条
+        {{ $t('第') }} {{ page }} / {{ pages }} {{ $t('页') }} · {{ $t('共') }} {{ total }} {{ $t('条') }}
       </span>
       <v-spacer />
       <v-btn
         icon="mdi-chevron-left"
-        aria-label="上一页"
+        :aria-label="$t('上一页')"
         variant="text"
         size="small"
         :disabled="offset === 0"
@@ -175,7 +173,7 @@
       />
       <v-btn
         icon="mdi-chevron-right"
-        aria-label="下一页"
+        :aria-label="$t('下一页')"
         variant="text"
         size="small"
         :disabled="offset + limit >= total"
@@ -188,34 +186,34 @@
 
   <v-dialog v-model="deleteOpen" max-width="460" :persistent="deleting">
     <v-card class="surface-card">
-      <v-card-title class="px-5 pt-5">删除执行记录？</v-card-title>
+      <v-card-title class="px-5 pt-5">{{ $t('删除执行记录？') }}</v-card-title>
       <v-card-text class="px-5 text-medium-emphasis">
         <p class="text-body-2 mb-2">
-          任务「{{ runToDelete?.jobName ?? runToDelete?.jobId }}」· {{ runToDelete?.id.slice(0, 8) }}<br />
+          {{ $t('任务「') }}{{ runToDelete?.jobName ?? runToDelete?.jobId }}{{ $t('」·') }} {{ runToDelete?.id.slice(0, 8) }}<br />
           {{ runToDelete ? formatDateTime(runToDelete.startedAt) : '' }}
         </p>
-        <p class="text-body-2">删除后该记录及其输出日志将永久消失，无法恢复。</p>
+        <p class="text-body-2">{{ $t('删除后该记录及其输出日志将永久消失，无法恢复。') }}</p>
       </v-card-text>
       <v-card-actions class="px-5 pb-4">
         <v-spacer />
-        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">取消</v-btn>
-        <v-btn color="error" variant="tonal" :loading="deleting" @click="confirmDelete">删除</v-btn>
+        <v-btn variant="text" :disabled="deleting" @click="deleteOpen = false">{{ $t('取消') }}</v-btn>
+        <v-btn color="error" variant="tonal" :loading="deleting" @click="confirmDelete">{{ $t('删除') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 
   <v-dialog v-model="bulkDeleteOpen" max-width="480" :persistent="bulkDeleting">
     <v-card class="surface-card">
-      <v-card-title class="px-5 pt-5">批量删除 {{ selectedIds.length }} 条执行记录？</v-card-title>
+      <v-card-title class="px-5 pt-5">{{ $t('批量删除') }} {{ selectedIds.length }} {{ $t('条执行记录？') }}</v-card-title>
       <v-card-text class="px-5 text-medium-emphasis">
-        <p class="text-body-2 mb-2">删除后这些记录及其输出日志将永久消失，无法恢复。</p>
-        <p class="text-body-2">排队中或运行中的记录会自动跳过，不会中断正在执行的任务。</p>
+        <p class="text-body-2 mb-2">{{ $t('删除后这些记录及其输出日志将永久消失，无法恢复。') }}</p>
+        <p class="text-body-2">{{ $t('排队中或运行中的记录会自动跳过，不会中断正在执行的任务。') }}</p>
       </v-card-text>
       <v-card-actions class="px-5 pb-4">
         <v-spacer />
-        <v-btn variant="text" :disabled="bulkDeleting" @click="bulkDeleteOpen = false">取消</v-btn>
+        <v-btn variant="text" :disabled="bulkDeleting" @click="bulkDeleteOpen = false">{{ $t('取消') }}</v-btn>
         <v-btn color="error" variant="tonal" :loading="bulkDeleting" @click="confirmBulkDelete">
-          删除 {{ selectedIds.length }} 条
+          {{ $t('删除') }} {{ selectedIds.length }} {{ $t('条') }}
         </v-btn>
       </v-card-actions>
     </v-card>
@@ -240,7 +238,9 @@ import StatusChip from '@/components/StatusChip.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import type { AgentOverview, JobRun, JobView, RunStatus } from '@/types'
 import { formatDateTime, formatDuration, triggerLabel } from '@/utils/format'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const runs = ref<JobRun[]>([])
 const total = ref(0)
 const loading = ref(false)
@@ -258,7 +258,7 @@ const route = useRoute()
 
 /// 常驻任务记录与定时任务记录共用本视图，只按任务类型区分数据。
 const isDaemonView = computed(() => route.name === 'daemon-runs')
-const recordKindLabel = computed(() => (isDaemonView.value ? '常驻任务' : '定时任务'))
+const recordKindLabel = computed(() => (isDaemonView.value ? t('常驻任务') : t('定时任务')))
 /// Matches the tab that is selected, and the route meta used by the app bar.
 const pageTitle = computed(() => `${recordKindLabel.value}记录`)
 
@@ -292,18 +292,18 @@ function notify(message: string, color: 'success' | 'error' = 'success') {
   snackbar.open = true
 }
 
-const statusOptions = [
-  { title: '全部状态', value: '' },
-  { title: '排队中', value: 'queued' },
-  { title: '运行中', value: 'running' },
-  { title: '成功', value: 'succeeded' },
-  { title: '失败', value: 'failed' },
-  { title: '超时', value: 'timeout' },
-  { title: '已取消', value: 'canceled' },
-]
+const statusOptions = computed(() => [
+  { title: t('全部状态'), value: '' },
+  { title: t('排队中'), value: 'queued' },
+  { title: t('运行中'), value: 'running' },
+  { title: t('成功'), value: 'succeeded' },
+  { title: t('失败'), value: 'failed' },
+  { title: t('超时'), value: 'timeout' },
+  { title: t('已取消'), value: 'canceled' },
+])
 
 const jobOptions = computed(() => [
-  { title: '全部任务', value: '' },
+  { title: t('全部任务'), value: '' },
   // 只列出与当前标签同类型的任务，避免选中后必然得到空列表。
   ...jobs.value
     .filter((job) => job.resident === isDaemonView.value)
@@ -320,7 +320,7 @@ function agentLabel(run: JobRun) {
 }
 const agentOptions = computed(() => {
   const options = [
-    { title: '全部节点', value: '' },
+    { title: t('全部节点'), value: '' },
     ...agents.value.map((agent) => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id })),
   ]
   if (filterAgent.value && !options.some((option) => option.value === filterAgent.value)) {
@@ -331,7 +331,7 @@ const agentOptions = computed(() => {
 
 watch(() => [route.query.agentId, route.query.status], ([agentId, status]) => {
   filterAgent.value = typeof agentId === 'string' ? agentId : ''
-  filterStatus.value = statusOptions.find((option) => option.value === status)?.value ?? ''
+  filterStatus.value = statusOptions.value.find((option) => option.value === status)?.value ?? ''
 }, { immediate: true })
 
 let requestId = 0
@@ -452,7 +452,7 @@ async function confirmDelete() {
   try {
     await runsApi.remove(run.id)
     deleteOpen.value = false
-    notify('执行记录已删除')
+    notify(t('执行记录已删除'))
     await reloadAfterDeletion()
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')

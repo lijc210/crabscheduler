@@ -93,7 +93,7 @@ async fn cookie_transport_policy_is_reported_at_login() {
         let auth = http::ConsoleAuth::new(console.store.clone(), "admin", PASSWORD.into(), secure)
             .await
             .unwrap();
-        http::workspace_router(catalog, states, auth, console)
+        http::workspace_router(catalog, states, auth, console).0
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -172,7 +172,7 @@ async fn development_console_accepts_local_requests_without_a_session() {
     ]);
     let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let auth = http::ConsoleAuth::local_development(console.store.clone(), "admin", false).unwrap();
-    let app = http::workspace_router(catalog, states, auth, console);
+    let app = http::workspace_router(catalog, states, auth, console).0;
     let spec = app
         .clone()
         .oneshot(
@@ -277,7 +277,7 @@ async fn development_console_on_a_lan_listener_accepts_ip_hosts_only() {
     ]);
     let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let auth = http::ConsoleAuth::local_development(console.store.clone(), "admin", true).unwrap();
-    let app = http::workspace_router(catalog, states, auth, console);
+    let app = http::workspace_router(catalog, states, auth, console).0;
 
     // A literal address reaches the console when dev mode is bound off loopback.
     let me = send(
@@ -336,7 +336,7 @@ async fn accounts_enforce_permissions_and_revoke_sessions() {
     let auth = http::ConsoleAuth::new(console.store.clone(), "admin", ADMIN_PASSWORD.into(), true)
         .await
         .unwrap();
-    let app = http::workspace_router(catalog, states, auth, console);
+    let app = http::workspace_router(catalog, states, auth, console).0;
 
     send(&app, "GET", "/health", Value::Null, &[], S::OK).await;
     for path in [
@@ -682,7 +682,7 @@ async fn start_app(config: Config) -> Router {
     )
     .await
     .unwrap();
-    http::workspace_router(catalog, states, auth, console)
+    http::workspace_router(catalog, states, auth, console).0
 }
 
 #[tokio::test]
@@ -731,11 +731,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         .await,
     )
     .await;
-    assert_eq!(defaults["webhookId"], Value::Null);
-    assert_eq!(
-        defaults["events"],
-        json!(["started", "succeeded", "failed"])
-    );
+    assert_eq!(defaults["webhooks"], json!([]));
     send(
         &app,
         "PUT",
@@ -987,7 +983,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         &app,
         "PUT",
         "/settings/webhook-defaults",
-        json!({"webhookId":hook_id,"events":["started","failed"]}),
+        json!({"webhooks":[{"webhookId":hook_id,"events":["started","failed"]}]}),
         &admin,
         S::OK,
     )
@@ -1026,13 +1022,16 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         .await,
     )
     .await;
-    assert_eq!(defaults["webhookId"], *hook_id);
-    assert_eq!(defaults["events"], json!(["started", "failed"]));
+    assert_eq!(defaults["webhooks"][0]["webhookId"], *hook_id);
+    assert_eq!(
+        defaults["webhooks"][0]["events"],
+        json!(["started", "failed"])
+    );
     send(
         &app,
         "PUT",
         "/settings/webhook-defaults",
-        json!({"webhookId":"00000000-0000-0000-0000-000000000000","events":["started"]}),
+        json!({"webhooks":[{"webhookId":"00000000-0000-0000-0000-000000000000","events":["started"]}]}),
         &admin,
         S::BAD_REQUEST,
     )
@@ -1053,6 +1052,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     )
     .await;
     assert_eq!(options, json!([{"id":hook_id,"name":"Alerts"}]));
+    // 旧格式的单渠道通知也能创建，读取时归一为列表。
     let job = json!({"name":"test job","command":"echo ok","scheduleKind":"manual",
         "notification":{"webhookId":hook_id,"events":["failed"]}});
     let jobs = "/workspaces/ops/jobs";
@@ -1071,7 +1071,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     let job = json_body(send(&app, "POST", jobs, job, &member, S::CREATED).await).await;
     assert_eq!(
         job["notification"],
-        json!({"webhookId":hook_id,"events":["failed"]})
+        json!({"webhooks":[{"webhookId":hook_id,"events":["failed"]}]})
     );
     send(
         &app,
@@ -1095,7 +1095,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         &app,
         "PUT",
         "/settings/webhook-defaults",
-        json!({"webhookId":hook_id,"events":["started","failed"]}),
+        json!({"webhooks":[{"webhookId":hook_id,"events":["started","failed"]}]}),
         &admin,
         S::OK,
     )
@@ -1164,8 +1164,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
         .await,
     )
     .await;
-    assert_eq!(defaults["webhookId"], Value::Null);
-    assert_eq!(defaults["events"], json!(["started", "failed"]));
+    assert_eq!(defaults["webhooks"], json!([]));
 }
 
 #[tokio::test]

@@ -5,8 +5,8 @@ use cs_core::api::{AgentRegisterRequest, AgentReleaseStatus, ExecutionRuntime, T
 use cs_core::model::Labels;
 use cs_core::model::{
     Agent, DisableReason, Job, JobExecutionMode, JobGroup, JobNotification, JobRetryPolicy, JobRun,
-    NotificationEvent, RetryBackoff, RunStatus, ScheduleKind, TriggerKind, Workflow,
-    WorkflowRunStatus, WorkflowStep,
+    NotificationEvent, NotificationTarget, RetryBackoff, RunStatus, ScheduleKind, TriggerKind,
+    Workflow, WorkflowRunStatus, WorkflowStep,
 };
 use cs_core::release::{sha256, GitVersion, ReleaseFile, ReleaseManifest};
 use cs_server::store::{RunFilter, Store};
@@ -661,12 +661,14 @@ async fn workflow_ignores_legacy_targets_and_sends_one_workflow_notification() {
         schedule_expr: String::new(),
         enabled: true,
         notification: Some(JobNotification {
-            webhook_id: hook,
-            events: vec![
-                NotificationEvent::Started,
-                NotificationEvent::Succeeded,
-                NotificationEvent::Failed,
-            ],
+            webhooks: vec![NotificationTarget {
+                webhook_id: hook,
+                events: vec![
+                    NotificationEvent::Started,
+                    NotificationEvent::Succeeded,
+                    NotificationEvent::Failed,
+                ],
+            }],
         }),
         steps: vec![workflow_step(&job)],
         created_at: now,
@@ -1584,12 +1586,14 @@ async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
     let hook = Uuid::new_v4();
     job.max_concurrency = 5;
     job.notification = Some(JobNotification {
-        webhook_id: hook,
-        events: vec![
-            NotificationEvent::Started,
-            NotificationEvent::Succeeded,
-            NotificationEvent::Failed,
-        ],
+        webhooks: vec![NotificationTarget {
+            webhook_id: hook,
+            events: vec![
+                NotificationEvent::Started,
+                NotificationEvent::Succeeded,
+                NotificationEvent::Failed,
+            ],
+        }],
     });
     store.insert_job(&job).await.unwrap();
     let agent_id = register(&store, "notifier").await;
@@ -1635,7 +1639,7 @@ async fn webhook_events_follow_committed_run_transitions_and_survive_restart() {
         1
     );
     // An event excluded by the subscription is not queued.
-    job.notification.as_mut().unwrap().events = vec![NotificationEvent::Succeeded];
+    job.notification.as_mut().unwrap().webhooks[0].events = vec![NotificationEvent::Succeeded];
     store.save_job(&job).await.unwrap();
     create_run(&store, job.id).await.unwrap().unwrap();
     assert_eq!(

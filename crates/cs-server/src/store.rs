@@ -1557,24 +1557,33 @@ impl Store {
     pub async fn list_workflow_runs(
         &self,
         workflow_id: Option<Uuid>,
+        status: Option<WorkflowRunStatus>,
         limit: i64,
         offset: i64,
     ) -> CsResult<(Vec<WorkflowRun>, i64)> {
+        let status = status.map(|status| status.as_str());
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workflow_runs WHERE workspace_id = ? AND (? IS NULL OR workflow_id = ?)",
+            "SELECT COUNT(*) FROM workflow_runs WHERE workspace_id = ?
+             AND (? IS NULL OR workflow_id = ?) AND (? IS NULL OR status = ?)",
         )
         .bind(self.ws()?)
         .bind(workflow_id.map(|id| id.to_string()))
         .bind(workflow_id.map(|id| id.to_string()))
+        .bind(status)
+        .bind(status)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
         let rows = sqlx::query(
-            "SELECT * FROM workflow_runs WHERE workspace_id = ? AND (? IS NULL OR workflow_id = ?) ORDER BY queued_at DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM workflow_runs WHERE workspace_id = ?
+             AND (? IS NULL OR workflow_id = ?) AND (? IS NULL OR status = ?)
+             ORDER BY queued_at DESC LIMIT ? OFFSET ?",
         )
         .bind(self.ws()?)
         .bind(workflow_id.map(|id| id.to_string()))
         .bind(workflow_id.map(|id| id.to_string()))
+        .bind(status)
+        .bind(status)
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -1727,18 +1736,26 @@ impl Store {
 
     /// Counters for the "server node" page: total and online agents plus the
     /// runs currently occupying the queue.
+    ///
+    /// The console also renders this page before any workspace exists (a fresh
+    /// installation, or right after the first workspace was created without a
+    /// restart), where the handle has no workspace scope. Agents are global and
+    /// the panel describes the whole instance, so an unscoped handle counts the
+    /// runs of every workspace instead of failing with [`Store::ws`].
     pub async fn server_node_counts(&self) -> CsResult<ServerNodeCounts> {
-        let row = sqlx::query(
+        let scoped = self.workspace_id.is_some();
+        let predicate = if scoped { "workspace_id = ? AND " } else { "" };
+        let sql = format!(
             "SELECT (SELECT COUNT(*) FROM agents) AS total_agents,
                     (SELECT COUNT(*) FROM agents WHERE status = 'online') AS online_agents,
-                    (SELECT COUNT(*) FROM job_runs WHERE workspace_id = ? AND status = 'running') AS running_runs,
-                    (SELECT COUNT(*) FROM job_runs WHERE workspace_id = ? AND status = 'queued') AS queued_runs",
-        )
-        .bind(self.ws()?)
-        .bind(self.ws()?)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
+                    (SELECT COUNT(*) FROM job_runs WHERE {predicate}status = 'running') AS running_runs,
+                    (SELECT COUNT(*) FROM job_runs WHERE {predicate}status = 'queued') AS queued_runs",
+        );
+        let mut query = sqlx::query(&sql);
+        if let Some(workspace_id) = self.workspace_id {
+            query = query.bind(workspace_id).bind(workspace_id);
+        }
+        let row = query.fetch_one(&self.pool).await.map_err(db_err)?;
         Ok(ServerNodeCounts {
             total_agents: row.try_get("total_agents").map_err(db_err)?,
             online_agents: row.try_get("online_agents").map_err(db_err)?,
@@ -4325,6 +4342,19 @@ fn ensure_parent_dir(database_url: &str) -> CsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::takes_over_live_name;
+    use super::Store;
+
+    #[tokio::test]
+    async fn server_node_counts_tolerate_a_handle_without_workspace_scope() {
+        // A fresh installation starts the console on a workspace-less handle, and
+        // the settings page asks for these counters before any workspace exists.
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let counts = store.server_node_counts().await.unwrap();
+        assert_eq!(counts.total_agents, 0);
+        assert_eq!(counts.online_agents, 0);
+        assert_eq!(counts.running_runs, 0);
+        assert_eq!(counts.queued_runs, 0);
+    }
 
     #[test]
     fn a_name_held_online_by_another_host_is_reported() {

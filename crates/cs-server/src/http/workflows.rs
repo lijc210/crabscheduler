@@ -7,10 +7,12 @@ use cs_core::api::{
     TriggerWorkflowResponse, WorkflowRunPage, WorkflowView,
 };
 use cs_core::model::{
-    order_workflow_steps, JobExecutionMode, StepGraphError, TriggerKind, Workflow, WorkflowStep,
+    order_workflow_steps, JobExecutionMode, StepGraphError, TriggerKind, Workflow,
+    WorkflowRunStatus, WorkflowStep,
 };
 use cs_core::{schedule, CsError, CsResult};
 use serde::Deserialize;
+use std::str::FromStr;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
@@ -23,6 +25,8 @@ use super::{resolve_pagination, PaginationQuery};
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunsQuery {
     pub workflow_id: Option<Uuid>,
+    /// `queued` | `running` | `succeeded` | `failed` | `canceled`.
+    pub status: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -227,9 +231,16 @@ pub async fn list_runs(
         limit: query.limit,
         offset: query.offset,
     });
+    let status =
+        match query.status.as_deref().filter(|value| !value.is_empty()) {
+            Some(raw) => Some(WorkflowRunStatus::from_str(raw).map_err(|_| {
+                ApiError::bad_request(format!("invalid workflow run status `{raw}`"))
+            })?),
+            None => None,
+        };
     let (items, total) = state
         .store
-        .list_workflow_runs(query.workflow_id, limit, offset)
+        .list_workflow_runs(query.workflow_id, status, limit, offset)
         .await?;
     Ok(Json(WorkflowRunPage {
         items,

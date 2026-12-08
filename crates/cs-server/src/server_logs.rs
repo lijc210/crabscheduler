@@ -4,6 +4,9 @@
 //! in memory (the newest [`SERVER_LOG_BUFFER_LINES`] lines) and are cleared when
 //! the process restarts; stdout remains the durable destination chosen by the
 //! operator.
+//!
+//! Runtime logs are always written in English, independent of the console's
+//! display language. Do not introduce non-English text into `tracing` events.
 
 use std::collections::VecDeque;
 use std::error::Error;

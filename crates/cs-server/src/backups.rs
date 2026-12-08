@@ -17,7 +17,7 @@ use crate::http::ConsoleAuth;
 use crate::state::AppState;
 use crate::store::Store;
 use crate::webhooks::{self, Webhook};
-use crate::workspaces::Workspaces;
+use crate::workspaces::WorkspaceRegistry;
 
 const API_VERSION: &str = "crabscheduler.io/backup/v1";
 const MAX_INTERVAL_HOURS: u32 = 8_760;
@@ -25,7 +25,9 @@ const MAX_KEEP_COUNT: u32 = 100;
 
 #[derive(Clone)]
 pub struct BackupService {
-    states: Arc<Workspaces>,
+    /// Workspace registry: each export/restore takes a fresh snapshot, so
+    /// workspaces created after startup are included too.
+    registry: WorkspaceRegistry,
     /// Console state: available before the first workspace exists, so the
     /// policy endpoints keep working on a fresh installation.
     console: AppState,
@@ -157,7 +159,7 @@ impl BackupService {
     /// backup policy and console users, and it stays usable before the first
     /// workspace exists.
     pub fn new(
-        states: Workspaces,
+        registry: WorkspaceRegistry,
         console: AppState,
         directory: PathBuf,
         auth: ConsoleAuth,
@@ -172,7 +174,7 @@ impl BackupService {
             .unwrap_or_else(|| "admin".to_owned())
             .into();
         Self {
-            states: Arc::new(states),
+            registry,
             console,
             primary,
             auth,
@@ -191,25 +193,25 @@ impl BackupService {
                 ticker.tick().await;
                 match backups.policy().await {
                     Ok(policy) if policy.enabled => {
-                        for kind in BackupKind::ALL {
-                            let due = match backups.list(kind).await {
-                                Ok(entries) => entries.first().is_none_or(|latest| {
-                                    DateTime::parse_from_rfc3339(&latest.created_at)
-                                        .map(|last| {
-                                            Utc::now().signed_duration_since(last).num_hours()
-                                                >= i64::from(policy.interval_hours)
-                                        })
-                                        .unwrap_or(true)
-                                }),
-                                Err(error) => {
-                                    tracing::error!(kind = kind.as_str(), %error, "could not inspect scheduled backups");
-                                    false
-                                }
-                            };
-                            if due {
-                                if let Err(error) = backups.create(kind).await {
-                                    tracing::error!(kind = kind.as_str(), %error, "scheduled backup failed");
-                                }
+                        // 一次备份就是一份包含全部分类的 bundle 文件，所以到期
+                        // 判断与创建都只针对这一份。
+                        let due = match backups.list().await {
+                            Ok(entries) => entries.first().is_none_or(|latest| {
+                                DateTime::parse_from_rfc3339(&latest.created_at)
+                                    .map(|last| {
+                                        Utc::now().signed_duration_since(last).num_hours()
+                                            >= i64::from(policy.interval_hours)
+                                    })
+                                    .unwrap_or(true)
+                            }),
+                            Err(error) => {
+                                tracing::error!(%error, "could not inspect scheduled backups");
+                                false
+                            }
+                        };
+                        if due {
+                            if let Err(error) = backups.create().await {
+                                tracing::error!(%error, "scheduled backup failed");
                             }
                         }
                     }
@@ -262,33 +264,38 @@ impl BackupService {
         .execute(&self.primary.pool)
         .await
         .map_err(CsError::internal)?;
-        for kind in BackupKind::ALL {
-            self.prune(kind, policy.keep_count as usize).await?;
-        }
+        self.prune(policy.keep_count as usize).await?;
         self.policy().await
     }
 
-    pub async fn list(&self, kind: BackupKind) -> CsResult<Vec<BackupEntry>> {
+    /// Every stored backup: today's all-in-one `bundle-*.yaml` files plus any
+    /// legacy per-category files (`tasks-*.yaml` …) left by older versions, so
+    /// existing history stays restorable.
+    pub async fn list(&self) -> CsResult<Vec<BackupEntry>> {
         let mut entries = Vec::new();
         let mut dir = match tokio::fs::read_dir(self.directory.as_path()).await {
             Ok(dir) => dir,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
             Err(error) => return Err(CsError::internal(error)),
         };
-        let prefix = format!("{}-", kind.as_str());
         while let Some(item) = dir.next_entry().await.map_err(CsError::internal)? {
             let file_name = item.file_name().to_string_lossy().into_owned();
-            if !file_name.starts_with(&prefix) || !file_name.ends_with(".yaml") {
-                continue;
-            }
-            let Some(id) = file_name
-                .strip_suffix(".yaml")
-                .and_then(|stem| stem.strip_prefix(&prefix))
-                .and_then(|stem| stem.split_once('-').map(|(_, id)| id))
-            else {
+            let Some(stem) = file_name.strip_suffix(".yaml") else {
                 continue;
             };
-            if Uuid::parse_str(id).is_err() {
+            // `{kind}-{timestamp}-{id}.yaml`: the kind is one of the backup
+            // categories or `bundle`, the timestamp is fixed-width, and the id
+            // is a UUID.
+            let Some((kind, rest)) = stem.split_once('-') else {
+                continue;
+            };
+            if kind != "bundle" && !matches!(kind, "tasks" | "workflows" | "settings" | "users") {
+                continue;
+            }
+            let Some((timestamp, id)) = rest.split_once('-') else {
+                continue;
+            };
+            if timestamp.len() != 16 || !timestamp.ends_with('Z') || Uuid::parse_str(id).is_err() {
                 continue;
             }
             let metadata = item.metadata().await.map_err(CsError::internal)?;
@@ -299,7 +306,7 @@ impl BackupService {
                 .to_rfc3339();
             entries.push(BackupEntry {
                 id: id.to_owned(),
-                kind: kind.as_str().to_owned(),
+                kind: kind.to_owned(),
                 created_at,
                 size_bytes: metadata.len(),
                 file_name,
@@ -309,10 +316,10 @@ impl BackupService {
         Ok(entries)
     }
 
-    pub async fn read(&self, kind: BackupKind, id: &str) -> CsResult<BackupFile> {
+    pub async fn read(&self, id: &str) -> CsResult<BackupFile> {
         let id = Uuid::parse_str(id).map_err(|_| CsError::validation("无效的备份 ID"))?;
         let entry = self
-            .list(kind)
+            .list()
             .await?
             .into_iter()
             .find(|entry| entry.id == id.to_string())
@@ -326,12 +333,15 @@ impl BackupService {
         })
     }
 
-    pub async fn create(&self, kind: BackupKind) -> CsResult<BackupEntry> {
+    /// One backup run stores a single bundle file containing every category,
+    /// exactly like the exported YAML, so restoring from a server backup and
+    /// restoring from a file share the same document shape.
+    pub async fn create(&self) -> CsResult<BackupEntry> {
         let _guard = self.lock.lock().await;
-        let content = self.document(kind).await?;
+        let content = self.bundle_document().await?;
         let id = Uuid::new_v4();
         let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ");
-        let file_name = format!("{}-{timestamp}-{id}.yaml", kind.as_str());
+        let file_name = format!("bundle-{timestamp}-{id}.yaml");
         let target = self.directory.join(&file_name);
         let temporary = self.directory.join(format!(".{file_name}.tmp"));
         write_private_file(&temporary, &content).await?;
@@ -340,7 +350,7 @@ impl BackupService {
             .map_err(CsError::internal)?;
 
         let policy = self.policy().await?;
-        self.prune(kind, policy.keep_count as usize).await?;
+        self.prune(policy.keep_count as usize).await?;
         let now = Utc::now().to_rfc3339();
         sqlx::query("UPDATE backup_settings SET last_backup_at = ? WHERE id = 1")
             .bind(&now)
@@ -350,21 +360,16 @@ impl BackupService {
         let size_bytes = content.len() as u64;
         Ok(BackupEntry {
             id: id.to_string(),
-            kind: kind.as_str().to_owned(),
+            kind: "bundle".to_owned(),
             created_at: now,
             size_bytes,
             file_name,
         })
     }
 
-    async fn document(&self, kind: BackupKind) -> CsResult<String> {
-        let document = self.document_value(kind).await?;
-        let mut output = String::new();
-        write_yaml(&document, 0, &mut output)?;
-        Ok(output)
-    }
-
-    pub async fn bundle(&self) -> CsResult<BackupFile> {
+    /// The bundle stored by `create` and served by the export endpoint share
+    /// one builder so the two files never drift apart.
+    async fn bundle_document(&self) -> CsResult<String> {
         let mut categories = serde_json::Map::new();
         for kind in BackupKind::ALL {
             categories.insert(kind.as_str().to_owned(), self.document_value(kind).await?);
@@ -377,6 +382,11 @@ impl BackupService {
         });
         let mut content = String::new();
         write_yaml(&bundle, 0, &mut content)?;
+        Ok(content)
+    }
+
+    pub async fn bundle(&self) -> CsResult<BackupFile> {
+        let content = self.bundle_document().await?;
         let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ");
         Ok(BackupFile {
             file_name: format!("crabscheduler-backup-{timestamp}.yaml"),
@@ -391,10 +401,11 @@ impl BackupService {
             "kind": kind.as_str(),
             "createdAt": created_at,
         });
+        let states = self.registry.snapshot().await;
         match kind {
             BackupKind::Tasks => {
-                let mut spaces = Vec::with_capacity(self.states.len());
-                for (id, state) in self.states.iter() {
+                let mut spaces = Vec::with_capacity(states.len());
+                for (id, state) in states.iter() {
                     // Environment variables are part of the definition: a task
                     // restored without them runs with a different configuration.
                     let jobs = state.store.list_jobs(None, None).await?;
@@ -415,8 +426,8 @@ impl BackupService {
                 ]);
             }
             BackupKind::Workflows => {
-                let mut spaces = Vec::with_capacity(self.states.len());
-                for (id, state) in self.states.iter() {
+                let mut spaces = Vec::with_capacity(states.len());
+                for (id, state) in states.iter() {
                     let workflows = state.store.list_workflows().await?;
                     let items = workflows
                         .into_iter()
@@ -519,7 +530,8 @@ impl BackupService {
         if selected.is_empty() {
             return Err(CsError::validation("至少选择一个目标工作空间"));
         }
-        if let Some(id) = selected.iter().find(|id| !self.states.contains_key(*id)) {
+        let states = self.registry.snapshot().await;
+        if let Some(id) = selected.iter().find(|id| !states.contains_key(*id)) {
             return Err(CsError::validation(format!("未知工作空间：{id}")));
         }
         let spaces = document
@@ -556,8 +568,9 @@ impl BackupService {
                 continue;
             }
             let state = self
-                .states
+                .registry
                 .get(source_id)
+                .await
                 .ok_or_else(|| CsError::validation(format!("未知工作空间：{source_id}")))?;
             let items = source
                 .get("items")
@@ -643,11 +656,11 @@ impl BackupService {
                         // Environment variables are part of the definition and
                         // are validated by `normalized_execution` below.
                         job.execution =
-                            crate::http::jobs::normalized_execution(state, job.execution.take())
+                            crate::http::jobs::normalized_execution(&state, job.execution.take())
                                 .await?;
                         if let Some(notification) = &job.notification {
                             crate::http::webhook_settings::validate_job_notification(
-                                state,
+                                &state,
                                 notification,
                             )
                             .await
@@ -826,7 +839,7 @@ impl BackupService {
                         let mut step_ids = std::collections::HashSet::new();
                         if let Some(notification) = &workflow.notification {
                             crate::http::webhook_settings::validate_job_notification(
-                                state,
+                                &state,
                                 notification,
                             )
                             .await
@@ -845,7 +858,7 @@ impl BackupService {
                             // Step environment variables come from the file and
                             // are validated like a task's.
                             step.execution = crate::http::jobs::normalized_execution(
-                                state,
+                                &state,
                                 step.execution.take(),
                             )
                             .await?;
@@ -928,10 +941,10 @@ impl BackupService {
     /// Restore the global settings category: runtimes, callbacks and the
     /// policies around them.
     ///
-    /// Callbacks keep their identifiers. Tasks and workflows store
-    /// `notification.webhookId`, so regenerating ids would leave every restored
-    /// task subscribed to nothing — the console's own webhook endpoint assigns
-    /// ids to new destinations only.
+    /// Callbacks keep their identifiers. Tasks and workflows reference
+    /// webhook ids inside `notification.webhooks`, so regenerating ids would
+    /// leave every restored task subscribed to nothing — the console's own
+    /// webhook endpoint assigns ids to new destinations only.
     async fn restore_settings(
         &self,
         document: &Value,
@@ -1062,14 +1075,16 @@ impl BackupService {
             Some(raw) => {
                 let defaults: WebhookDefaults = serde_json::from_value(raw.clone())
                     .map_err(|error| CsError::validation(format!("默认回调格式无效：{error}")))?;
-                let events = defaults
-                    .events
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>();
-                if events.is_empty() || events.len() != defaults.events.len() {
-                    return Err(CsError::validation(
-                        "默认回调的事件须至少选择一个且不能重复",
-                    ));
+                for target in &defaults.webhooks {
+                    let events = target
+                        .events
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>();
+                    if events.is_empty() || events.len() != target.events.len() {
+                        return Err(CsError::validation(
+                            "默认回调的事件须至少选择一个且不能重复",
+                        ));
+                    }
                 }
                 Some(defaults)
             }
@@ -1122,13 +1137,21 @@ impl BackupService {
             if let Some(defaults) = restore_defaults {
                 final_defaults = defaults;
             }
-            if final_defaults
-                .webhook_id
-                .is_some_and(|id| !final_hooks.iter().any(|hook| hook.id == id))
-            {
-                final_defaults.webhook_id = None;
-                warnings
-                    .push("默认回调指向的 Webhook 不在本次恢复内容中，已清空默认回调。".to_owned());
+            let kept_ids: std::collections::HashSet<_> =
+                final_hooks.iter().map(|hook| hook.id).collect();
+            let dropped_count = final_defaults
+                .webhooks
+                .iter()
+                .filter(|target| !kept_ids.contains(&target.webhook_id))
+                .count();
+            if dropped_count > 0 {
+                final_defaults
+                    .webhooks
+                    .retain(|target| kept_ids.contains(&target.webhook_id));
+                warnings.push(
+                    "部分默认回调指向的 Webhook 不在本次恢复内容中，已从默认通知里移除。"
+                        .to_owned(),
+                );
             }
             sqlx::query(
                 "UPDATE runtime_settings SET webhooks = ?, webhook_defaults = ? WHERE id = 1",
@@ -1186,7 +1209,8 @@ impl BackupService {
     /// overwrite cannot delete one that is still in use.
     async fn used_runtime_ids(&self) -> CsResult<std::collections::HashSet<String>> {
         let mut used = std::collections::HashSet::new();
-        for (_, state) in self.states.iter() {
+        let states = self.registry.snapshot().await;
+        for (_, state) in states.iter() {
             for job in state.store.list_jobs(None, None).await? {
                 used.extend(
                     job.execution
@@ -1210,16 +1234,17 @@ impl BackupService {
     /// Callbacks referenced by tasks and workflows, for the same reason.
     async fn used_webhook_ids(&self) -> CsResult<std::collections::HashSet<Uuid>> {
         let mut used = std::collections::HashSet::new();
-        for (_, state) in self.states.iter() {
+        let states = self.registry.snapshot().await;
+        for (_, state) in states.iter() {
             for job in state.store.list_jobs(None, None).await? {
-                used.extend(job.notification.map(|notification| notification.webhook_id));
+                if let Some(notification) = job.notification {
+                    used.extend(notification.webhooks.iter().map(|target| target.webhook_id));
+                }
             }
             for workflow in state.store.list_workflows().await? {
-                used.extend(
-                    workflow
-                        .notification
-                        .map(|notification| notification.webhook_id),
-                );
+                if let Some(notification) = workflow.notification {
+                    used.extend(notification.webhooks.iter().map(|target| target.webhook_id));
+                }
             }
         }
         Ok(used)
@@ -1235,8 +1260,8 @@ impl BackupService {
             return Err(CsError::validation("单个用户备份最多支持 1000 个账号"));
         }
         let admin_name = self.admin_name.to_ascii_lowercase();
-        let workspace_ids = self
-            .states
+        let states = self.registry.snapshot().await;
+        let workspace_ids = states
             .keys()
             .cloned()
             .collect::<std::collections::HashSet<_>>();
@@ -1368,9 +1393,15 @@ impl BackupService {
         })
     }
 
-    async fn prune(&self, kind: BackupKind, keep: usize) -> CsResult<()> {
-        let entries = self.list(kind).await?;
-        for old in entries.into_iter().skip(keep) {
+    /// Prune only today's bundle files; legacy per-category files stay so no
+    /// existing backup history is lost.
+    async fn prune(&self, keep: usize) -> CsResult<()> {
+        let entries = self.list().await?;
+        for old in entries
+            .into_iter()
+            .filter(|entry| entry.kind == "bundle")
+            .skip(keep)
+        {
             tokio::fs::remove_file(self.directory.join(old.file_name))
                 .await
                 .map_err(CsError::internal)?;

@@ -1,6 +1,8 @@
 import { globalApi } from './client'
 
 export type BackupKind = 'tasks' | 'workflows' | 'settings' | 'users'
+/** New backups are one bundle file; legacy per-category files may still exist. */
+export type StoredBackupKind = 'bundle' | BackupKind
 export type RestoreMode = 'merge' | 'overwrite'
 /** Which half of the `tasks` category to restore; empty means both. */
 export type TaskKind = 'scheduled' | 'resident'
@@ -14,7 +16,7 @@ export interface BackupPolicy {
 
 export interface BackupEntry {
   id: string
-  kind: BackupKind
+  kind: StoredBackupKind
   createdAt: string
   sizeBytes: number
   fileName: string
@@ -37,9 +39,9 @@ export const backupsApi = {
   savePolicy: (policy: Pick<BackupPolicy, 'enabled' | 'intervalHours' | 'keepCount'>) =>
     globalApi.put<BackupPolicy>('/backups/policy', policy),
   bundle: () => globalApi.post<BackupFile>('/backups/bundle'),
-  list: (kind: BackupKind) => globalApi.get<BackupEntry[]>(`/backups/${kind}`),
-  create: (kind: BackupKind) => globalApi.post<BackupEntry>(`/backups/${kind}`),
-  read: (kind: BackupKind, id: string) => globalApi.get<BackupFile>(`/backups/${kind}/${id}`),
+  list: () => globalApi.get<BackupEntry[]>('/backups/bundles'),
+  create: () => globalApi.post<BackupEntry>('/backups/bundles'),
+  read: (id: string) => globalApi.get<BackupFile>(`/backups/bundles/${id}`),
   restore: (
     kind: BackupKind,
     document: unknown,

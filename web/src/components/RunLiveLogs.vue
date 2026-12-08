@@ -3,22 +3,18 @@
     <v-alert v-if="!viewable" type="info" variant="tonal" density="compact" class="mb-3">
       {{ idleHint }}
     </v-alert>
-    <v-alert v-else-if="closed" type="info" variant="tonal" density="compact" class="mb-3">
-      执行已结束，实时日志已丢弃。完整输出请切换到「输出」页签查看归档内容。
-    </v-alert>
+    <v-alert v-else-if="closed" type="info" variant="tonal" density="compact" class="mb-3">{{ $t('执行已结束，实时日志已丢弃。完整输出请切换到「输出」页签查看归档内容。') }}</v-alert>
 
     <LogViewer :entries="lines" :loading="loading" :error="error" v-model:paused="paused"
       height="clamp(240px, 46vh, 520px)" :empty-text="emptyText" @clear="entries = []">
       <template #meta>
-        <span>{{ lines.length }} 行 · stderr 以红色显示</span>
-        <span v-if="dropped > 0" class="text-warning">执行端丢弃了 {{ dropped }} 行</span>
-        <span v-if="viewable && !closed">仅在打开本页签时推送，结束后立即丢弃</span>
+        <span>{{ lines.length }} {{ $t('行') }} · {{ $t('stderr 以红色显示') }}</span>
+        <span v-if="dropped > 0" class="text-warning">{{ $t('执行端丢弃了') }} {{ dropped }} {{ $t('行') }}</span>
+        <span v-if="viewable && !closed">{{ $t('仅在打开本页签时推送，结束后立即丢弃') }}</span>
       </template>
     </LogViewer>
 
-    <p class="text-caption text-medium-emphasis mt-3 mb-0">
-      实时日志不落库，也不影响「输出」页签里的归档结果；节点回传结果后这些行会被立即清空。
-    </p>
+    <p class="text-caption text-medium-emphasis mt-3 mb-0">{{ $t('实时日志不落库，也不影响「输出」页签里的归档结果；节点回传结果后这些行会被立即清空。') }}</p>
   </div>
 </template>
 
@@ -28,7 +24,9 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { runsApi } from '@/api'
 import LogViewer from '@/components/LogViewer.vue'
 import type { AgentLogEntry, JobRun, RunLogEntry } from '@/types'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const props = defineProps<{
   run: JobRun
   /** The live tab is selected and the dialog is open. */
@@ -54,15 +52,15 @@ let lastSeq = 0
 const viewable = computed(() => status.value === 'running' || running.value)
 
 const idleHint = computed(() => {
-  if (status.value === 'queued') return '该执行还在排队，节点开始执行后会自动开始接收实时日志。'
-  if (status.value === 'running') return '等待节点开始输出…'
-  return '该执行已结束。实时日志不保留，请切换到「输出」页签查看归档内容。'
+  if (status.value === 'queued') return t('该执行还在排队，节点开始执行后会自动开始接收实时日志。')
+  if (status.value === 'running') return t('等待节点开始输出…')
+  return t('该执行已结束。实时日志不保留，请切换到「输出」页签查看归档内容。')
 })
 
 const emptyText = computed(() => {
-  if (status.value === 'queued') return '排队中，暂无输出。'
-  if (closed.value) return '实时日志已丢弃。'
-  return '等待节点输出…（每 1 秒拉取一次）'
+  if (status.value === 'queued') return t('排队中，暂无输出。')
+  if (closed.value) return t('实时日志已丢弃。')
+  return t('等待节点输出…（每 1 秒拉取一次）')
 })
 
 /** The viewer speaks in levels; stdout is informational, stderr stands out. */

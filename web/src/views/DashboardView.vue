@@ -1,14 +1,14 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">调度总览</h1>
-      <div class="page-subtitle">任务、节点与近期执行情况</div>
+      <h1 class="page-title">{{ $t('调度总览') }}</h1>
+      <div class="page-subtitle">{{ $t('任务、节点与近期执行情况') }}</div>
     </div>
     <div class="dashboard-controls d-flex align-center ga-2">
       <v-select
         v-model="recentRange"
         :items="recentRangeOptions"
-        label="统计范围"
+        :label="$t('统计范围')"
         density="compact"
         variant="outlined"
         hide-details
@@ -20,12 +20,12 @@
         variant="outlined"
         :loading="loading"
         class="dashboard-refresh-btn"
-        aria-label="刷新总览"
-        title="刷新总览"
+        :aria-label="$t('刷新总览')"
+        :title="$t('刷新总览')"
         @click="load"
       >
         <v-icon icon="mdi-refresh" />
-        <span class="d-none d-sm-inline ml-2">刷新</span>
+        <span class="d-none d-sm-inline ml-2">{{ $t('刷新') }}</span>
       </v-btn>
     </div>
   </div>
@@ -47,10 +47,8 @@
     variant="tonal"
     class="mb-5"
     prepend-icon="mdi-alert-outline"
-  >
-    当前没有在线执行节点，定时任务会停留在队列中。
-    <template #append>
-      <v-btn variant="text" size="small" to="/agents">查看节点</v-btn>
+  >{{ $t('当前没有在线执行节点，定时任务会停留在队列中。') }}<template #append>
+      <v-btn variant="text" size="small" to="/agents">{{ $t('查看节点') }}</v-btn>
     </template>
   </v-alert>
 
@@ -82,7 +80,7 @@
 
   <v-card class="surface-card mt-5 mb-5">
     <v-card-title class="d-flex align-center flex-wrap ga-3 px-5 pt-5">
-      <span class="section-title">执行统计</span>
+      <span class="section-title">{{ $t('执行统计') }}</span>
       <span class="text-caption text-medium-emphasis">{{ rangeLabel }} · 共 {{ summary?.runsCount ?? 0 }} 次</span>
     </v-card-title>
     <v-card-text class="px-5 pb-5 pt-3">
@@ -93,9 +91,7 @@
           <div v-if="stat.hint" class="text-caption text-medium-emphasis mt-1">{{ stat.hint }}</div>
         </div>
       </div>
-      <div v-if="!summary || summary.runsCount === 0" class="text-caption text-medium-emphasis mt-4">
-        当前统计范围内暂无执行记录。
-      </div>
+      <div v-if="!summary || summary.runsCount === 0" class="text-caption text-medium-emphasis mt-4">{{ $t('当前统计范围内暂无执行记录。') }}</div>
     </v-card-text>
   </v-card>
 
@@ -103,21 +99,19 @@
     <v-col cols="12" lg="8">
       <v-card class="surface-card h-100">
         <v-card-title class="d-flex align-center px-5 pt-5">
-          <span class="section-title">最近运行</span>
+          <span class="section-title">{{ $t('最近运行') }}</span>
           <v-spacer />
-          <v-btn variant="text" size="small" to="/runs" append-icon="mdi-arrow-right">
-            全部记录
-          </v-btn>
+          <v-btn variant="text" size="small" to="/runs" append-icon="mdi-arrow-right">{{ $t('全部记录') }}</v-btn>
         </v-card-title>
 
-        <ResponsiveTable label="最近运行">
+        <ResponsiveTable :label="$t('最近运行')">
           <thead>
             <tr>
-              <th class="text-left">任务</th>
-              <th class="text-left">状态</th>
-              <th class="text-left">触发</th>
-              <th class="text-left">耗时</th>
-              <th class="text-left">入队时间</th>
+              <th class="text-left">{{ $t('任务') }}</th>
+              <th class="text-left">{{ $t('状态') }}</th>
+              <th class="text-left">{{ $t('触发') }}</th>
+              <th class="text-left">{{ $t('耗时') }}</th>
+              <th class="text-left">{{ $t('入队时间') }}</th>
             </tr>
           </thead>
           <tbody role="rowgroup">
@@ -133,22 +127,20 @@
               <td role="cell">
                 <div class="font-weight-medium">{{ run.jobName ?? '—' }}</div>
               </td>
-              <td role="cell" data-label="状态"><StatusChip :status="run.status" /></td>
-              <td role="cell" data-label="触发" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
-              <td role="cell" data-label="耗时" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
-              <td role="cell" data-label="入队时间" class="text-medium-emphasis">
+              <td role="cell" :data-label="$t('状态')"><StatusChip :status="run.status" /></td>
+              <td role="cell" :data-label="$t('触发')" class="text-medium-emphasis">{{ triggerLabel(run.trigger) }}</td>
+              <td role="cell" :data-label="$t('耗时')" class="text-medium-emphasis">{{ formatDuration(run.durationMs) }}</td>
+              <td role="cell" :data-label="$t('入队时间')" class="text-medium-emphasis">
                 <div>
                   {{ formatRelative(run.queuedAt) }}
                   <v-btn class="mobile-run-action" size="small" variant="text" prepend-icon="mdi-text-box-outline"
-                    @click.stop="openRun(run)">查看输出</v-btn>
+                    @click.stop="openRun(run)">{{ $t('查看输出') }}</v-btn>
                 </div>
               </td>
             </tr>
             <tr v-if="!loading && recentRuns.length === 0" role="row">
               <td colspan="5" role="cell">
-                <div class="empty-hint">
-                  还没有执行记录。创建任务后手动触发或等待调度器分发。
-                </div>
+                <div class="empty-hint">{{ $t('还没有执行记录。创建任务后手动触发或等待调度器分发。') }}</div>
               </td>
             </tr>
           </tbody>
@@ -159,7 +151,7 @@
       <v-card class="surface-card h-100">
         <v-card-title class="px-5 pt-5">
           <div>
-            <div class="section-title">最耗时任务排行</div>
+            <div class="section-title">{{ $t('最耗时任务排行') }}</div>
             <div class="text-caption text-medium-emphasis mt-1">{{ rangeLabel }} · 按平均单次耗时排序</div>
           </div>
         </v-card-title>
@@ -180,9 +172,7 @@
               <div class="text-caption text-medium-emphasis text-no-wrap">{{ task.runs }} 次执行</div>
             </div>
           </div>
-          <div v-else class="text-caption text-medium-emphasis py-2">
-            当前统计范围内暂无已完成且有耗时记录的任务。
-          </div>
+          <div v-else class="text-caption text-medium-emphasis py-2">{{ $t('当前统计范围内暂无已完成且有耗时记录的任务。') }}</div>
         </v-card-text>
       </v-card>
     </v-col>
@@ -202,17 +192,19 @@ import StatusChip from '@/components/StatusChip.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import type { DashboardSummary, JobRun } from '@/types'
 import { formatDuration, formatRelative, triggerLabel } from '@/utils/format'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const summary = ref<DashboardSummary | null>(null)
 const recentRuns = ref<JobRun[]>([])
 const recentRange = ref(24)
-const recentRangeOptions = [
-  { title: '最近 24 小时', value: 24 },
-  { title: '最近 7 天', value: 168 },
-  { title: '最近 30 天', value: 720 },
-  { title: '不限时间', value: 0 },
-]
-const rangeLabel = computed(() => recentRangeOptions.find((item) => item.value === recentRange.value)?.title ?? '')
+const recentRangeOptions = computed(() => [
+  { title: t('最近 24 小时'), value: 24 },
+  { title: t('最近 7 天'), value: 168 },
+  { title: t('最近 30 天'), value: 720 },
+  { title: t('不限时间'), value: 0 },
+])
+const rangeLabel = computed(() => recentRangeOptions.value.find((item) => item.value === recentRange.value)?.title ?? '')
 const loading = ref(false)
 const error = ref<string | null>(null)
 
@@ -245,30 +237,30 @@ const stats = computed(() => {
   const data = summary.value
   return [
     {
-      label: '任务总数',
+      label: t('任务总数'),
       value: data?.jobsTotal ?? 0,
       hint: `${data?.jobsEnabled ?? 0} 个已启用`,
       icon: 'mdi-calendar-clock',
       color: 'primary',
     },
     {
-      label: '在线节点',
+      label: t('在线节点'),
       value: data?.agentsOnline ?? 0,
       hint: `共 ${data?.agentsTotal ?? 0} 个节点`,
       icon: 'mdi-server-network',
       color: 'success',
     },
     {
-      label: '排队中',
+      label: t('排队中'),
       value: data?.runsQueued ?? 0,
-      hint: '等待执行节点领取',
+      hint: t('等待执行节点领取'),
       icon: 'mdi-timer-sand',
       color: 'warning',
     },
     {
-      label: '运行中',
+      label: t('运行中'),
       value: data?.runsRunning ?? 0,
-      hint: '当前正在执行',
+      hint: t('当前正在执行'),
       icon: 'mdi-progress-clock',
       color: 'info',
     },
@@ -278,15 +270,15 @@ const stats = computed(() => {
 const executionStats = computed(() => {
   const data = summary.value
   return [
-    { label: '成功', value: data?.runsSucceeded ?? 0, color: 'success', hint: '' },
-    { label: '失败', value: data?.runsFailed ?? 0, color: 'error', hint: '' },
-    { label: '超时', value: data?.runsTimeout ?? 0, color: 'warning', hint: '' },
-    { label: '已取消', value: data?.runsCanceled ?? 0, color: 'secondary', hint: '' },
+    { label: t('成功'), value: data?.runsSucceeded ?? 0, color: 'success', hint: '' },
+    { label: t('失败'), value: data?.runsFailed ?? 0, color: 'error', hint: '' },
+    { label: t('超时'), value: data?.runsTimeout ?? 0, color: 'warning', hint: '' },
+    { label: t('已取消'), value: data?.runsCanceled ?? 0, color: 'secondary', hint: '' },
     {
-      label: '成功率',
+      label: t('成功率'),
       value: `${(data?.successRate ?? 0).toFixed(1)}%`,
       color: 'primary',
-      hint: '按成功、失败和超时计算，不含取消',
+      hint: t('按成功、失败和超时计算，不含取消'),
     },
   ]
 })

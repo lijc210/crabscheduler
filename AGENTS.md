@@ -68,6 +68,11 @@ JSON 数组（`CS_AGENT_LABELS` 等）必须用单引号包住，否则 dotenvy 
   `ensure_agent_columns` 中幂等补齐，否则工作空间库启动即失败。
 - 前端类型定义在 `web/src/types/index.ts`，必须与 `cs-core/src/api.rs` 保持一致；
   路径别名 `@` 指向 `web/src`，页面组件放 `views/`，通用组件放 `components/`。
+- 控制台 UI 支持中文/英文切换（`web/src/i18n.ts` + `web/src/locales/`）：用户可见文案
+  一律走 `$t()`（模板）或 `t()`（脚本），非组件模块用 `i18n.global.t()`；中文原文即 i18n
+  key，`web/src/locales/en.ts` 提供对应英文。新增文案时两个文件都要补。但 **server 与 agent
+  的运行时日志（tracing 事件及其写入运行输出的文本）一律只用英文**，与界面语言无关，
+  不要在 `tracing::*` 事件或回传日志里引入中文。
 - **页面级通知**：用户操作的即时结果（保存、删除、触发、启停、测试发送等，无论成败）
   一律用页面底部 snackbar（成功 `success`、失败 `error`），组件通过
   `emit('notify', message, color?)` 上抛，由页面统一展示。例外仅三类：加载失败等
