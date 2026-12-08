@@ -59,7 +59,7 @@ flowchart LR
 ```bash
 cp .env.example .env
 # 填 CS_AGENT_TOKEN（openssl rand -hex 32）与 CS_ADMIN_PASSWORD；
-docker compose up -d --build
+docker compose up -d          # 拉取官方镜像；改过源码用 docker compose up -d --build
 ```
 
 打开 <http://127.0.0.1:8080>。

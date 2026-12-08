@@ -220,7 +220,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/jobs \
 - **运行身份（Server）**：`user: "${CS_UID:-1000}:${CS_GID:-1000}"`，默认 `1000:1000`。Docker
   自己拿不到调用者的 uid，所以要在项目根 `.env` 里把 `CS_UID` / `CS_GID` 填成 `id -u` / `id -g`，
   并且**先用这个账号** `mkdir -p data/crabscheduler-server scripts` 再
-  `docker compose up -d --build`；这样 `./data`、`./scripts` 与容器是同一个身份，
+  `docker compose up -d`（拉官方镜像）；这样 `./data`、`./scripts` 与容器是同一个身份，
   **不需要 chown / chgrp / ACL**。目录若由 Docker 代建，属主是守护进程（root），容器写不进去。
   为什么只有 Server 跟随宿主：它必须读写这两个宿主目录，跟着宿主身份走就无须改权限。
   注意 root 的 uid/gid 是 `0:0`、普通用户一般是 `1000:1000`：**以 root 部署时填 `0:0`**，

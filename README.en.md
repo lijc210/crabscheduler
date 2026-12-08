@@ -66,7 +66,7 @@ no config file is mounted:
 ```bash
 cp .env.example .env
 # fill CS_AGENT_TOKEN (openssl rand -hex 32) and CS_ADMIN_PASSWORD;
-docker compose up -d --build
+docker compose up -d          # pulls the official images; pass --build after changing source code
 ```
 
 Open <http://127.0.0.1:8080>.

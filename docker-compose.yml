@@ -4,7 +4,7 @@
 # 用法 / Usage:
 #   cp .env.example .env      # 填 CS_AGENT_TOKEN、CS_ADMIN_PASSWORD，CS_UID / CS_GID 用 id -u / id -g
 #   mkdir -p data/crabscheduler-server scripts
-#   docker compose up -d --build
+#   docker compose up -d            # 拉取官方镜像；改过源码用 up -d --build
 #   docker compose down       # 停止（docker compose logs -f 跟踪日志）
 #
 # 配置来源 / Configuration:
