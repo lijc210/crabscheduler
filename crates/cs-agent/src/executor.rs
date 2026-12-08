@@ -201,25 +201,18 @@ pub async fn execute(
     // the run's process group. The wrapper's label says which ones this run
     // started, and only this run's are touched.
     if ended_on_its_own {
-        let mut leftovers = Vec::new();
-        if let Some(processes) = tree.kill_leftovers().await {
-            leftovers.push(format!(
-                "killed background processes left running after the task exited: {processes}"
-            ));
-        }
-        if let Some(shim) = &shim {
-            if let Some(containers) = shim.kill_leftovers().await {
-                leftovers.push(format!(
-                    "killed containers left running after the task exited: {containers}"
-                ));
-            }
-        }
-        if !leftovers.is_empty() {
-            let detail = leftovers.join("; ");
+        let processes = tree.kill_leftovers().await;
+        let containers = match &shim {
+            Some(shim) => shim.kill_leftovers().await,
+            None => None,
+        };
+        if processes.is_some() || containers.is_some() {
+            let detail = leftover_error(containers.as_deref(), processes.as_deref());
             tracing::warn!(
                 run = %task.run_id,
                 job = %task.job_name,
-                leftovers = %detail,
+                containers = ?containers,
+                processes = ?processes,
                 "run left background work behind"
             );
             status = RunStatus::Failed;
@@ -454,6 +447,31 @@ fn describe_processes(pids: &[i32]) -> String {
         parts.push(format!("and {} more", pids.len() - 3));
     }
     parts.join(", ")
+}
+
+/// The failure a run earns when it leaves work behind: what was found, why that
+/// is a failure, and what to write instead.
+///
+/// The run's own log cannot explain this — the work happened outside it — so the
+/// message has to carry the reason and the fix on its own.
+fn leftover_error(containers: Option<&str>, processes: Option<&str>) -> String {
+    let mut found = Vec::new();
+    if let Some(containers) = containers {
+        found.push(format!("容器 {containers}"));
+    }
+    if let Some(processes) = processes {
+        found.push(format!("后台进程 {processes}"));
+    }
+    format!(
+        "任务结束后仍有后台工作没有停止，已全部终止：{}。\
+         原因：任务进程退出时它们还在跑——容器由 dockerd 托管，不在任务的进程组里；\
+         nohup / & / setsid 起的进程也脱离了前台。这次运行的日志与退出码都不代表它们的结果，\
+         报成功等于没人知道它们是否成功。\
+         解决：容器去掉 -d / --detach，用前台方式运行（通常再加 --rm）；\
+         shell 命令不要用 nohup / & / setsid，前台等待它结束；\
+         需要长期驻留的容器或进程改用常驻任务。",
+        found.join("；")
+    )
 }
 
 fn shorten(text: &str, limit: usize) -> String {
@@ -822,6 +840,35 @@ fn failure(
 mod tests {
     use super::*;
 
+    /// The leftover failure has to explain itself: the run's log cannot.
+    #[test]
+    fn leftover_message_carries_the_reason_and_the_fix() {
+        let containers = leftover_error(Some("80bea2121360 (api)"), None);
+        assert!(
+            containers.contains("容器 80bea2121360 (api)"),
+            "{containers}"
+        );
+        assert!(containers.contains("dockerd"), "{containers}");
+        assert!(containers.contains("--detach"), "{containers}");
+        assert!(containers.contains("原因：") && containers.contains("解决："));
+        assert!(!containers.contains("后台进程"), "{containers}");
+
+        let processes = leftover_error(None, Some("pid 1234 (sleep 30)"));
+        assert!(
+            processes.contains("后台进程 pid 1234 (sleep 30)"),
+            "{processes}"
+        );
+        assert!(processes.contains("nohup"), "{processes}");
+        assert!(processes.contains("原因：") && processes.contains("解决："));
+
+        // Both kinds are reported in one sentence, in a stable order.
+        let both = leftover_error(Some("80bea2121360 (api)"), Some("pid 1234 (sleep 30)"));
+        assert!(
+            both.contains("容器 80bea2121360 (api)；后台进程 pid 1234 (sleep 30)"),
+            "{both}"
+        );
+    }
+
     fn capture(policy: LogCapturePolicy, bytes: usize, chunks: &[&[u8]]) -> String {
         let mut capture = StreamCapture::new(policy, bytes);
         for chunk in chunks {
@@ -951,8 +998,14 @@ mod tests {
         .await;
         assert_eq!(result.status, RunStatus::Failed, "{:?}", result.error);
         let error = result.error.unwrap_or_default();
-        assert!(error.contains("background processes"), "{error}");
+        // The message has to explain itself: what was killed, why it fails the
+        // run, and how to write the script instead.
+        assert!(error.contains("后台进程"), "{error}");
         assert!(error.contains("sleep 30"), "{error}");
+        assert!(
+            error.contains("原因：") && error.contains("解决："),
+            "{error}"
+        );
 
         let helper = std::fs::read_to_string(&pid_file)
             .unwrap()

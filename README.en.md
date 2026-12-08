@@ -242,7 +242,8 @@ in `.env` or as a command prefix both work.
   `java -jar`) belongs in the script itself, executed by Shell; avoid `-d` — the container outlives the
   task, so the agent removes it afterwards and fails that run.
 - **No background leftovers**: when processes are still running after a task exits, the agent kills them
-  and fails that run, reporting the leftover pids and command lines. Containers are not in that process
+  and fails that run, reporting the leftover pids and command lines together with the reason and the fix.
+  Containers are not in that process
   group, so the agent also puts a `docker` wrapper first on the run's `PATH`: it labels every container
   with the run id, and what the label finds still running afterwards is removed and fails the run too.
 - **Failure retries**: jobs and workflow steps can set a maximum attempt count, retry delay and fixed or

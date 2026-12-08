@@ -174,9 +174,9 @@ macos/*.log
 
 保存和发布**不检查**脚本内容：这类静态判定本质是在猜文本（引号、续行、变量、`sh -c "$CMD"`、脚本再调脚本都绕得过去），还会误伤同名字母——`docker exec … psql -U postgres -d postgres` 的 `-d` 是数据库名，`docker volume create -d local` 的 `-d` 是 `--driver`。所以 `docker run -d` 不做门禁，改为在任务执行后由 Agent 找出残留容器并清理（见下段）；代价是 `-d` 的容器会先起来一次，再连人带运行一起判失败。需要长期驻留的容器改用常驻任务，一次性容器去掉 `-d` 用前台方式运行（通常再加 `--rm`）。
 
-脚本用 `nohup`、`cmd &`、`setsid` 把 shell 命令放到后台则不在这里拦：Agent 在任务结束时扫描自己的进程组，把仍然存活的后台进程全部 `SIGKILL`，并把这次运行标记为失败，错误信息里带上残留进程的 PID 和命令行（`killed background processes left running after the task exited: pid 1234 (sleep 30)`）。判定发生在主进程退出之后，所以脚本「起个服务就退出」会立刻被发现；如果脚本自己还在跑（例如 `nohup x &` 之后继续执行很久），要到脚本结束才会判定，这也是超时机制仍然必要的原因。判据只覆盖任务自己的进程组：用 `setsid` 或 `daemon()` 逃出进程组的进程看不见。
+脚本用 `nohup`、`cmd &`、`setsid` 把 shell 命令放到后台则不在这里拦：Agent 在任务结束时扫描自己的进程组，把仍然存活的后台进程全部 `SIGKILL`，并把这次运行标记为失败，错误信息里带上残留进程的 PID 和命令行，并说明原因与解决办法（`任务结束后仍有后台工作没有停止，已全部终止：后台进程 pid 1234 (sleep 30)。原因：…解决：…`）。判定发生在主进程退出之后，所以脚本「起个服务就退出」会立刻被发现；如果脚本自己还在跑（例如 `nohup x &` 之后继续执行很久），要到脚本结束才会判定，这也是超时机制仍然必要的原因。判据只覆盖任务自己的进程组：用 `setsid` 或 `daemon()` 逃出进程组的进程看不见。
 
-容器另有一条路：`docker run -d` 起的容器属于 dockerd，不在任务的进程组里，所以 Agent 在任务开始时把一个 `docker` wrapper 放到 `PATH` 最前面（只在这一跑的环境里），wrapper 给 `run`/`create` 加一个 `cs.run=<run_id>` 的 label，其余参数原样转发；任务正常结束后按这个 label 查一次 `docker ps`，把仍然在跑的容器 `rm -f` 掉，并同样标记失败：`killed containers left running after the task exited: 3f2a1b4c5d6e (api)`。label 是归属依据，同一节点并发跑多个任务时不会误杀别人的容器；没有装 docker CLI 的节点不会生成 wrapper，也不会多出任何查询（wrapper 只在真的被调用时留一个标记文件）。这条路的盲区是绕开 `PATH` 的写法：绝对路径 `/usr/bin/docker`、`podman`、或用 SDK／curl 直接打 socket——那些既不会被 label，也就不会被清理。
+容器另有一条路：`docker run -d` 起的容器属于 dockerd，不在任务的进程组里，所以 Agent 在任务开始时把一个 `docker` wrapper 放到 `PATH` 最前面（只在这一跑的环境里），wrapper 给 `run`/`create` 加一个 `cs.run=<run_id>` 的 label，其余参数原样转发；任务正常结束后按这个 label 查一次 `docker ps`，把仍然在跑的容器 `rm -f` 掉，并同样标记失败，错误信息与上面同一套措辞（`已全部终止：容器 3f2a1b4c5d6e (api)`，同样带原因与解决办法）。label 是归属依据，同一节点并发跑多个任务时不会误杀别人的容器；没有装 docker CLI 的节点不会生成 wrapper，也不会多出任何查询（wrapper 只在真的被调用时留一个标记文件）。这条路的盲区是绕开 `PATH` 的写法：绝对路径 `/usr/bin/docker`、`podman`、或用 SDK／curl 直接打 socket——那些既不会被 label，也就不会被清理。
 
 「脚本管理」的目录树可对脚本和目录执行删除，只有具备写权限的用户可见；删除前列出目录内脚本/子目录数量并二次确认，删除后刷新列表并清理编辑器中已删除的文件。文件系统侧只删除普通文件和普通目录，拒绝根目录、路径穿越与符号链接，删除目录使用 `remove_dir_all`（不会跟随嵌套符号链接）。删除只影响当前工作目录，已发布版本中的文件仍在旧版本清单中；需要让发布版本同步变更时必须提交并重新发布。
 
