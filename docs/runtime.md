@@ -172,7 +172,7 @@ macos/*.log
 
 脚本版本与发布始终可用。现有任务仍可按原命令或绝对路径执行，切换到已发布版本须显式修改任务。
 
-保存和发布都会检查脚本内容：出现后台运行的容器（`docker run -d`、`--detach`、`docker compose up -d`）时拒绝保存、拒绝发布，并指出文件与行号——容器比任务活得久，运行会显示成功而实际工作还在继续。检查按「行尾反斜杠续行」合并后的整条命令进行，注释不参与；引号内的命令同样命中，避免用 `sh -c "docker run -d …"` 绕过。判定只看 docker 自己的参数位：`-d` 只有在 `run` / `create` / `compose up` 的参数里才算分离，参数位在镜像名（`run`）或容器名（`exec`）处结束，所以 `docker exec -e PGPASSWORD=… pg psql -U postgres -d postgres`、`docker run --rm postgres psql -d postgres` 都不会被误判（那里的 `-d` 是 psql 的「数据库」）。需要长期驻留的容器改用常驻任务，一次性容器去掉 `-d` 用前台方式运行（通常再加 `--rm`）。
+保存和发布都会检查脚本内容：出现后台运行的容器（`docker run -d`、`--detach`、`docker compose up -d`）时拒绝保存、拒绝发布，并指出文件与行号——容器比任务活得久，运行会显示成功而实际工作还在继续。检查按「行尾反斜杠续行」合并后的整条命令进行，注释不参与；引号内的命令同样命中，避免用 `sh -c "docker run -d …"` 绕过。判定只看 docker 自己的参数位：`-d` 只有在 `docker [container|service] run|create` 和 `docker compose up|start|run` 的参数里才算分离，参数位到镜像名（`run`）、容器名（`exec`）或服务名（`compose up|run`）为止。所以 `docker exec -e PGPASSWORD=… pg psql -U postgres -d postgres`、`docker run --rm postgres psql -d postgres` 都不会被误判（那里的 `-d` 是 psql 的「数据库」），`docker volume create -d local pgdata` 的 `-d` 是 `--driver` 也不会；而镜像名之后的 `-d` 本来就是容器内要执行的命令（`docker run --rm alpine:3 -d` 只会报 `-d: executable file not found`），不可能是分离。需要长期驻留的容器改用常驻任务，一次性容器去掉 `-d` 用前台方式运行（通常再加 `--rm`）。
 
 脚本用 `nohup`、`cmd &`、`setsid` 把 shell 命令放到后台则不在这里拦：Agent 在任务结束时扫描自己的进程组，把仍然存活的后台进程全部 `SIGKILL`，并把这次运行标记为失败，错误信息里带上残留进程的 PID 和命令行（`killed background processes left running after the task exited: pid 1234 (sleep 30)`）。判定发生在主进程退出之后，所以脚本「起个服务就退出」会立刻被发现；如果脚本自己还在跑（例如 `nohup x &` 之后继续执行很久），要到脚本结束才会判定，这也是超时机制仍然必要的原因。判据只覆盖任务自己的进程组：用 `setsid` 或 `daemon()` 逃出进程组的进程、以及 `docker run -d` 起的容器（不在任务进程组里）都看不见，后者由上面的静态检查负责。
 

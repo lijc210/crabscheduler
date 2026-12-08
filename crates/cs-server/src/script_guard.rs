@@ -95,29 +95,62 @@ pub fn find(content: &str) -> Option<Violation> {
 /// with a detach.
 fn detached_container(command: &str) -> bool {
     let tokens = shell_tokens(command);
-    let mut index = 0;
-    while let Some(token) = tokens.get(index) {
-        if !is_docker(token) {
-            index += 1;
-            continue;
-        }
-        // Skip docker's global flags on the way to the subcommand (`docker -H
-        // tcp://host:2375 run …`).
-        let mut next = index + 1;
-        while tokens.get(next).is_some_and(|token| token.starts_with('-')) {
-            next += if takes_value(&tokens[next]) { 2 } else { 1 };
-        }
-        let starts_a_container = match tokens.get(next).map(String::as_str) {
-            Some("run" | "create") => has_detach(&tokens[next + 1..]),
-            Some("compose") => compose_detaches(&tokens[next + 1..]),
-            _ => false,
-        };
-        if starts_a_container {
-            return true;
-        }
-        index = next + 1;
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| is_docker(token))
+        .any(|(index, _)| invocation_detaches(&tokens[index + 1..]))
+}
+
+/// Nouns that group docker's verbs (`docker container run`, `docker compose up`).
+const NOUNS: &[&str] = &[
+    "container",
+    "image",
+    "network",
+    "volume",
+    "compose",
+    "service",
+    "stack",
+    "system",
+    "secret",
+    "config",
+    "plugin",
+    "buildx",
+    "node",
+    "swarm",
+];
+
+/// `docker [global flags] [noun [flags]] verb [flags]`: does this start a
+/// container that outlives the run?
+///
+/// The noun matters: `docker container create -d` detaches, while the `-d` of
+/// `docker volume create -d local` is `--driver`.
+fn invocation_detaches(args: &[String]) -> bool {
+    let mut index = skip_flags(args, 0);
+    let noun = args
+        .get(index)
+        .filter(|token| NOUNS.contains(&token.as_str()))
+        .map(String::as_str);
+    if noun.is_some() {
+        // A noun has flags of its own: `docker compose -f stack.yml up -d`.
+        index = skip_flags(args, index + 1);
     }
-    false
+    let detaching = match (noun, args.get(index).map(String::as_str)) {
+        (None | Some("container"), Some("run" | "create")) => true,
+        (Some("service"), Some("create")) => true,
+        // `docker compose up -d api`, `docker compose run -d api`.
+        (Some("compose"), Some("up" | "start" | "run")) => true,
+        _ => false,
+    };
+    detaching && has_detach(&args[index + 1..])
+}
+
+/// Skip docker's own flags, so the verb is not taken for a flag value.
+fn skip_flags(args: &[String], mut index: usize) -> usize {
+    while args.get(index).is_some_and(|token| token.starts_with('-')) {
+        index += if takes_value(&args[index]) { 2 } else { 1 };
+    }
+    index
 }
 
 /// Docker's own flags that take a separate value. Without them `docker run
@@ -173,6 +206,13 @@ const FLAGS_WITH_VALUE: &[&str] = &[
     "--pid",
     "--pull",
     "--build-arg",
+    "--profile",
+    "--env-file",
+    "--project-name",
+    "--project-directory",
+    "--ansi",
+    "--progress",
+    "--parallel",
     "-f",
     "--file",
     "--target",
@@ -196,18 +236,6 @@ fn has_detach(args: &[String]) -> bool {
         index += if takes_value(token) { 2 } else { 1 };
     }
     false
-}
-
-/// `docker compose up -d`: the `-d` sits after the subcommand, before any
-/// service name.
-fn compose_detaches(args: &[String]) -> bool {
-    let Some(start) = args
-        .iter()
-        .position(|token| token == "up" || token == "start")
-    else {
-        return false;
-    };
-    has_detach(&args[start + 1..])
 }
 
 fn is_docker(token: &str) -> bool {
@@ -362,6 +390,16 @@ mod tests {
             ),
             ("docker compose up --detach\n", 1, "docker run -d"),
             ("docker compose up -d api\n", 1, "docker run -d"),
+            // The verb is not the first word after `docker`, and compose flags
+            // sit in between.
+            ("docker container run -d api:latest\n", 1, "docker run -d"),
+            ("docker service create -d api:latest\n", 1, "docker run -d"),
+            ("docker compose run -d api\n", 1, "docker run -d"),
+            (
+                "docker compose -f stack.yml --profile prod up -d api\n",
+                1,
+                "docker run -d",
+            ),
             (
                 "#!/bin/sh\nset -eu\nsh -c \"docker run -d api\"\n",
                 3,
@@ -399,6 +437,14 @@ mod tests {
             "docker exec -it pg psql -d postgres\n",
             // psql reached through a shell inside the container.
             "docker exec pg sh -c \"psql -d postgres -c 'select 1'\"\n",
+            // `-d` after the image is the container's own command: docker
+            // would try to exec `-d` inside the container, never detach.
+            "docker run --rm alpine:3 echo -d\n",
+            "docker run --rm alpine:3 -d\n",
+            // `-d` is `--driver` for these two.
+            "docker volume create -d local pgdata\n",
+            "docker network create -d bridge backnet\n",
+            "docker image ls -a\n",
         ];
         for content in cases {
             assert_eq!(find(content), None, "wrongly rejected: {content:?}");
