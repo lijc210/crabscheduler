@@ -13,6 +13,11 @@
 //! be shipped either. Lines joined with a trailing backslash are checked as one
 //! command and comments are ignored, because a long `docker run` is usually
 //! split across lines and a note about it must not block a save.
+//!
+//! Only docker's own argument list is scanned: `-d` means a detached container
+//! right after `run`, but the very same flag means "database" to `psql` or
+//! "data" to `curl`, so a command like `docker exec … psql -d postgres` — and
+//! the flags of whatever runs inside the container — stay savable.
 
 use std::fs;
 use std::path::Path;
@@ -83,32 +88,182 @@ pub fn find(content: &str) -> Option<Violation> {
         })
 }
 
-/// `-d` / `--detach` on the same command as `docker`: the container outlives the
-/// run that started it. `docker compose up -d` counts too, it detaches the same
-/// way.
+/// `-d` / `--detach` passed to `docker run` / `docker create` / `docker compose
+/// up`: the container outlives the run that started it. Only docker's argument
+/// list counts, and it ends at the image name, so `docker run --rm alpine psql
+/// -d postgres` (a flag of the process inside the container) is not confused
+/// with a detach.
 fn detached_container(command: &str) -> bool {
-    if !contains_word(command, "docker") {
-        return false;
-    }
-    command
-        .split(|ch: char| ch.is_whitespace() || ch == ';')
-        .any(|token| token == "-d" || token.starts_with("--detach"))
-}
-
-fn contains_word(text: &str, word: &str) -> bool {
-    let boundary = |ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-';
-    let mut offset = 0;
-    while let Some(found) = text[offset..].find(word) {
-        let start = offset + found;
-        let end = start + word.len();
-        let left = start == 0 || boundary(text[..start].chars().next_back().unwrap_or(' '));
-        let right = end == text.len() || boundary(text[end..].chars().next().unwrap_or(' '));
-        if left && right {
+    let tokens = shell_tokens(command);
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if !is_docker(token) {
+            index += 1;
+            continue;
+        }
+        // Skip docker's global flags on the way to the subcommand (`docker -H
+        // tcp://host:2375 run …`).
+        let mut next = index + 1;
+        while tokens.get(next).is_some_and(|token| token.starts_with('-')) {
+            next += if takes_value(&tokens[next]) { 2 } else { 1 };
+        }
+        let starts_a_container = match tokens.get(next).map(String::as_str) {
+            Some("run" | "create") => has_detach(&tokens[next + 1..]),
+            Some("compose") => compose_detaches(&tokens[next + 1..]),
+            _ => false,
+        };
+        if starts_a_container {
             return true;
         }
-        offset = end;
+        index = next + 1;
     }
     false
+}
+
+/// Docker's own flags that take a separate value. Without them `docker run
+/// --name api -d api:latest` would stop scanning at `api` (taken for the image)
+/// and miss the `-d` behind it.
+const FLAGS_WITH_VALUE: &[&str] = &[
+    "-a",
+    "--attach",
+    "-c",
+    "--cpu-shares",
+    "--cap-add",
+    "--cap-drop",
+    "--cidfile",
+    "--cpus",
+    "--dns",
+    "--entrypoint",
+    "-e",
+    "--env",
+    "--env-file",
+    "--gpus",
+    "-h",
+    "--hostname",
+    "-l",
+    "--label",
+    "--label-file",
+    "--log-driver",
+    "--log-opt",
+    "-m",
+    "--memory",
+    "--mount",
+    "--name",
+    "--network",
+    "--net",
+    "-p",
+    "--publish",
+    "--platform",
+    "--restart",
+    "--stop-signal",
+    "--stop-timeout",
+    "--shm-size",
+    "--tmpfs",
+    "-u",
+    "--user",
+    "-v",
+    "--volume",
+    "-w",
+    "--workdir",
+    "--ulimit",
+    "--add-host",
+    "--device",
+    "--health-cmd",
+    "--ipc",
+    "--pid",
+    "--pull",
+    "--build-arg",
+    "-f",
+    "--file",
+    "--target",
+    "--context",
+    "--host",
+    "-H",
+    "--config",
+];
+
+/// The flags of one docker argument list, up to the image / container name (the
+/// first word that is neither a flag nor the value of one).
+fn has_detach(args: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(token) = args.get(index) {
+        if !token.starts_with('-') {
+            break;
+        }
+        if is_detach(token) {
+            return true;
+        }
+        index += if takes_value(token) { 2 } else { 1 };
+    }
+    false
+}
+
+/// `docker compose up -d`: the `-d` sits after the subcommand, before any
+/// service name.
+fn compose_detaches(args: &[String]) -> bool {
+    let Some(start) = args
+        .iter()
+        .position(|token| token == "up" || token == "start")
+    else {
+        return false;
+    };
+    has_detach(&args[start + 1..])
+}
+
+fn is_docker(token: &str) -> bool {
+    token == "docker" || token.ends_with("/docker")
+}
+
+/// `--flag=value` carries its value inline; a separate one has to be skipped.
+fn takes_value(flag: &str) -> bool {
+    !flag.contains('=') && FLAGS_WITH_VALUE.contains(&flag)
+}
+
+/// Short flags cluster (`-itd`), so the `d` is looked for inside one.
+fn is_detach(flag: &str) -> bool {
+    if flag == "--detach" || flag.starts_with("--detach=") {
+        return true;
+    }
+    let short = flag.strip_prefix('-').unwrap_or_default();
+    !flag.starts_with("--")
+        && !short.is_empty()
+        && short.chars().all(|ch| ch.is_ascii_alphabetic())
+        && short.contains('d')
+}
+
+/// A command as words and separators: quotes are dropped (a command tucked into
+/// `sh -c "docker run -d api"` is still scanned word by word), and `;`, `&&`,
+/// `||`, `|`, `&`, `(`, `)` each end a word, so `$(docker …)` starts a fresh
+/// command.
+fn shell_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' | '\'' => {}
+            ' ' | '\t' => flush_word(&mut tokens, &mut word),
+            ';' | '|' | '&' | '(' | ')' => {
+                flush_word(&mut tokens, &mut word);
+                tokens.push(ch.to_string());
+            }
+            _ => word.push(ch),
+        }
+    }
+    flush_word(&mut tokens, &mut word);
+    tokens
+}
+
+fn flush_word(tokens: &mut Vec<String>, word: &mut String) {
+    if !word.is_empty() {
+        tokens.push(std::mem::take(word));
+    }
 }
 
 /// Commands with their comments removed, each with the line it starts on.
@@ -185,7 +340,28 @@ mod tests {
             ("docker run -d --name api api:latest\n", 1, "docker run -d"),
             ("docker run --rm -d api:latest\n", 1, "docker run -d"),
             ("docker run --detach api:latest\n", 1, "docker run -d"),
+            ("docker run --detach=true api:latest\n", 1, "docker run -d"),
+            // Clustered short flags (`-itd`) and a flag whose value ends up in
+            // front of the `-d`.
+            ("docker run -itd api:latest\n", 1, "docker run -d"),
+            (
+                "docker run --name api -p 8080:80 -d api:latest\n",
+                1,
+                "docker run -d",
+            ),
+            (
+                "docker create -d --name api api:latest\n",
+                1,
+                "docker run -d",
+            ),
+            // A global flag between `docker` and the subcommand.
+            (
+                "docker -H tcp://127.0.0.1:2375 run --rm -d api:latest\n",
+                1,
+                "docker run -d",
+            ),
             ("docker compose up --detach\n", 1, "docker run -d"),
+            ("docker compose up -d api\n", 1, "docker run -d"),
             (
                 "#!/bin/sh\nset -eu\nsh -c \"docker run -d api\"\n",
                 3,
@@ -205,6 +381,27 @@ mod tests {
                 (line, rule),
                 "{content:?}"
             );
+        }
+    }
+
+    /// `-d` is only a detach flag for docker; psql, curl and friends use it for
+    /// other things, and the flags of the process inside a container are not
+    /// docker's business.
+    #[test]
+    fn accepts_flags_that_are_not_detaches() {
+        let cases = [
+            // `docker exec … psql -d postgres` — the flag belongs to psql.
+            "docker exec -e PGPASSWORD=\"$DB_PASSWORD\" \"$CONTAINER\" psql -U \"$DB_USER\" -d postgres -Atc 'SELECT 1'\n",
+            // Split across lines exactly like docker/backup_postgres.sh.
+            "DATABASES=$(docker exec -e PGPASSWORD=\"${DB_PASSWORD}\" \"${CONTAINER}\" \\\npsql -U \"${DB_USER}\" -d postgres -Atc \\\n\"SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate\")\n",
+            // The image marks the end of docker's flags; `-d` after it is psql's.
+            "docker run --rm --network host postgres:17 psql -U postgres -d postgres -c 'SELECT 1'\n",
+            "docker exec -it pg psql -d postgres\n",
+            // psql reached through a shell inside the container.
+            "docker exec pg sh -c \"psql -d postgres -c 'select 1'\"\n",
+        ];
+        for content in cases {
+            assert_eq!(find(content), None, "wrongly rejected: {content:?}");
         }
     }
 
