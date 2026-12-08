@@ -2111,3 +2111,203 @@ async fn the_first_workspace_created_in_the_console_becomes_the_default() {
         "首个空间创建后 legacy 路由应可用: {jobs}"
     );
 }
+
+/// A backup has to carry everything a task needs to run: environment variables
+/// and the callback it subscribes to. Restore also has to honour the
+/// scheduled/resident split the console offers.
+#[tokio::test]
+async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time() {
+    use StatusCode as S;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("default");
+    std::fs::create_dir(&root).unwrap();
+    let config = config(temp.path(), &json!({"default":root}));
+    let (catalog, states, console) = workspaces::load(config).await.unwrap();
+    let app = console_app(catalog, states, console).await;
+
+    // A callback both tasks can subscribe to.
+    let hooks = call(
+        &app,
+        "PUT",
+        "/settings/webhooks",
+        json!([{"name":"hook","url":"https://example.com/hook","headers":{},"enabled":true}]),
+        S::OK,
+    )
+    .await;
+    let hook_id = hooks[0]["id"].as_str().unwrap().to_owned();
+
+    let scheduled = post(
+        &app,
+        "/workspaces/default/jobs",
+        json!({
+            "name":"scheduled-env", "command":"echo s", "scheduleKind":"manual",
+            "execution":{"env":{"APP_ENV":"prod","API_SECRET":"secret-value"}},
+            "notification":{"webhookId":hook_id,"events":["succeeded"]}
+        }),
+        S::CREATED,
+    )
+    .await;
+    let resident = post(
+        &app,
+        "/workspaces/default/jobs",
+        json!({
+            "name":"resident-env", "command":"echo r", "scheduleKind":"manual",
+            "resident":true, "maxConcurrency":1, "timeoutSecs":30,
+            "execution":{"env":{"APP_ENV":"prod"}}
+        }),
+        S::CREATED,
+    )
+    .await;
+    assert_eq!(resident["resident"], true, "{resident}");
+
+    // The exported YAML carries the variables and the callback reference.
+    let entry = post(&app, "/backups/tasks", Value::Null, S::OK).await;
+    let tasks_file = get(
+        &app,
+        &format!("/backups/tasks/{}", entry["id"].as_str().unwrap()),
+    )
+    .await;
+    let tasks_yaml = tasks_file["content"].as_str().unwrap();
+    for expected in ["APP_ENV", "API_SECRET", "secret-value", hook_id.as_str()] {
+        assert!(
+            tasks_yaml.contains(expected),
+            "task backup should contain {expected}: {tasks_yaml}"
+        );
+    }
+
+    let entry = post(&app, "/backups/settings", Value::Null, S::OK).await;
+    let settings_file = get(
+        &app,
+        &format!("/backups/settings/{}", entry["id"].as_str().unwrap()),
+    )
+    .await;
+    assert!(settings_file["content"]
+        .as_str()
+        .unwrap()
+        .contains("https://example.com/hook"));
+
+    // Settings are restorable server-side now, callbacks keep their identifier.
+    let settings_document = json!({
+        "apiVersion":"crabscheduler.io/backup/v1", "kind":"settings",
+        "data":{
+            "runtimeSettings":{
+                "agentHeartbeat":{"pollIntervalSecs":7,"checkIntervalSecs":15,"offlineAfterSecs":45},
+                "logCapture":{"headLines":50,"tailLines":200,"maxStreamKiB":256},
+                "retention":{"runRetentionDays":14,"scriptReleaseRetentionCount":3,"agentReleaseRetentionCount":2},
+                "autoDisableAfterFailures":6,
+                "updatedAt":null
+            },
+            "scriptFilters":{"hidePatterns":["*.log"],"updatedAt":null},
+            "executionRuntimes":[{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"}}],
+            "webhooks":[{
+                "id":hook_id, "name":"hook-restored", "url":"https://example.com/hook",
+                "headers":{"X-Token":"t"}, "enabled":true
+            }],
+            "webhookDefaults":{"webhookId":hook_id,"events":["failed"]}
+        }
+    });
+    let restored = post(
+        &app,
+        "/backups/settings/restore",
+        json!({"document":settings_document,"mode":"overwrite"}),
+        S::OK,
+    )
+    .await;
+    assert!(restored["imported"].as_u64().unwrap() >= 3, "{restored}");
+    let hooks = get(&app, "/settings/webhooks").await;
+    assert_eq!(
+        hooks[0]["id"], hook_id,
+        "callback identifiers survive: {hooks}"
+    );
+    assert_eq!(hooks[0]["name"], "hook-restored");
+    assert_eq!(
+        get(&app, "/settings/execution-runtimes").await[0]["id"],
+        "python"
+    );
+    let runtime_settings = get(&app, "/settings/agent-heartbeat").await;
+    assert_eq!(runtime_settings["agentHeartbeat"]["pollIntervalSecs"], 7);
+    assert_eq!(runtime_settings["logCapture"]["tailLines"], 200);
+    assert_eq!(runtime_settings["retention"]["runRetentionDays"], 14);
+    assert_eq!(runtime_settings["autoDisableAfterFailures"], 6);
+
+    // Remove both tasks, then restore one kind at a time.
+    for job in [&scheduled, &resident] {
+        call(
+            &app,
+            "DELETE",
+            &format!("/workspaces/default/jobs/{}", job["id"].as_str().unwrap()),
+            Value::Null,
+            S::NO_CONTENT,
+        )
+        .await;
+    }
+
+    let scheduled_item = json!({
+        "id":scheduled["id"], "name":"scheduled-env", "description":"",
+        "command":"echo s", "group_id":null, "notification":{"webhookId":hook_id,"events":["succeeded"]},
+        "execution":{"runtimeId":null,"args":[],"env":{"APP_ENV":"prod","API_SECRET":"secret-value"}},
+        "scriptPath":null, "workingDir":null, "agentIds":[], "executionMode":"random_one",
+        "scheduleKind":"manual", "scheduleExpr":"", "enabled":false, "resident":false,
+        "maxConcurrency":1, "timeoutSecs":300, "labels":{},
+        "createdAt":scheduled["createdAt"], "updatedAt":scheduled["updatedAt"]
+    });
+    let resident_item = json!({
+        "id":resident["id"], "name":"resident-env", "description":"",
+        "command":"echo r", "group_id":null, "notification":null,
+        "execution":{"runtimeId":null,"args":[],"env":{"APP_ENV":"prod"}},
+        "scriptPath":null, "workingDir":null, "agentIds":[], "executionMode":"random_one",
+        "scheduleKind":"manual", "scheduleExpr":"", "enabled":false, "resident":true,
+        "maxConcurrency":1, "timeoutSecs":30, "labels":{},
+        "createdAt":resident["createdAt"], "updatedAt":resident["updatedAt"]
+    });
+    let tasks_document = json!({
+        "apiVersion":"crabscheduler.io/backup/v1", "kind":"tasks",
+        "workspaces":[{"id":"default","items":[scheduled_item, resident_item]}]
+    });
+
+    let first = post(
+        &app,
+        "/backups/tasks/restore",
+        json!({
+            "document":tasks_document, "workspaceIds":["default"],
+            "mode":"overwrite", "taskKinds":["scheduled"]
+        }),
+        S::OK,
+    )
+    .await;
+    assert_eq!(first["imported"], 1, "{first}");
+    assert_eq!(first["skipped"], 1, "{first}");
+    let jobs = get(&app, "/workspaces/default/jobs").await;
+    let names: Vec<&str> = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["scheduled-env"], "{jobs}");
+    // The variables came back with the task, not just with the file.
+    assert_eq!(jobs[0]["execution"]["env"]["API_SECRET"], "secret-value");
+    assert_eq!(jobs[0]["notification"]["webhookId"], hook_id);
+
+    let second = post(
+        &app,
+        "/backups/tasks/restore",
+        json!({
+            "document":tasks_document, "workspaceIds":["default"],
+            "mode":"overwrite", "taskKinds":["resident"]
+        }),
+        S::OK,
+    )
+    .await;
+    assert_eq!(second["imported"], 1, "{second}");
+    let jobs = get(&app, "/workspaces/default/jobs").await;
+    let mut names: Vec<&str> = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["resident-env", "scheduled-env"], "{jobs}");
+}

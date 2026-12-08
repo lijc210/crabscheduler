@@ -33,13 +33,20 @@ docker compose --profile agent-python up -d --build   # 或 agent-java / agent-d
 # CS_PYTHON_TAG=3.12-slim-trixie
 # CS_JAVA_TAG=11-jdk-noble
 # CS_DOCKER_TAG=27-cli
-# CS_DOCKER_GID=999   # Docker 变体：对齐宿主 socket 属组，stat -c '%g' /var/run/docker.sock
+# CS_DOCKER_GID=0     # 仅 agent-docker：宿主 socket 属组，默认 0 只适合桌面运行时（见下节）
 ```
 
-注意：变体与官方 Agent 同时启用会并存为多个节点（各自独立的命名卷）。多个变体并存时，
-注释掉 `.env` 里的 `CS_AGENT_NAME`，让每个变体用自己的默认节点名（`crabscheduler-agent-python`
-等），否则会以同一个名字注册。Docker 变体需在合并命令里加 `--profile agent-docker`，
-socket 挂载与 `group_add` 已写在服务定义里。
+### Docker 变体的 socket 权限
+
+
+```bash
+# Linux 宿主
+CS_DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+# Docker Desktop / OrbStack / Colima：socket 属于 root:root
+CS_DOCKER_GID=0
+# 不确定时从容器里看（宿主是 macOS 时 stat 看到的是你自己那份 socket）
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock alpine:3 stat -c '%g' /var/run/docker.sock
+```
 
 ## 方式二：docker build 手动构建
 
@@ -55,4 +62,8 @@ docker build -f docker/agent-with-docker/Dockerfile -t crabscheduler-agent-docke
 #   --build-arg CS_JAVA_TAG=25-jdk-noble
 #   --build-arg CS_DOCKER_TAG=cli        # 跟随最新；默认 27-cli
 #   --build-arg CS_AGENT_TAG=<Agent 镜像版本，默认 latest>
+#   --build-arg CS_DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)   # 仅 agent-with-docker
 ```
+
+`CS_DOCKER_GID` 与 compose 用的是同一个名字，手动构建不传时默认 `0`（只适合 Docker Desktop / OrbStack /
+Colima）；运行期记得让容器也拿到这个组（`--group-add "$CS_DOCKER_GID"`）。

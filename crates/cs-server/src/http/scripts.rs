@@ -7,6 +7,7 @@ use cs_core::api::{
 
 use crate::error::ApiError;
 use crate::script_filters::HideRules;
+use crate::script_guard;
 use crate::state::AppState;
 
 /// Apply the global hide rules before rendering the tree.
@@ -72,6 +73,35 @@ pub async fn create_directory(
     Ok((StatusCode::CREATED, Json(ScriptPath { name })))
 }
 
+/// Rename or move one script or directory; directories move with their contents.
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameScriptRequest {
+    pub from: String,
+    pub to: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/script-renames",
+    tag = "Scripts",
+    security(("ConsoleSession" = [])),
+    request_body = RenameScriptRequest,
+    responses(
+        (status = 200, description = "Renamed entry", body = ScriptPath),
+        (status = 400, description = "Invalid name, or the target is inside the moved directory"),
+        (status = 404, description = "Source not found"),
+        (status = 409, description = "The target already exists")
+    )
+)]
+pub async fn rename(
+    State(state): State<AppState>,
+    Json(request): Json<RenameScriptRequest>,
+) -> Result<Json<ScriptPath>, ApiError> {
+    let name = state.scripts()?.rename(&request.from, &request.to).await?;
+    Ok(Json(ScriptPath { name }))
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/scripts/{name}",
@@ -94,13 +124,14 @@ pub async fn get_one(
     security(("ConsoleSession" = [])),
     params(("name" = String, Path, description = "Script path relative to the scripts directory")),
     request_body = UpdateScriptRequest,
-    responses((status = 200, description = "Updated script", body = ScriptDetail))
+    responses((status = 200, description = "Updated script", body = ScriptDetail), (status = 400, description = "The content backgrounds its work (`nohup`, `setsid`, `disown`, `&`, `docker run -d`)"))
 )]
 pub async fn update(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(request): Json<UpdateScriptRequest>,
 ) -> Result<Json<ScriptDetail>, ApiError> {
+    script_guard::check_content(&name, &request.content)?;
     let saved = state.scripts()?.write(&name, &request.content).await?;
     tracing::info!(script = %saved.name, size = saved.size, "script saved");
     Ok(Json(saved))

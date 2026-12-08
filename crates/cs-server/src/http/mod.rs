@@ -169,6 +169,7 @@ fn scoped_api(state: AppState, legacy: bool, console: ConsoleAuth, workspace_id:
         )
         .route("/scripts", get(scripts::list).post(scripts::create))
         .route("/script-directories", post(scripts::create_directory))
+        .route("/script-renames", post(scripts::rename))
         .route(
             "/script-directories/{*name}",
             delete(scripts::remove_directory),

@@ -61,9 +61,9 @@ services:
   crabscheduler-server:
     image: ghcr.io/lijc210/crabscheduler-server:${CS_SERVER_TAG:-latest}
     container_name: crabscheduler-server
-    build:
-      context: .
-      target: server
+    # build:
+    #   context: .
+    #   target: server
     restart: unless-stopped
     user: "${CS_UID:-1000}:${CS_GID:-1000}"
     environment:
@@ -91,9 +91,9 @@ services:
   crabscheduler-agent:
     image: ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG:-latest}
     container_name: crabscheduler-agent
-    build:
-      context: .
-      target: agent
+    # build:
+    #   context: .
+    #   target: agent
     # 收到 SIGTERM 后 Agent 最多排空 30 秒，默认 10 秒会把它 SIGKILL 掉。
     stop_grace_period: 45s
     restart: unless-stopped

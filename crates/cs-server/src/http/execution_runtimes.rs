@@ -162,7 +162,7 @@ async fn runtime_usage(workspaces: &Workspaces) -> CsResult<HashSet<String>> {
 /// Runtime identifiers keep the strict slug rules: they appear in stored
 /// settings and agent payloads, unlike workspace names which may be
 /// human-friendly.
-fn valid_runtime_id(id: &str) -> bool {
+pub(crate) fn valid_runtime_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 48
         && id.as_bytes()[0].is_ascii_lowercase()
@@ -171,7 +171,7 @@ fn valid_runtime_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-pub(super) fn validate_process_options(args: &[String], env: &Labels) -> CsResult<()> {
+pub(crate) fn validate_process_options(args: &[String], env: &Labels) -> CsResult<()> {
     if args.len() > 128
         || args
             .iter()

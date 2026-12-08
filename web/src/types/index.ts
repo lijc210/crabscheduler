@@ -305,7 +305,13 @@ export type AgentReleaseStatus = 'ready' | 'not_ready' | 'failed' | 'unsupported
 export interface AgentOverview extends Agent {
   runningCount: number
   capacityOverride: number | null
-  scriptRelease: { versionId: string; status: AgentReleaseStatus; reportedAt: string | null } | null
+  scriptRelease: {
+    versionId: string
+    status: AgentReleaseStatus
+    reportedAt: string | null
+    /** 最近一次安装失败的原因，仅 status 为 failed 时有值。 */
+    error?: string | null
+  } | null
   localScriptRelease: { versionId: string; publishedAt: string; summary: string } | null
   /** 节点上报的 Agent 协议版本低于服务端要求，需要升级。 */
   protocolOutdated: boolean

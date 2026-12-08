@@ -22,6 +22,12 @@ use uuid::Uuid;
 // characters. Leave room for result metadata and truncation markers.
 const MAX_STREAM_WIRE_BYTES: usize = (MAX_AGENT_BATCH_RESULT_BYTES - 64 * 1024) / 2;
 
+/// How long a helper may take to exit before it counts as left behind.
+///
+/// A script that starts something in the background and immediately returns can
+/// leave a process that is already on its way out; the run must not fail for it.
+const LEFTOVER_GRACE: Duration = Duration::from_millis(200);
+
 /// Execute one assignment and translate the outcome into a result payload.
 pub async fn execute(
     agent_id: Uuid,
@@ -148,7 +154,8 @@ pub async fn execute(
     } else {
         tokio::time::timeout(timeout, child.wait()).await
     };
-    let (status, exit_code, error) = match wait_result {
+    let ended_on_its_own = matches!(&wait_result, Ok(Ok(_)));
+    let (mut status, exit_code, mut error) = match wait_result {
         Ok(Ok(status)) if status.success() => (RunStatus::Succeeded, status.code(), None),
         Ok(Ok(status)) => (
             RunStatus::Failed,
@@ -172,8 +179,27 @@ pub async fn execute(
         }
     };
 
-    // The task ended on its own or was just killed as a group: leave whatever
-    // it left behind alone and make sure the guard cannot signal anything else.
+    // A script that starts something in the background and returns leaves it
+    // running: the run is over, the work is not, and none of it reaches the log,
+    // so the console would report a success nobody can verify. The timeout path
+    // already signalled the group; only a run that ended on its own can hide
+    // leftovers. Kill them and fail the run.
+    if ended_on_its_own {
+        if let Some(leftovers) = tree.kill_leftovers().await {
+            tracing::warn!(
+                run = %task.run_id,
+                job = %task.job_name,
+                leftovers = %leftovers,
+                "run left background processes behind"
+            );
+            status = RunStatus::Failed;
+            error = Some(format!(
+                "killed background processes left running after the task exited: {leftovers}"
+            ));
+        }
+    }
+
+    // Nothing is left to signal: the group was either empty or just killed.
     tree.disarm();
 
     let stdout = stdout_task.await.unwrap_or_default();
@@ -260,6 +286,11 @@ fn stopped_result(agent_id: Uuid, task: &TaskAssignment, started: Instant) -> Ta
 /// spawned as its own process-group leader (`process_group(0)`), so signalling
 /// the group reaches every descendant.
 ///
+/// The same handle answers the other half of the question: once a task ends, its
+/// group is scanned and whatever is still in it was background work the script
+/// hid by returning early — it is killed and the run is failed instead of
+/// reporting a success whose work is still going ([`Self::kill_leftovers`]).
+///
 /// The guard must be declared *after* the child: locals drop in reverse order,
 /// so the group is signalled while the child still holds its pid, which rules
 /// out the pid being recycled between the kill and the drop of `Child`.
@@ -308,12 +339,102 @@ impl ProcessTree {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Kill whatever a finished run left in its process group, describing it.
+    ///
+    /// `None` means the group was empty — the usual case. A helper that is still
+    /// there after [`LEFTOVER_GRACE`] is background work the script hid by
+    /// returning early, so it is killed and the run is reported as failed.
+    async fn kill_leftovers(&mut self) -> Option<String> {
+        if self.survivors().is_empty() {
+            return None;
+        }
+        tokio::time::sleep(LEFTOVER_GRACE).await;
+        let survivors = self.survivors();
+        if survivors.is_empty() {
+            return None;
+        }
+        let description = describe_processes(&survivors);
+        self.kill();
+        Some(description)
+    }
+
+    /// Pids that are still in the task's process group.
+    #[cfg(unix)]
+    fn survivors(&self) -> Vec<i32> {
+        if !self.armed || self.pid <= 1 {
+            return Vec::new();
+        }
+        let group = self.pid as i32;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut pids: Vec<i32> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|pid| *pid != group)
+            .filter(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| process_group(&stat) == Some(group))
+            })
+            .collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    #[cfg(not(unix))]
+    fn survivors(&self) -> Vec<i32> {
+        Vec::new()
+    }
 }
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// The process group recorded in one `/proc/<pid>/stat` line.
+///
+/// The command name sits in parentheses and may itself contain spaces and
+/// parentheses, so the fields are counted from the last `)`: state, ppid, pgrp.
+#[cfg(unix)]
+fn process_group(stat: &str) -> Option<i32> {
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// The processes a run left behind, for the failure message: pid and command
+/// line, at most three of them.
+fn describe_processes(pids: &[i32]) -> String {
+    let mut parts: Vec<String> = pids
+        .iter()
+        .take(3)
+        .map(|pid| {
+            let command = std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .map(|raw| raw.replace('\0', " "))
+                .unwrap_or_default();
+            let command = command.trim();
+            if command.is_empty() {
+                format!("pid {pid}")
+            } else {
+                format!("pid {pid} ({})", shorten(command, 60))
+            }
+        })
+        .collect();
+    if pids.len() > 3 {
+        parts.push(format!("and {} more", pids.len() - 3));
+    }
+    parts.join(", ")
+}
+
+fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
 }
 
 fn build_command(script: &str) -> Command {
@@ -770,6 +891,89 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("helper pid file was never written: {}", path.display());
+    }
+
+    /// A script that returns while a helper is still running reports success
+    /// nobody can verify, so the run is failed and the helper killed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_run_that_leaves_background_work_running_fails_and_kills_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pid_file = dir.path().join("helper.pid");
+        let task = TaskAssignment {
+            run_id: Uuid::new_v4(),
+            job_id: Uuid::new_v4(),
+            job_name: "leak-test".into(),
+            command: format!("sleep 30 & echo $! > {}; exit 0", pid_file.display()),
+            working_dir: None,
+            timeout_secs: 10,
+            resident: false,
+            labels: Default::default(),
+            released_script: None,
+            execution: None,
+            runtime: None,
+        };
+        let result = execute(
+            Uuid::new_v4(),
+            &task,
+            None,
+            LogCapturePolicy::default(),
+            None,
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Failed, "{:?}", result.error);
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains("background processes"), "{error}");
+        assert!(error.contains("sleep 30"), "{error}");
+
+        let helper = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_exists(helper) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!process_exists(helper), "the leftover helper survived");
+    }
+
+    /// A script that waits for its helpers leaves nothing behind.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_run_that_waits_for_its_helpers_still_succeeds() {
+        let task = TaskAssignment {
+            run_id: Uuid::new_v4(),
+            job_id: Uuid::new_v4(),
+            job_name: "wait-test".into(),
+            command: "sleep 0.1 & wait; exit 0".into(),
+            working_dir: None,
+            timeout_secs: 10,
+            resident: false,
+            labels: Default::default(),
+            released_script: None,
+            execution: None,
+            runtime: None,
+        };
+        let result = execute(
+            Uuid::new_v4(),
+            &task,
+            None,
+            LogCapturePolicy::default(),
+            None,
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Succeeded, "{:?}", result.error);
+    }
+
+    /// The process group is read from the stat line, after the (possibly nested)
+    /// command name.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_group_is_read_from_the_stat_line() {
+        assert_eq!(process_group("4321 (sh) S 1 4321 4321 0 -1"), Some(4321));
+        assert_eq!(process_group("9 (a b) (c) R 1 77 77 0"), Some(77));
+        assert_eq!(process_group("garbage"), None);
     }
 
     /// `kill -0` succeeds for any process we may signal, zombies included.

@@ -82,6 +82,7 @@ pub async fn heartbeat(
             request.agent_id,
             report.ready_releases.as_deref(),
             report.failed_releases.as_deref(),
+            report.release_errors.as_ref(),
             // Legacy heartbeats that omit the arrays must not erase the last
             // known state; they simply do not carry a release report.
             report.ready_releases.as_ref().map(|_| true),
@@ -122,9 +123,20 @@ fn valid_report(report: AgentReleaseReport) -> AgentReleaseReport {
             .take(256)
             .collect()
     };
+    // Reasons are displayed verbatim in the console, so bound what a node can
+    // inject: a known commit, one line, at most 512 characters.
+    let reasons = report.release_errors.map(|errors| {
+        errors
+            .into_iter()
+            .filter(|(commit, _)| cs_core::release::is_hex(commit, 40))
+            .map(|(commit, reason)| (commit, reason.chars().take(512).collect::<String>()))
+            .take(256)
+            .collect()
+    });
     AgentReleaseReport {
         ready_releases: report.ready_releases.map(valid),
         failed_releases: report.failed_releases.map(valid),
+        release_errors: reasons,
     }
 }
 
@@ -166,15 +178,35 @@ async fn poll_node(
     // the last known state instead of flagging the node as unsupported.
     let reports = reports.or(legacy_reported.then_some(true));
     state.primary_store.record_agent_contact(agent.id).await?;
-    state
+    let newly_failed = state
         .store
         .record_workspace_agent_contact(
             agent.id,
             report.ready_releases.as_deref(),
             report.failed_releases.as_deref(),
+            report.release_errors.as_ref(),
             reports,
         )
         .await?;
+    if !newly_failed.is_empty() {
+        // The agent retries on its own, and nothing else on the server records a
+        // failed download; without this line the cause lives only in the agent's
+        // stdout, which is gone as soon as nobody watches that log at the time.
+        tracing::warn!(
+            agent = %agent.name,
+            workspace = %state.workspace_name,
+            commits = ?newly_failed,
+            reasons = ?report.release_errors,
+            "node failed to install a published script version; it retries automatically"
+        );
+        if report.release_errors.is_none() {
+            tracing::warn!(
+                agent = %agent.name,
+                "the node did not say why: its agent build predates failure reasons, so upgrading \
+                 it is the only way to see the cause of the next failure"
+            );
+        }
+    }
     let ready = if supports_releases {
         report.ready_releases.as_deref().unwrap_or_default()
     } else {

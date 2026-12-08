@@ -337,7 +337,7 @@ pub(super) async fn test(
 
 /// Trim a blank template down to `None` so "开关关掉" and "填了空字符串"
 /// behave the same, then enforce the limits the delivery path relies on.
-fn normalize_body(
+pub(crate) fn normalize_body(
     body: Option<String>,
     content_type: Option<BodyFormat>,
 ) -> Result<Option<String>, ApiError> {
@@ -396,7 +396,7 @@ async fn webhook_usage(
     Ok(used)
 }
 
-fn validate_headers(
+pub(crate) fn validate_headers(
     headers: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, ApiError> {
     use reqwest::header::HeaderName;

@@ -66,10 +66,18 @@ no config file is mounted:
 ```bash
 cp .env.example .env
 # fill CS_AGENT_TOKEN (openssl rand -hex 32) and CS_ADMIN_PASSWORD;
-docker compose up -d          # pulls the official images; pass --build after changing source code
+docker compose up -d          # pulls the official images
 ```
 
 Open <http://127.0.0.1:8080>.
+
+The main compose file only pulls images; it has no `build` section. After changing source code,
+build locally with the repo-root `Dockerfile`, overwrite the same tags, then `docker compose up -d`:
+
+```bash
+docker build --target server -t ghcr.io/lijc210/crabscheduler-server:latest .
+docker build --target agent  -t ghcr.io/lijc210/crabscheduler-agent:latest .
+```
 
 ### Kubernetes (Helm)
 
@@ -228,9 +236,12 @@ in `.env` or as a command prefix both work.
 - **Script versions and releases**: works with Git worktrees or plain directories. Commit a version,
   publish it, and agents sync incrementally in the background. Queued runs keep their pinned version;
   roll back by re-publishing an older version.
-- **Execution runtimes**: configure global runtimes (Python, Java, …) with default arguments. Jobs can
-  override arguments and environment variables; agents pass arguments directly to the process, without
-  a shell.
+- **Execution runtimes**: ships three runtimes (Shell, Python, Node) that can be edited or extended,
+  each with default arguments and environment variables. Jobs can override both; agents pass arguments
+  directly to the process, without a shell. Work that needs a flag before the script path (`docker run`,
+  `java -jar`) belongs in the script itself, executed by Shell; `-d` is rejected on save and on publish.
+- **No background leftovers**: when processes are still running after a task exits, the agent kills them
+  and fails that run, reporting the leftover pids and command lines.
 - **Failure retries**: jobs and workflow steps can set a maximum attempt count, retry delay and fixed or
   exponential backoff. The server requeues failed or timed-out runs after the delay; canceled runs,
   disabled jobs and resident jobs are not retried.
@@ -247,6 +258,8 @@ in `.env` or as a command prefix both work.
   4xx/5xx can be diagnosed without reproducing it.
 - **Workflows and backups**: workflow steps declare prerequisites, forming a DAG with parallel
   branches; configuration management exports and restores jobs, workflows, settings and users as YAML.
+  A restore can pick scheduled jobs, resident jobs, workflows, settings or users separately, and task
+  environment variables and callbacks travel with the job.
 - **Execution logs**: agents truncate and report stdout/stderr, and the server stores them per workspace.
   Retention policies cover runs, server releases and agent-local releases.
 - **Live output**: the run detail dialog has an "Output" and a "Live" tab. A running execution streams

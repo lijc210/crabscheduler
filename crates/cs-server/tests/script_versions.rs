@@ -153,6 +153,49 @@ async fn verify_agent_downloads(app: Router, first: &str, second: &str, cache: &
     server.abort();
 }
 
+/// Publishing reads the stored blobs back, so a version committed before the
+/// guard existed is rejected too, not only a fresh save.
+#[tokio::test]
+async fn a_version_that_detaches_a_container_cannot_be_published() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("scripts");
+    let blobs = base.path().join("blobs");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&blobs).unwrap();
+    fs::create_dir(blobs.join("script-releases")).unwrap();
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    let state = application(&store, &root, &blobs).await;
+    let app = console_app(state.clone()).await;
+
+    script(
+        &root.join("run.sh"),
+        "#!/bin/sh\ndocker run -d --name api api:latest\n",
+    );
+    let preview = get(&app, "/script-commits").await;
+    let version = commit(&app, &preview, "detached", StatusCode::CREATED).await;
+    let rejected = publish(
+        &app,
+        version["id"].as_str().unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let message = rejected["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("run.sh"), "{rejected}");
+    assert!(message.contains("docker run -d"), "{rejected}");
+    assert_eq!(
+        get(&app, "/script-releases").await["publications"],
+        json!([]),
+        "a rejected version publishes nothing"
+    );
+
+    // Fixing the script makes the next version publishable.
+    script(&root.join("run.sh"), "#!/bin/sh\n./server.sh\n");
+    let preview = get(&app, "/script-commits").await;
+    let fixed = commit(&app, &preview, "foreground", StatusCode::CREATED).await;
+    let published = publish(&app, fixed["id"].as_str().unwrap(), StatusCode::CREATED).await;
+    assert_eq!(published["commit"], fixed["id"]);
+}
+
 fn script(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
     #[cfg(unix)]

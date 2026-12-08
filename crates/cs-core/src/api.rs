@@ -800,6 +800,9 @@ pub struct AgentScriptRelease {
     /// When the node last reported its release state; absent on legacy rows.
     #[serde(default)]
     pub reported_at: Option<DateTime<Utc>>,
+    /// Why the last installation attempt failed; only set for `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -918,6 +921,12 @@ pub struct AgentReleaseReport {
     /// Version IDs for which the most recent installation attempt failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_releases: Option<Vec<String>>,
+    /// Why the most recent installation of each failed version failed, keyed by
+    /// commit. A separate map rather than a field on `failed_releases` so an
+    /// older server, which only knows the id list, keeps accepting reports from
+    /// a newer agent; agents that cannot say why leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_errors: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1168,4 +1177,49 @@ pub struct ResultReceipt {
     /// False means a transient problem; keep the result and retry it.
     pub final_receipt: bool,
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentReleaseReport;
+
+    /// An agent that predates failure reasons sends only the id list; a newer
+    /// server must read it exactly as before.
+    #[test]
+    fn a_release_report_without_reasons_still_parses() {
+        let report: AgentReleaseReport = serde_json::from_str(
+            r#"{"readyReleases":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                "failedReleases":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            report.ready_releases.as_deref().map(<[String]>::len),
+            Some(1)
+        );
+        assert_eq!(
+            report.failed_releases.as_deref().map(<[String]>::len),
+            Some(1)
+        );
+        assert_eq!(report.release_errors, None);
+    }
+
+    /// The reasons ride in their own field, so a server that only knows the id
+    /// list ignores them instead of rejecting the whole contact.
+    #[test]
+    fn reasons_travel_beside_the_id_list() {
+        let report: AgentReleaseReport = serde_json::from_str(
+            r#"{"failedReleases":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+                "releaseErrors":{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":"cached release is damaged"}}"#,
+        )
+        .unwrap();
+        let errors = report.release_errors.expect("reasons");
+        assert_eq!(
+            errors.get(&"b".repeat(40)).map(String::as_str),
+            Some("cached release is damaged")
+        );
+
+        // Nothing is emitted when a node cannot say why.
+        let silent = serde_json::to_value(AgentReleaseReport::default()).unwrap();
+        assert_eq!(silent, serde_json::json!({}));
+    }
 }

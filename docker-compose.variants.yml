@@ -62,9 +62,13 @@ services:
       args:
         CS_AGENT_TAG: ${CS_AGENT_TAG:-latest}
         CS_DOCKER_TAG: ${CS_DOCKER_TAG:-27-cli}
-        DOCKER_GID: ${CS_DOCKER_GID:-999}
+        # 同一个变量既进镜像（docker 组）也进运行期（group_add），只需设一处。
+        CS_DOCKER_GID: ${CS_DOCKER_GID:-0}
+    # socket 的属组由 CS_DOCKER_GID 统一控制：默认 0 只对桌面运行时（Docker Desktop /
+    # OrbStack / Colima，socket 属于 root:root）成立；Linux 上要覆盖成
+    # `stat -c '%g' /var/run/docker.sock`（常见 998 / 999）。改了这个值要重建镜像 
     group_add:
-      - "${CS_DOCKER_GID:-999}"
+      - "${CS_DOCKER_GID:-0}"
     image: crabscheduler-agent-docker:local
     stop_grace_period: 45s
     restart: unless-stopped

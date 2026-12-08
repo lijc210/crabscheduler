@@ -15,6 +15,10 @@ web/dist
 web/.vite
 web/coverage
 
+# Python
+__pycache__/
+*.pyc
+
 # Env / editor / OS
 .env
 .env.local

@@ -59,10 +59,18 @@ flowchart LR
 ```bash
 cp .env.example .env
 # 填 CS_AGENT_TOKEN（openssl rand -hex 32）与 CS_ADMIN_PASSWORD；
-docker compose up -d          # 拉取官方镜像；改过源码用 docker compose up -d --build
+docker compose up -d          # 拉取官方镜像
 ```
 
 打开 <http://127.0.0.1:8080>。
+
+主 compose 只拉镜像、不带 `build` 段。改过源码要先用仓库根目录的 `Dockerfile` 在本地构建，
+再用同名 tag 覆盖后 `docker compose up -d`：
+
+```bash
+docker build --target server -t ghcr.io/lijc210/crabscheduler-server:latest .
+docker build --target agent  -t ghcr.io/lijc210/crabscheduler-agent:latest .
+```
 
 ### Kubernetes（Helm）
 
@@ -206,8 +214,11 @@ CS_SERVER_LOG=info,tower_http=debug make run
   删除前显示数量并二次确认，只有具备写权限的用户可以删除。
 - **脚本版本与发布**：支持 Git 工作区或普通目录，提交版本后按版本发布，Agent 后台增量同步；
   已入队运行锁定版本，回滚只需重新发布旧版本。
-- **任务运行时**：可配置 Python、Java 等全局运行时及默认参数，任务可覆盖参数与环境变量；
-  参数由 Agent 逐项传给进程，不经 Shell。
+- **任务运行时**：默认自带 Shell、Python、Node 三个运行时，可改可增，支持默认参数与环境变量，
+  任务可覆盖；参数由 Agent 逐项传给进程，不经 Shell。容器化任务和 `java -jar` 这类需要
+  固定参数前置的用法写进脚本、用 Shell 运行（`docker run` 不要加 `-d`，会在保存/发布时被拦下）。
+- **后台进程不放过**：任务结束后仍有后台进程在跑时，Agent 会终止它们并把该次运行标记为失败，
+  错误信息里给出残留进程的 PID 与命令行。
 - **失败重试**：任务和工作流步骤可配置最多尝试次数、重试间隔与固定/指数退避；失败或超时后
   由服务端延迟重新排队，取消、停用或常驻任务不参与重试。
 - **任务分组**：普通任务可归入单级分组，任务列表按分组分段展示并支持筛选；分组可重命名、
@@ -219,7 +230,8 @@ CS_SERVER_LOG=info,tower_http=debug make run
   请求头和模板。每次发送都留一条记录（「执行记录 → 回调记录」，管理员可见），
   可查看渲染后的请求参数、接收端状态码与响应摘要，便于排查 4xx/5xx。
 - **工作流与备份**：工作流步骤可声明前置步骤，形成可并行的有向无环图；「管理节点」支持任务、
-  工作流、参数和用户的 YAML 备份与恢复。
+  工作流、参数和用户的 YAML 备份与恢复，恢复可按定时任务、常驻任务、工作流任务、参数配置、用户
+  分别选择；任务环境变量与回调配置随任务一起备份。
 - **执行日志**：Agent 按配置截断并回传 stdout/stderr，服务端按工作空间落盘；可设置执行记录、
   服务端版本和 Agent 本地版本的保留策略。
 - **实时输出**：执行详情分「输出」与「实时」两个页签。运行中的执行边跑边推 stdout/stderr，

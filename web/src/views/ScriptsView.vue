@@ -105,6 +105,10 @@
                 {{ formatBytes(entry.script.size) }} · {{ formatRelative(entry.script.modifiedAt) }}
               </v-list-item-subtitle>
               <template #append>
+                <v-btn v-if="canWriteWorkspace" icon="mdi-rename-box" variant="text"
+                  size="x-small" :aria-label="`重命名${entry.script ? '脚本' : '目录'} ${entry.name}`"
+                  :title="entry.script ? '重命名或移动脚本' : '重命名或移动目录（含其中内容）'"
+                  @click.stop="openRename(entry)" />
                 <v-btn v-if="canWriteWorkspace" icon="mdi-delete-outline" variant="text"
                   size="x-small" color="error" :aria-label="`删除${entry.script ? '脚本' : '目录'} ${entry.name}`"
                   :title="entry.script ? '删除脚本' : '删除目录及其中的所有内容'"
@@ -243,6 +247,33 @@
         <v-spacer />
         <v-btn variant="text" :disabled="creating" @click="createOpen = false">取消</v-btn>
         <v-btn color="primary" :loading="creating" @click="createEntry">创建</v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <v-dialog v-model="renameOpen" max-width="440" :persistent="renaming">
+    <v-card class="surface-card">
+      <v-card-title class="px-5 pt-5">重命名{{ renameTarget?.script ? '脚本' : '目录' }}</v-card-title>
+      <v-card-text class="px-5">
+        <div class="text-caption text-medium-emphasis mono mb-2">{{ renameTarget?.name }}</div>
+        <v-text-field
+          v-model="renameName"
+          label="新名称"
+          placeholder="deploy.sh"
+          autofocus
+          hide-details="auto"
+          :error-messages="renameError"
+          @keyup.enter="confirmRename"
+        />
+        <v-select v-model="renameParent" :items="directoryOptions" label="所在目录" class="mt-3" hide-details />
+        <p class="text-caption text-medium-emphasis mt-3">
+          重命名目录会连同其中的文件一起移动。已发布版本中的路径不会自动更新，需要重新提交并发布。
+        </p>
+      </v-card-text>
+      <v-card-actions class="px-5 pb-4">
+        <v-spacer />
+        <v-btn variant="text" :disabled="renaming" @click="renameOpen = false">取消</v-btn>
+        <v-btn color="primary" :loading="renaming" @click="confirmRename">保存</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -428,6 +459,13 @@ const createParent = ref('')
 const newName = ref('')
 const createError = ref('')
 const creating = ref(false)
+
+const renameOpen = ref(false)
+const renameTarget = ref<TreeEntry | null>(null)
+const renameParent = ref('')
+const renameName = ref('')
+const renameError = ref('')
+const renaming = ref(false)
 
 const confirmOpen = ref(false)
 const deleteOpen = ref(false)
@@ -807,6 +845,67 @@ async function createEntry(): Promise<void> {
   } finally {
     creating.value = false
   }
+}
+
+function openRename(entry: TreeEntry): void {
+  if (!canWriteWorkspace.value) return
+  renameTarget.value = entry
+  renameParent.value = parentPath(entry.name)
+  renameName.value = baseName(entry.name)
+  renameError.value = ''
+  renameOpen.value = true
+}
+
+async function confirmRename(): Promise<void> {
+  const target = renameTarget.value
+  if (!target || renaming.value) return
+  const name = renameName.value.trim()
+  if (!name) {
+    renameError.value = '请输入名称'
+    return
+  }
+  if (/[\\/:]/.test(name)) {
+    renameError.value = '名称不能包含路径分隔符，使用「所在目录」选择位置'
+    return
+  }
+  const to = renameParent.value ? `${renameParent.value}/${name}` : name
+  if (to === target.name) {
+    renameOpen.value = false
+    return
+  }
+  renaming.value = true
+  renameError.value = ''
+  try {
+    const renamed = await scriptsApi.rename(target.name, to)
+    // Keep the open file and the expanded folders on the new path before the
+    // refreshed listing prunes them.
+    applyRename(target.name, renamed.name)
+    const loaded = await loadList()
+    renameOpen.value = false
+    if (!loaded) {
+      notify(error.value ?? '重命名后刷新列表失败', 'error')
+      return
+    }
+    notify(`已重命名为 ${renamed.name}`)
+  } catch (err) {
+    renameError.value = messageOf(err)
+  } finally {
+    renaming.value = false
+  }
+}
+
+/** Move the editor, the current directory and the expanded folders with the entry. */
+function applyRename(from: string, to: string): void {
+  const relocate = (path: string): string => {
+    if (path === from) return to
+    return path.startsWith(`${from}/`) ? `${to}${path.slice(from.length)}` : path
+  }
+  if (activeName.value) activeName.value = relocate(activeName.value)
+  currentDirectory.value = relocate(currentDirectory.value)
+  const next = new Set<string>()
+  for (const path of expanded.value) next.add(relocate(path))
+  expanded.value = next
+  expandPath(parentPath(to))
 }
 
 function openDelete(entry: TreeEntry): void {

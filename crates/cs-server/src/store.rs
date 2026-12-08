@@ -3174,19 +3174,42 @@ impl Store {
     /// Register an agent. The node name is the identity, so re-registering the
     /// same name refreshes the existing row instead of creating duplicates even
     /// when the hostname changed — a recreated container gets a new hostname.
+    /// Taking over a name that is still online under another hostname logs a
+    /// warning: the two processes then share one node record.
     pub async fn register_agent(&self, request: &AgentRegisterRequest) -> CsResult<Uuid> {
         let labels = labels_to_json(&request.labels)?;
         let now = to_ts(Utc::now());
         let name = request.name.trim();
 
-        let existing: Option<String> = sqlx::query_scalar("SELECT id FROM agents WHERE name = ?")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
+        // The hostname and the status of the row this name already owns are only
+        // read to detect a duplicate: two processes sharing a name is a
+        // misconfiguration, and the only trace of it would otherwise be the
+        // hostname silently flipping in the console.
+        let existing: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT id, hostname, status, last_heartbeat_at FROM agents WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
 
-        if let Some(raw_id) = existing {
+        if let Some((raw_id, hostname, status, last_heartbeat_at)) = existing {
             let id = parse_uuid(&raw_id)?;
+            // Rejecting the registration is not an option: a recreated container
+            // comes back with a new hostname while the old row is still online,
+            // and that is the normal case. Report it instead, so an operator that
+            // started a second node with the same `CS_AGENT_NAME` can see why the
+            // two processes share one capacity and steal each other's tasks.
+            if takes_over_live_name(&status, &hostname, &request.hostname) {
+                tracing::warn!(
+                    agent = %name,
+                    previous_hostname = %hostname,
+                    hostname = %request.hostname,
+                    previous_last_heartbeat_at = %last_heartbeat_at,
+                    "node name is already in use: another hostname registered while this node \
+                     is still online, so both processes now run as the same node"
+                );
+            }
             sqlx::query(
                 "UPDATE agents SET hostname = ?, os = ?, arch = ?, version = ?, protocol_version = ?, \
                  labels = ?, label = ?, capacity = ?, status = 'online', last_heartbeat_at = ?, \
@@ -3206,8 +3229,13 @@ impl Store {
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+            // A restart says nothing about the versions it was carrying a moment
+            // ago: forget both lists so the console shows "waiting" until the
+            // node reports again, instead of a stale failure (or a stale ready)
+            // from the previous process.
             sqlx::query(
-                "UPDATE workspace_agent_releases SET ready_releases = NULL WHERE agent_id = ?",
+                "UPDATE workspace_agent_releases SET ready_releases = NULL, \
+                 failed_releases = NULL, release_errors = NULL WHERE agent_id = ?",
             )
             .bind(id.to_string())
             .execute(&self.pool)
@@ -3404,24 +3432,54 @@ impl Store {
         Ok(())
     }
 
+    /// Store what a node reports about published script versions.
+    ///
+    /// Returns the commits that are failing now but were not failing in the
+    /// previous report, so the caller can log a failure once instead of on
+    /// every contact.
     pub async fn record_workspace_agent_contact(
         &self,
         id: Uuid,
         ready: Option<&[String]>,
         failed: Option<&[String]>,
+        errors: Option<&BTreeMap<String, String>>,
         reports: Option<bool>,
-    ) -> CsResult<()> {
+    ) -> CsResult<Vec<String>> {
         let json = |ids: Option<&[String]>| {
             ids.map(serde_json::to_string)
                 .transpose()
                 .map_err(CsError::internal)
         };
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT failed_releases FROM workspace_agent_releases \
+             WHERE workspace_id = ? AND agent_id = ?",
+        )
+        .bind(self.ws()?)
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let newly_failed = match failed {
+            Some(current) => {
+                let before: Vec<String> = previous
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                current
+                    .iter()
+                    .filter(|commit| !before.contains(commit))
+                    .cloned()
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         let reported_at = to_ts(Utc::now());
         sqlx::query(
-            "INSERT INTO workspace_agent_releases (workspace_id, agent_id, ready_releases, failed_releases, local_release, reported_at, reports_releases)
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, agent_id) DO UPDATE SET
+            "INSERT INTO workspace_agent_releases (workspace_id, agent_id, ready_releases, failed_releases, release_errors, local_release, reported_at, reports_releases)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, agent_id) DO UPDATE SET
                 ready_releases = CASE WHEN ? THEN excluded.ready_releases ELSE workspace_agent_releases.ready_releases END,
                 failed_releases = CASE WHEN ? THEN excluded.failed_releases ELSE workspace_agent_releases.failed_releases END,
+                release_errors = CASE WHEN ? THEN excluded.release_errors ELSE workspace_agent_releases.release_errors END,
                 local_release = COALESCE(excluded.local_release, workspace_agent_releases.local_release),
                 reported_at = CASE WHEN ? THEN excluded.reported_at ELSE workspace_agent_releases.reported_at END,
                 reports_releases = COALESCE(?, workspace_agent_releases.reports_releases)",
@@ -3430,17 +3488,25 @@ impl Store {
         .bind(id.to_string())
         .bind(json(ready)?)
         .bind(json(failed)?)
+        .bind(
+            errors
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(CsError::internal)?,
+        )
         .bind(ready.and_then(|ids| ids.first()))
         .bind(&reported_at)
         .bind(reports.unwrap_or(false))
         .bind(ready.is_some())
+        .bind(failed.is_some())
+        // Reasons travel with the id list: a node that clears it also clears them.
         .bind(failed.is_some())
         .bind(ready.is_some())
         .bind(reports)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(())
+        Ok(newly_failed)
     }
 
     pub async fn delete_workspace_agent_release(&self, id: Uuid) -> CsResult<()> {
@@ -3498,6 +3564,7 @@ impl Store {
                     COALESCE(wr.reports_releases, 0) AS reports_releases,
                     EXISTS (SELECT 1 FROM json_each(wr.ready_releases) WHERE value = active.commit_id) AS is_ready,
                     EXISTS (SELECT 1 FROM json_each(wr.failed_releases) WHERE value = active.commit_id) AS failed,
+                    (SELECT json_extract(wr.release_errors, '$.' || active.commit_id)) AS failure_error,
                     wr.reported_at AS reported_at,
                     local.manifest ->> '$.version.summary' AS local_summary,
                     (SELECT COUNT(*) FROM job_runs r
@@ -3524,10 +3591,17 @@ impl Store {
                 let ready: bool = row.try_get("is_ready").map_err(db_err)?;
                 let reported_at = parse_optional_ts(row.try_get("reported_at").map_err(db_err)?)?;
                 let status = agent_release_status(reports, ready, failed);
+                // Only a failure carries a reason; a stale one must not leak
+                // into a chip that reads "ready".
+                let error = match status {
+                    AgentReleaseStatus::Failed => row.try_get("failure_error").map_err(db_err)?,
+                    _ => None,
+                };
                 let script_release = version_id.map(|version_id| AgentScriptRelease {
                     version_id,
                     status,
                     reported_at,
+                    error,
                 });
                 let local_id: Option<String> = row.try_get("local_id").map_err(db_err)?;
                 let published_at: Option<String> =
@@ -3562,6 +3636,7 @@ impl Store {
                     COALESCE(wr.reports_releases, 0) AS reports_releases,
                     EXISTS (SELECT 1 FROM json_each(wr.ready_releases) WHERE value = active.commit_id) AS is_ready,
                     EXISTS (SELECT 1 FROM json_each(wr.failed_releases) WHERE value = active.commit_id) AS failed,
+                    (SELECT json_extract(wr.release_errors, '$.' || active.commit_id)) AS failure_error,
                     wr.reported_at AS reported_at,
                     local.manifest ->> '$.version.summary' AS local_summary,
                     (SELECT published_at FROM script_publications WHERE commit_id = local.commit_id ORDER BY id LIMIT 1) AS local_published_at
@@ -3583,10 +3658,17 @@ impl Store {
                 let ready: bool = row.try_get("is_ready").map_err(db_err)?;
                 let reported_at = parse_optional_ts(row.try_get("reported_at").map_err(db_err)?)?;
                 let status = agent_release_status(reports, ready, failed);
+                // Only a failure carries a reason; a stale one must not leak
+                // into a chip that reads "ready".
+                let error = match status {
+                    AgentReleaseStatus::Failed => row.try_get("failure_error").map_err(db_err)?,
+                    _ => None,
+                };
                 let script_release = release_id.map(|version_id| AgentScriptRelease {
                     version_id,
                     status,
                     reported_at,
+                    error,
                 });
                 let local_id: Option<String> = row.try_get("local_id").map_err(db_err)?;
                 let published_at: Option<String> =
@@ -3914,6 +3996,15 @@ fn run_eligibility(run: &str) -> String {
     format!("({run}.target_agent_id = ? OR ({run}.target_agent_id IS NULL AND ({eligibility})))")
 }
 
+/// Whether this registration takes a node name over from a node that is still
+/// online somewhere else.
+///
+/// A recreated container does exactly that with a new hostname, so this cannot
+/// reject the registration — it is the signal the log warning is built on.
+fn takes_over_live_name(existing_status: &str, existing_hostname: &str, hostname: &str) -> bool {
+    existing_status == "online" && existing_hostname != hostname
+}
+
 fn push_run_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &RunFilter) {
     if let Some(queued_after) = filter.queued_after {
         qb.push(" AND r.queued_at >= ")
@@ -4229,4 +4320,24 @@ fn ensure_parent_dir(database_url: &str) -> CsResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::takes_over_live_name;
+
+    #[test]
+    fn a_name_held_online_by_another_host_is_reported() {
+        // The same `CS_AGENT_NAME` started twice: two processes, one node.
+        assert!(takes_over_live_name("online", "3f2a9c1b", "6b0d7e24"));
+    }
+
+    #[test]
+    fn a_recreated_container_is_not_reported() {
+        // A restart or recreate reuses the name from the same hostname, and the
+        // old row is still online for a moment either way.
+        assert!(!takes_over_live_name("online", "3f2a9c1b", "3f2a9c1b"));
+        // The previous node already went offline: nothing is shared.
+        assert!(!takes_over_live_name("offline", "3f2a9c1b", "6b0d7e24"));
+    }
 }

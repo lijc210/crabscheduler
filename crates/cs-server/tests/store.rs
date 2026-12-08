@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use chrono::Utc;
-use cs_core::api::{AgentRegisterRequest, ExecutionRuntime, TaskResultRequest};
+use cs_core::api::{AgentRegisterRequest, AgentReleaseStatus, ExecutionRuntime, TaskResultRequest};
 use cs_core::model::Labels;
 use cs_core::model::{
     Agent, DisableReason, Job, JobExecutionMode, JobGroup, JobNotification, JobRetryPolicy, JobRun,
@@ -15,6 +15,12 @@ use uuid::Uuid;
 fn temp_database() -> (String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     (format!("sqlite://{}/test.db", dir.path().display()), dir)
+}
+
+/// Replays one embedded migration the way an upgrade applies it.
+async fn replay_migration(url: &str, sql: &str) {
+    let pool = sqlx::SqlitePool::connect(url).await.unwrap();
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
 }
 
 fn sample_job() -> Job {
@@ -151,6 +157,81 @@ async fn agent_identity_is_the_node_name_not_the_hostname() {
     assert_eq!(agents.len(), 1, "one node name keeps one row");
     assert_eq!(agents[0].hostname, "9f2c1ab4d7e0");
     assert_eq!(agents[0].capacity, 2);
+}
+
+/// A node that cannot install a version says why. The console reads the reason
+/// back from the release report, and only a newly failing version is news.
+#[tokio::test]
+async fn a_failed_release_report_carries_its_reason_once() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url)
+        .await
+        .unwrap()
+        .with_workspace(1)
+        .with_script_scope("test-scripts".into());
+    let agent_id = register(&store, "worker").await;
+
+    let package = ReleaseManifest {
+        version: GitVersion {
+            id: "b".repeat(40),
+            summary: "release".to_owned(),
+            author: "test".to_owned(),
+            committed_at: Utc::now(),
+        },
+        files: vec![ReleaseFile {
+            path: "bin/run.sh".to_owned(),
+            sha256: sha256(b""),
+            size: 0,
+            executable: true,
+        }],
+    };
+    let commit = store.publish(&package).await.unwrap().commit;
+
+    let failed = vec![commit.clone()];
+    let reasons = BTreeMap::from([(
+        commit.clone(),
+        "cached release is damaged: release file is invalid".to_owned(),
+    )]);
+
+    // The first report is news; the same one repeated is not.
+    let first = store
+        .record_workspace_agent_contact(
+            agent_id,
+            Some(&[]),
+            Some(&failed),
+            Some(&reasons),
+            Some(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first, failed);
+    let again = store
+        .record_workspace_agent_contact(
+            agent_id,
+            Some(&[]),
+            Some(&failed),
+            Some(&reasons),
+            Some(true),
+        )
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "a repeated report is not a new failure");
+
+    let mut agents = store.list_agents().await.unwrap();
+    let release = agents.remove(0).script_release.expect("active release");
+    assert!(matches!(release.status, AgentReleaseStatus::Failed));
+    assert_eq!(
+        release.error.as_deref(),
+        Some("cached release is damaged: release file is invalid")
+    );
+
+    // A restart forgets both lists: the console must show "waiting", not a
+    // failure left over from the process that just went away.
+    register(&store, "worker").await;
+    let mut agents = store.list_agents().await.unwrap();
+    let release = agents.remove(0).script_release.expect("active release");
+    assert!(matches!(release.status, AgentReleaseStatus::NotReady));
+    assert_eq!(release.error, None);
 }
 
 #[tokio::test]
@@ -1209,8 +1290,10 @@ async fn standard_runtimes_are_seeded_without_overwriting_existing_ones() {
         .into_iter()
         .map(|runtime| runtime.id)
         .collect();
-    // A fresh install ships the standard runtimes in a stable order.
-    assert_eq!(seeded, ["python", "node", "java"]);
+    // A fresh install ships the standard runtimes in a stable order. `docker` and
+    // `java` are not among them: containerised tasks belong in a script run by
+    // `shell`, and a jar needs `-jar` before the path a runtime appends.
+    assert_eq!(seeded, ["shell", "python", "node"]);
 
     // Saving replaces the list; the seed must not resurrect a removed runtime
     // on the next start either.
@@ -1234,6 +1317,133 @@ async fn standard_runtimes_are_seeded_without_overwriting_existing_ones() {
     assert_eq!(python.program, "/opt/py/bin/python3.12");
     assert_eq!(python.args, ["-u"]);
     assert_eq!(python.env.get("APP_ENV").map(String::as_str), Some("prod"));
+}
+
+#[tokio::test]
+async fn standard_runtimes_are_merged_into_an_existing_list_without_losing_edits() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
+    // The list an install seeded before shell/docker existed: python was edited
+    // by the administrator and a runtime was added by hand.
+    store
+        .save_execution_runtimes(&[
+            ExecutionRuntime {
+                id: "python".into(),
+                name: "我的 Python".into(),
+                program: "/opt/py/bin/python3.12".into(),
+                args: vec!["-u".into()],
+                env: BTreeMap::from([("APP_ENV".into(), "prod".into())]),
+            },
+            ExecutionRuntime {
+                id: "java".into(),
+                name: "java".into(),
+                program: "java".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            ExecutionRuntime {
+                id: "golang".into(),
+                name: "go".into(),
+                program: "go".into(),
+                args: vec!["run".into()],
+                env: BTreeMap::new(),
+            },
+        ])
+        .await
+        .unwrap();
+
+    // Upgrading runs the seed once more; it fills in the missing ids and puts the
+    // standard set back in order without touching what is already configured.
+    replay_migration(
+        &url,
+        include_str!("../migrations/0056_execution_runtime_defaults.sql"),
+    )
+    .await;
+    // The seed ships `docker` and `java` only to have them dropped again on the
+    // same upgrade. The `java` row above is the untouched seed, so it goes; the
+    // edited `python` and the hand-made `golang` stay.
+    replay_migration(
+        &url,
+        include_str!("../migrations/0058_remove_default_docker_runtime.sql"),
+    )
+    .await;
+    replay_migration(
+        &url,
+        include_str!("../migrations/0060_remove_default_java_runtime.sql"),
+    )
+    .await;
+
+    let runtimes = store.execution_runtimes().await.unwrap();
+    let ids: Vec<&str> = runtimes.iter().map(|runtime| runtime.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["shell", "python", "node", "golang"],
+        "standard runtimes lead, hand-made ones follow"
+    );
+    let python = &runtimes[1];
+    assert_eq!(python.name, "我的 Python");
+    assert_eq!(python.program, "/opt/py/bin/python3.12");
+    assert_eq!(python.args, ["-u"]);
+    assert_eq!(python.env.get("APP_ENV").map(String::as_str), Some("prod"));
+    assert_eq!(runtimes[0].program, "sh");
+}
+
+#[tokio::test]
+async fn seeded_runtimes_that_do_not_fit_the_launcher_are_removed_unless_edited() {
+    let (url, _dir) = temp_database();
+    let store = Store::connect(&url).await.unwrap().with_workspace(1);
+    // A fresh install seeds `docker` and `java` and drops both again: a container
+    // belongs in the script (a runtime cannot mount the release directory nor
+    // expand `$PWD`), and a jar needs `-jar` in front of the path.
+    let ids: Vec<String> = store
+        .execution_runtimes()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|runtime| runtime.id)
+        .collect();
+    assert_eq!(ids, ["shell", "python", "node"]);
+
+    // An entry the administrator edited is their own configuration and stays.
+    store
+        .save_execution_runtimes(&[
+            ExecutionRuntime {
+                id: "docker".into(),
+                name: "Docker CLI".into(),
+                program: "docker".into(),
+                args: vec!["run".into(), "--rm".into()],
+                env: BTreeMap::new(),
+            },
+            ExecutionRuntime {
+                id: "java".into(),
+                name: "Java 21".into(),
+                program: "/opt/jdk-21/bin/java".into(),
+                args: vec!["-jar".into()],
+                env: BTreeMap::new(),
+            },
+        ])
+        .await
+        .unwrap();
+    replay_migration(
+        &url,
+        include_str!("../migrations/0058_remove_default_docker_runtime.sql"),
+    )
+    .await;
+    replay_migration(
+        &url,
+        include_str!("../migrations/0060_remove_default_java_runtime.sql"),
+    )
+    .await;
+    let runtimes = store.execution_runtimes().await.unwrap();
+    let names: Vec<&str> = runtimes
+        .iter()
+        .map(|runtime| runtime.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["Docker CLI", "Java 21"],
+        "edited entries are not seeds"
+    );
 }
 
 #[tokio::test]

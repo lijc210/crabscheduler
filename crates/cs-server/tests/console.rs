@@ -1913,6 +1913,159 @@ async fn scripts_and_directories_can_be_deleted() {
 }
 
 #[tokio::test]
+async fn scripts_that_detach_a_container_cannot_be_saved() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    send(
+        &app,
+        "POST",
+        "/scripts",
+        json!({"name":"deploy.sh"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+
+    // The message names the file and the line, so the author can fix it.
+    let rejected = send(
+        &app,
+        "PUT",
+        "/scripts/deploy.sh",
+        json!({"content":"#!/bin/sh\ndocker run -d --name api api:latest\n"}),
+        &headers,
+        S::BAD_REQUEST,
+    )
+    .await;
+    let body = json_body(rejected).await;
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("deploy.sh"), "{body}");
+    assert!(message.contains("第 2 行"), "{body}");
+
+    // Foreground containers and shell background jobs are left to the agent,
+    // which kills whatever a finished run leaves behind in its process group.
+    let saved = send(
+        &app,
+        "PUT",
+        "/scripts/deploy.sh",
+        json!({"content":"#!/bin/sh\nset -eu\ndocker run --rm api:latest echo hi\nnohup ./watch.sh &\n"}),
+        &headers,
+        S::OK,
+    )
+    .await;
+    assert_eq!(json_body(saved).await["name"], "deploy.sh");
+}
+
+#[tokio::test]
+async fn scripts_and_directories_can_be_renamed_from_the_console() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    send(
+        &app,
+        "POST",
+        "/scripts",
+        json!({"name":"old.sh"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+    let renamed = send(
+        &app,
+        "POST",
+        "/script-renames",
+        json!({"from":"old.sh","to":"new.sh"}),
+        &headers,
+        S::OK,
+    )
+    .await;
+    assert_eq!(json_body(renamed).await["name"], "new.sh");
+    let listing =
+        json_body(send(&app, "GET", "/scripts", Value::Null, &headers, S::OK).await).await;
+    let names: Vec<&str> = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["new.sh"], "{listing}");
+
+    // Directories keep their contents and report the usual 4xx for bad targets.
+    send(
+        &app,
+        "POST",
+        "/script-directories",
+        json!({"name":"ops"}),
+        &headers,
+        S::CREATED,
+    )
+    .await;
+    send(
+        &app,
+        "POST",
+        "/script-renames",
+        json!({"from":"ops","to":"ops2"}),
+        &headers,
+        S::OK,
+    )
+    .await;
+    send(
+        &app,
+        "POST",
+        "/script-renames",
+        json!({"from":"new.sh","to":"missing/new.sh"}),
+        &headers,
+        S::BAD_REQUEST,
+    )
+    .await;
+    send(
+        &app,
+        "POST",
+        "/script-renames",
+        json!({"from":"new.sh","to":"ops2"}),
+        &headers,
+        S::CONFLICT,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn finished_runs_can_be_deleted_but_active_runs_cannot() {
     use StatusCode as S;
 

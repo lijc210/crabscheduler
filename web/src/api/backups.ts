@@ -2,6 +2,8 @@ import { globalApi } from './client'
 
 export type BackupKind = 'tasks' | 'workflows' | 'settings' | 'users'
 export type RestoreMode = 'merge' | 'overwrite'
+/** Which half of the `tasks` category to restore; empty means both. */
+export type TaskKind = 'scheduled' | 'resident'
 
 export interface BackupPolicy {
   enabled: boolean
@@ -38,6 +40,12 @@ export const backupsApi = {
   list: (kind: BackupKind) => globalApi.get<BackupEntry[]>(`/backups/${kind}`),
   create: (kind: BackupKind) => globalApi.post<BackupEntry>(`/backups/${kind}`),
   read: (kind: BackupKind, id: string) => globalApi.get<BackupFile>(`/backups/${kind}/${id}`),
-  restore: (kind: BackupKind, document: unknown, workspaceIds: string[], mode: RestoreMode) =>
-    globalApi.post<RestoreResult>(`/backups/${kind}/restore`, { document, workspaceIds, mode }),
+  restore: (
+    kind: BackupKind,
+    document: unknown,
+    workspaceIds: string[],
+    mode: RestoreMode,
+    taskKinds: TaskKind[] = [],
+  ) =>
+    globalApi.post<RestoreResult>(`/backups/${kind}/restore`, { document, workspaceIds, mode, taskKinds }),
 }

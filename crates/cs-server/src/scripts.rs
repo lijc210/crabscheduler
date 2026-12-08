@@ -170,6 +170,58 @@ impl ScriptStore {
         Ok(name)
     }
 
+    /// Rename a script or a directory, or move either into another directory of
+    /// the same root.
+    ///
+    /// Directories move with their contents. The destination must not exist and
+    /// its parent has to be a real directory: `resolve_path` checks every parent
+    /// of both sides without following links, so a symlinked parent cannot be
+    /// used to escape the root.
+    pub async fn rename(&self, from: &str, to: &str) -> CsResult<String> {
+        let from = normalize_path(from)?;
+        let to = normalize_path(to)?;
+        if from == to {
+            return Ok(to);
+        }
+        // A directory cannot become its own descendant; `rename(2)` would fail
+        // with a confusing EINVAL instead.
+        if to.starts_with(&format!("{from}/")) {
+            return Err(CsError::validation("不能把目录移动到它自己里面"));
+        }
+        let source = self.resolve_path(&from).await?;
+        let metadata = match tokio::fs::symlink_metadata(&source).await {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(CsError::not_found(format!("{from} 不存在")));
+            }
+            Err(err) => return Err(io_error("读取脚本信息失败", err)),
+        };
+        if metadata.is_symlink() || !(metadata.is_file() || metadata.is_dir()) {
+            return Err(CsError::validation(format!("{from} 不是普通文件或目录")));
+        }
+        let target = match self.resolve_path(&to).await {
+            Ok(target) => target,
+            // A missing parent is the operator's mistake, not a 404 on the
+            // source they asked to rename.
+            Err(CsError::NotFound(_)) => {
+                return Err(CsError::validation(format!(
+                    "{} 不存在，无法重命名到该位置",
+                    parent_of(&to)
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+        match tokio::fs::symlink_metadata(&target).await {
+            Ok(_) => return Err(CsError::conflict(format!("{to} 已存在"))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error("读取脚本信息失败", err)),
+        }
+        tokio::fs::rename(&source, &target)
+            .await
+            .map_err(|err| io_error("重命名失败", err))?;
+        Ok(to)
+    }
+
     /// Delete one regular script. Symlinks and directories are never followed.
     pub async fn delete(&self, name: &str) -> CsResult<()> {
         let name = normalize_path(name)?;
@@ -339,6 +391,10 @@ fn normalize_name(name: &str) -> CsResult<String> {
         return Err(CsError::validation("脚本名不能包含控制字符"));
     }
     Ok(trimmed.to_owned())
+}
+
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |(parent, _)| parent)
 }
 
 fn modified_at(metadata: &std::fs::Metadata) -> DateTime<Utc> {
@@ -511,6 +567,63 @@ mod tests {
             );
         }
         assert!(store.create_directory("missing/child").await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn renames_scripts_and_directories_in_place() {
+        let root = temp_dir();
+        let store = ScriptStore::new(&root);
+        store.create("deploy.sh").await.unwrap();
+        store
+            .write("deploy.sh", "#!/bin/sh\necho hi\n")
+            .await
+            .unwrap();
+        store.create_directory("部署").await.unwrap();
+        store.create("部署/一.sh").await.unwrap();
+
+        // A plain rename keeps contents and stays in the same parent.
+        store.rename("deploy.sh", "release.sh").await.unwrap();
+        assert_eq!(
+            store.read("release.sh").await.unwrap().content,
+            "#!/bin/sh\necho hi\n"
+        );
+        assert!(matches!(
+            store.read("deploy.sh").await,
+            Err(CsError::NotFound(_))
+        ));
+
+        // Moving into another directory, and renaming that directory, both work.
+        store.rename("release.sh", "部署/发布.sh").await.unwrap();
+        store.rename("部署", "发布").await.unwrap();
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed.directories, ["发布"]);
+        assert_eq!(
+            store.read("发布/发布.sh").await.unwrap().content,
+            "#!/bin/sh\necho hi\n"
+        );
+        assert_eq!(store.read("发布/一.sh").await.unwrap().name, "发布/一.sh");
+
+        // Duplicate targets, missing parents and self-nesting are refused.
+        store.create("other.sh").await.unwrap();
+        assert!(matches!(
+            store.rename("other.sh", "发布/发布.sh").await,
+            Err(CsError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.rename("other.sh", "missing/inner.sh").await,
+            Err(CsError::Validation(_))
+        ));
+        assert!(matches!(
+            store.rename("发布", "发布/子目录").await,
+            Err(CsError::Validation(_))
+        ));
+        assert!(matches!(
+            store.rename("absent.sh", "renamed.sh").await,
+            Err(CsError::NotFound(_))
+        ));
+        // Names still go through the same validation as creation.
+        assert!(store.rename("other.sh", "../escape.sh").await.is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

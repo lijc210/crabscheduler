@@ -11,6 +11,7 @@ mod run_logs;
 pub mod runtime_settings;
 pub mod scheduler;
 pub mod script_filters;
+pub mod script_guard;
 mod script_releases;
 mod script_snapshots;
 pub mod scripts;

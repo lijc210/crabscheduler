@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use cs_core::model::{Job, JobExecutionMode, JobGroup, Workflow, WorkflowStep};
+use cs_core::api::{ExecutionRuntime, RuntimeSettings, ScriptFilters};
+use cs_core::model::{Job, JobExecutionMode, JobGroup, WebhookDefaults, Workflow, WorkflowStep};
 use cs_core::{CsError, CsResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,6 +16,7 @@ use uuid::Uuid;
 use crate::http::ConsoleAuth;
 use crate::state::AppState;
 use crate::store::Store;
+use crate::webhooks::{self, Webhook};
 use crate::workspaces::Workspaces;
 
 const API_VERSION: &str = "crabscheduler.io/backup/v1";
@@ -69,6 +71,33 @@ pub struct RestoreRequest {
     #[serde(default)]
     pub workspace_ids: Vec<String>,
     pub mode: RestoreMode,
+    /// `tasks` only: restore scheduled jobs, resident ones, or both (empty).
+    ///
+    /// The two kinds share one file because they share every field except
+    /// `resident`, so splitting the document would duplicate the export; the
+    /// console shows them as separate categories and picks here.
+    #[serde(default)]
+    pub task_kinds: Vec<TaskKind>,
+}
+
+/// Which half of the `tasks` category a restore asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    /// Triggered by a schedule, one run per trigger.
+    Scheduled,
+    /// Kept alive as a single long-running execution.
+    Resident,
+}
+
+impl TaskKind {
+    const fn of(job: &Job) -> Self {
+        if job.resident {
+            Self::Resident
+        } else {
+            Self::Scheduled
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -366,12 +395,9 @@ impl BackupService {
             BackupKind::Tasks => {
                 let mut spaces = Vec::with_capacity(self.states.len());
                 for (id, state) in self.states.iter() {
-                    let mut jobs = state.store.list_jobs(None, None).await?;
-                    for job in &mut jobs {
-                        if let Some(execution) = &mut job.execution {
-                            execution.env.clear();
-                        }
-                    }
+                    // Environment variables are part of the definition: a task
+                    // restored without them runs with a different configuration.
+                    let jobs = state.store.list_jobs(None, None).await?;
                     let groups = state
                         .store
                         .list_job_groups()
@@ -383,21 +409,15 @@ impl BackupService {
                 }
                 document["workspaces"] = Value::Array(spaces);
                 document["notes"] = json!([
-                    "任务环境变量不会导出；恢复后请重新配置。",
-                    "任务分组随任务一起导出；恢复时按名称合并。"
+                    "任务环境变量和回调配置随任务一起导出；文件可能包含凭据，请妥善保管。",
+                    "任务分组随任务一起导出；恢复时按名称合并。",
+                    "恢复时可按“定时任务”“常驻任务”分别导入。"
                 ]);
             }
             BackupKind::Workflows => {
                 let mut spaces = Vec::with_capacity(self.states.len());
                 for (id, state) in self.states.iter() {
-                    let mut workflows = state.store.list_workflows().await?;
-                    for workflow in &mut workflows {
-                        for step in &mut workflow.steps {
-                            if let Some(execution) = &mut step.execution {
-                                execution.env.clear();
-                            }
-                        }
-                    }
+                    let workflows = state.store.list_workflows().await?;
                     let items = workflows
                         .into_iter()
                         .map(|workflow| json!({ "workflow": workflow }))
@@ -405,7 +425,9 @@ impl BackupService {
                     spaces.push(json!({ "id": id, "items": items }));
                 }
                 document["workspaces"] = Value::Array(spaces);
-                document["notes"] = json!("工作流步骤环境变量不会导出；恢复后请重新配置。");
+                document["notes"] = json!(
+                    "工作流步骤的环境变量和回调配置随工作流一起导出；文件可能包含凭据，请妥善保管。"
+                );
             }
             BackupKind::Settings => {
                 let default = &self.console;
@@ -428,8 +450,10 @@ impl BackupService {
                     "webhooks": webhooks,
                     "webhookDefaults": webhook_defaults,
                 });
-                document["notes"] =
-                    json!(["此文件可能包含 Webhook 地址和请求头等敏感信息，请妥善保管。"]);
+                document["notes"] = json!([
+                    "此文件包含 Webhook 地址和请求头等敏感信息，请妥善保管。",
+                    "恢复时回调保留原标识，任务和工作流的回调配置因此仍然有效；请先恢复本分类，再恢复任务与工作流。"
+                ]);
             }
             BackupKind::Users => {
                 let users = sqlx::query(
@@ -482,9 +506,7 @@ impl BackupService {
             ));
         }
         if matches!(kind, BackupKind::Settings) {
-            return Err(CsError::validation(
-                "参数配置 YAML 请使用配置管理页面的导入功能",
-            ));
+            return self.restore_settings(document, request.mode).await;
         }
         if matches!(kind, BackupKind::Users) {
             return self.restore_users(document, request.mode).await;
@@ -517,6 +539,14 @@ impl BackupService {
         let mut imported = 0;
         let mut skipped = 0;
         let mut restored_spaces = Vec::new();
+        // Empty means "both": a caller that predates the split keeps the old
+        // behaviour of restoring every job in the file.
+        let wanted_kinds: Option<std::collections::HashSet<TaskKind>> =
+            if request.task_kinds.is_empty() {
+                None
+            } else {
+                Some(request.task_kinds.iter().copied().collect())
+            };
         for source in spaces {
             let source_id = source
                 .get("id")
@@ -600,9 +630,18 @@ impl BackupService {
                         if !seen.insert(job.id) {
                             return Err(CsError::validation("YAML 中存在重复任务 ID"));
                         }
-                        if let Some(execution) = &mut job.execution {
-                            execution.env.clear();
+                        // Restoring only one of the two categories is how an
+                        // operator keeps, say, all resident workers untouched
+                        // while re-importing the scheduled ones.
+                        if wanted_kinds
+                            .as_ref()
+                            .is_some_and(|kinds| !kinds.contains(&TaskKind::of(&job)))
+                        {
+                            skipped += 1;
+                            continue;
                         }
+                        // Environment variables are part of the definition and
+                        // are validated by `normalized_execution` below.
                         job.execution =
                             crate::http::jobs::normalized_execution(state, job.execution.take())
                                 .await?;
@@ -612,7 +651,13 @@ impl BackupService {
                                 notification,
                             )
                             .await
-                            .map_err(|error| CsError::validation(error.message()))?;
+                            .map_err(|error| {
+                                CsError::validation(format!(
+                                    "任务 {} 的回调不可用（{}）；请先恢复“参数配置”分类，或在控制台重新选择回调",
+                                    job.name,
+                                    error.message()
+                                ))
+                            })?;
                         }
                         crate::http::jobs::validate_job(&job)?;
                         // A restored definition may be edited by hand; only a
@@ -785,15 +830,20 @@ impl BackupService {
                                 notification,
                             )
                             .await
-                            .map_err(|error| CsError::validation(error.message()))?;
+                            .map_err(|error| {
+                                CsError::validation(format!(
+                                    "工作流 {} 的回调不可用（{}）；请先恢复“参数配置”分类，或在控制台重新选择回调",
+                                    workflow.name,
+                                    error.message()
+                                ))
+                            })?;
                         }
                         for step in &mut workflow.steps {
                             if !step_ids.insert(step.id) {
                                 return Err(CsError::validation("工作流步骤 ID 重复"));
                             }
-                            if let Some(execution) = &mut step.execution {
-                                execution.env.clear();
-                            }
+                            // Step environment variables come from the file and
+                            // are validated like a task's.
                             step.execution = crate::http::jobs::normalized_execution(
                                 state,
                                 step.execution.take(),
@@ -868,8 +918,311 @@ impl BackupService {
             imported,
             skipped,
             workspaces: restored_spaces,
-            warnings: vec!["任务和工作流步骤的环境变量不会恢复，请在目标空间重新配置。".to_owned()],
+            warnings: vec![
+                "环境变量和回调配置已随任务、工作流一起恢复；来源文件可能包含凭据，请确认其存放位置。"
+                    .to_owned(),
+            ],
         })
+    }
+
+    /// Restore the global settings category: runtimes, callbacks and the
+    /// policies around them.
+    ///
+    /// Callbacks keep their identifiers. Tasks and workflows store
+    /// `notification.webhookId`, so regenerating ids would leave every restored
+    /// task subscribed to nothing — the console's own webhook endpoint assigns
+    /// ids to new destinations only.
+    async fn restore_settings(
+        &self,
+        document: &Value,
+        mode: RestoreMode,
+    ) -> CsResult<RestoreResult> {
+        let data = document
+            .get("data")
+            .ok_or_else(|| CsError::validation("YAML 缺少 data 对象"))?;
+        let mut imported = 0usize;
+        let mut warnings = Vec::new();
+
+        if let Some(raw) = data.get("executionRuntimes") {
+            let mut runtimes: Vec<ExecutionRuntime> = serde_json::from_value(raw.clone())
+                .map_err(|error| CsError::validation(format!("运行时配置格式无效：{error}")))?;
+            let mut seen = std::collections::HashSet::new();
+            for runtime in &mut runtimes {
+                runtime.name = runtime.name.trim().to_owned();
+                runtime.program = runtime.program.trim().to_owned();
+                if !crate::http::execution_runtimes::valid_runtime_id(&runtime.id) {
+                    return Err(CsError::validation(format!(
+                        "运行时标识 `{}` 无效：须以小写字母开头，最多 48 个小写字母、数字、连字符或下划线",
+                        runtime.id
+                    )));
+                }
+                if !seen.insert(runtime.id.clone()) {
+                    return Err(CsError::validation(format!(
+                        "运行时标识重复：{}",
+                        runtime.id
+                    )));
+                }
+                if runtime.name.is_empty()
+                    || runtime.program.is_empty()
+                    || runtime.program.contains('\0')
+                {
+                    return Err(CsError::validation(format!(
+                        "运行时 {} 缺少名称或有效的可执行文件",
+                        runtime.id
+                    )));
+                }
+                crate::http::execution_runtimes::validate_process_options(
+                    &runtime.args,
+                    &runtime.env,
+                )?;
+            }
+            let restored = runtimes.len();
+            let existing = self.primary.execution_runtimes().await?;
+            let saved = match mode {
+                RestoreMode::Overwrite => {
+                    let kept = runtimes
+                        .iter()
+                        .map(|runtime| runtime.id.as_str())
+                        .collect::<std::collections::HashSet<_>>();
+                    let used = self.used_runtime_ids().await?;
+                    if let Some(dropped) = existing.iter().find(|runtime| {
+                        !kept.contains(runtime.id.as_str()) && used.contains(&runtime.id)
+                    }) {
+                        return Err(CsError::conflict(format!(
+                            "运行时 {} 仍被任务或工作流使用，不能通过覆盖删除",
+                            dropped.name
+                        )));
+                    }
+                    runtimes
+                }
+                RestoreMode::Merge => {
+                    let mut merged = existing;
+                    for runtime in runtimes {
+                        match merged.iter_mut().find(|saved| saved.id == runtime.id) {
+                            Some(slot) => *slot = runtime,
+                            None => merged.push(runtime),
+                        }
+                    }
+                    merged
+                }
+            };
+            self.primary.save_execution_runtimes(&saved).await?;
+            imported += restored;
+        }
+
+        let hooks = match data.get("webhooks") {
+            Some(raw) => {
+                let mut hooks: Vec<Webhook> = serde_json::from_value(raw.clone())
+                    .map_err(|error| CsError::validation(format!("回调配置格式无效：{error}")))?;
+                if hooks.len() > 50 {
+                    return Err(CsError::validation("单个备份最多恢复 50 个回调"));
+                }
+                let mut seen = std::collections::HashSet::new();
+                for hook in &mut hooks {
+                    hook.name = hook.name.trim().to_owned();
+                    hook.url = hook.url.trim().to_owned();
+                    if hook.name.is_empty()
+                        || hook.name.chars().count() > 100
+                        || hook.url.len() > 4096
+                        || webhooks::validate_url(&hook.url).is_err()
+                    {
+                        return Err(CsError::validation(format!(
+                            "回调“{}”的名称或地址无效（需要公网 HTTP(S) 且不含凭据）",
+                            hook.name
+                        )));
+                    }
+                    hook.headers = crate::http::webhook_settings::validate_headers(&hook.headers)
+                        .map_err(|error| {
+                        CsError::validation(format!(
+                            "回调“{}”的请求头无效：{}",
+                            hook.name,
+                            error.message()
+                        ))
+                    })?;
+                    hook.body = crate::http::webhook_settings::normalize_body(
+                        hook.body.take(),
+                        hook.content_type,
+                    )
+                    .map_err(|error| {
+                        CsError::validation(format!(
+                            "回调“{}”的请求体无效：{}",
+                            hook.name,
+                            error.message()
+                        ))
+                    })?;
+                    if !seen.insert(hook.id) {
+                        return Err(CsError::validation("回调标识重复，无法恢复"));
+                    }
+                }
+                Some(hooks)
+            }
+            None => None,
+        };
+        let restore_defaults = match data.get("webhookDefaults") {
+            Some(raw) => {
+                let defaults: WebhookDefaults = serde_json::from_value(raw.clone())
+                    .map_err(|error| CsError::validation(format!("默认回调格式无效：{error}")))?;
+                let events = defaults
+                    .events
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>();
+                if events.is_empty() || events.len() != defaults.events.len() {
+                    return Err(CsError::validation(
+                        "默认回调的事件须至少选择一个且不能重复",
+                    ));
+                }
+                Some(defaults)
+            }
+            None => None,
+        };
+        if hooks.is_some() || restore_defaults.is_some() {
+            let mut tx = self.primary.pool.begin().await.map_err(CsError::internal)?;
+            let stored: String =
+                sqlx::query_scalar("SELECT webhook_defaults FROM runtime_settings WHERE id = 1")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(CsError::internal)?;
+            let mut final_defaults: WebhookDefaults =
+                serde_json::from_str(&stored).map_err(CsError::internal)?;
+            let mut final_hooks = webhooks::list(&self.primary)
+                .await
+                .map_err(CsError::internal)?;
+            let restored_hooks = hooks.as_ref().map_or(0, Vec::len);
+            if let Some(hooks) = hooks {
+                final_hooks = match mode {
+                    RestoreMode::Overwrite => {
+                        let kept = hooks
+                            .iter()
+                            .map(|hook| hook.id)
+                            .collect::<std::collections::HashSet<_>>();
+                        let used = self.used_webhook_ids().await?;
+                        if let Some(dropped) = final_hooks
+                            .iter()
+                            .find(|hook| !kept.contains(&hook.id) && used.contains(&hook.id))
+                        {
+                            return Err(CsError::conflict(format!(
+                                "回调“{}”仍被任务或工作流使用，不能通过覆盖删除",
+                                dropped.name
+                            )));
+                        }
+                        hooks
+                    }
+                    RestoreMode::Merge => {
+                        let mut merged = final_hooks;
+                        for hook in hooks {
+                            match merged.iter_mut().find(|saved| saved.id == hook.id) {
+                                Some(slot) => *slot = hook,
+                                None => merged.push(hook),
+                            }
+                        }
+                        merged
+                    }
+                };
+            }
+            if let Some(defaults) = restore_defaults {
+                final_defaults = defaults;
+            }
+            if final_defaults
+                .webhook_id
+                .is_some_and(|id| !final_hooks.iter().any(|hook| hook.id == id))
+            {
+                final_defaults.webhook_id = None;
+                warnings
+                    .push("默认回调指向的 Webhook 不在本次恢复内容中，已清空默认回调。".to_owned());
+            }
+            sqlx::query(
+                "UPDATE runtime_settings SET webhooks = ?, webhook_defaults = ? WHERE id = 1",
+            )
+            .bind(serde_json::to_string(&final_hooks).map_err(CsError::internal)?)
+            .bind(serde_json::to_string(&final_defaults).map_err(CsError::internal)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(CsError::internal)?;
+            tx.commit().await.map_err(CsError::internal)?;
+            imported += restored_hooks;
+            warnings.push(
+                "参数配置包含回调地址与请求头，请确认备份文件的存放位置与访问权限。".to_owned(),
+            );
+        }
+
+        if let Some(raw) = data.get("scriptFilters") {
+            let filters: ScriptFilters = serde_json::from_value(raw.clone())
+                .map_err(|error| CsError::validation(format!("脚本隐藏规则格式无效：{error}")))?;
+            self.console
+                .runtime_config
+                .update_script_filters(filters.hide_patterns)
+                .await?;
+            imported += 1;
+        }
+
+        if let Some(raw) = data.get("runtimeSettings") {
+            let settings: RuntimeSettings = serde_json::from_value(raw.clone())
+                .map_err(|error| CsError::validation(format!("运行参数格式无效：{error}")))?;
+            let config = &self.console.runtime_config;
+            config.update(settings.agent_heartbeat).await?;
+            config
+                .update_log_capture(
+                    settings.log_capture.head_lines,
+                    settings.log_capture.tail_lines,
+                    Some(settings.log_capture.max_stream_kib),
+                )
+                .await?;
+            config.update_retention(settings.retention).await?;
+            config
+                .update_failure_guard(settings.auto_disable_after_failures)
+                .await?;
+            imported += 1;
+        }
+
+        Ok(RestoreResult {
+            imported,
+            skipped: 0,
+            workspaces: Vec::new(),
+            warnings,
+        })
+    }
+
+    /// Runtime identifiers referenced by tasks and workflow steps, so an
+    /// overwrite cannot delete one that is still in use.
+    async fn used_runtime_ids(&self) -> CsResult<std::collections::HashSet<String>> {
+        let mut used = std::collections::HashSet::new();
+        for (_, state) in self.states.iter() {
+            for job in state.store.list_jobs(None, None).await? {
+                used.extend(
+                    job.execution
+                        .and_then(|execution| execution.runtime_id)
+                        .into_iter(),
+                );
+            }
+            for workflow in state.store.list_workflows().await? {
+                for step in workflow.steps {
+                    used.extend(
+                        step.execution
+                            .and_then(|execution| execution.runtime_id)
+                            .into_iter(),
+                    );
+                }
+            }
+        }
+        Ok(used)
+    }
+
+    /// Callbacks referenced by tasks and workflows, for the same reason.
+    async fn used_webhook_ids(&self) -> CsResult<std::collections::HashSet<Uuid>> {
+        let mut used = std::collections::HashSet::new();
+        for (_, state) in self.states.iter() {
+            for job in state.store.list_jobs(None, None).await? {
+                used.extend(job.notification.map(|notification| notification.webhook_id));
+            }
+            for workflow in state.store.list_workflows().await? {
+                used.extend(
+                    workflow
+                        .notification
+                        .map(|notification| notification.webhook_id),
+                );
+            }
+        }
+        Ok(used)
     }
 
     async fn restore_users(&self, document: &Value, mode: RestoreMode) -> CsResult<RestoreResult> {

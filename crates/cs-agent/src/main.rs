@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cs_agent::{client, config, executor, logs, releases};
+use cs_agent::{client, config, docker, executor, logs, releases};
 use cs_core::api::{
     valid_workspace_name, AgentContactRequest, AgentLogPushRequest, AgentLogStream,
     AgentRegisterRequest, AgentReleaseReport, AgentRunLogPushRequest, RunLogStream,
@@ -19,6 +19,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const FLUSH_WINDOW: Duration = Duration::from_millis(150);
+
+/// How often a download in flight is re-checked. The console shows the result,
+/// so waiting for the next poll (up to 25 s) made a finished install look stuck.
+const INSTALL_RECHECK: Duration = Duration::from_millis(500);
 type Install = JoinHandle<(String, anyhow::Result<PathBuf>)>;
 
 struct RunningRun {
@@ -30,6 +34,22 @@ struct ReleaseFailure {
     commit: String,
     retry_at: Instant,
     delay: Duration,
+    /// Why the last attempt failed, reported to the server so the console can
+    /// show it instead of a bare "failed, will retry".
+    error: String,
+}
+
+/// One line, bounded: the reason is stored per report and rendered in a tooltip.
+fn failure_reason(err: &anyhow::Error) -> String {
+    // `{:#}` keeps the context chain on one line: "cannot create the release
+    // cache `…`: permission denied".
+    format!("{err:#}")
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(512)
+        .collect()
 }
 
 /// Dedicated log stream for a node whose log panel is open in the console.
@@ -290,7 +310,8 @@ impl Workspace {
                 self.ready.truncate(256);
             }
             Ok((commit, Err(err))) => {
-                warn!(workspace = ?self.id, %commit, error = %err, "script version sync failed");
+                let reason = failure_reason(&err);
+                warn!(workspace = ?self.id, %commit, error = %reason, "script version sync failed");
                 let previous = self
                     .failed
                     .iter()
@@ -303,6 +324,7 @@ impl Workspace {
                     commit,
                     retry_at: Instant::now() + delay,
                     delay,
+                    error: reason,
                 });
                 self.failed.truncate(256);
             }
@@ -363,6 +385,11 @@ impl Workspace {
             let url = config.server_url.clone();
             let workspace = self.id.clone();
             let root = self.release_root(config);
+            info!(
+                workspace = ?workspace,
+                %commit,
+                "pulling published script version"
+            );
             self.installing = Some(tokio::spawn(async move {
                 let result = releases::install_cached(
                     &http,
@@ -420,6 +447,22 @@ async fn main() -> anyhow::Result<()> {
     let base_capacity = config.capacity;
     let mut capacity = base_capacity;
     let log_buffer = config::init_tracing(&config.log);
+    // Only the agent-with-docker variant ships the CLI. When it cannot reach the
+    // daemon, every container task fails on its own with a message that does not
+    // say how to fix it; report the reason once, before the first run.
+    tokio::spawn(async {
+        if let Some(issue) = docker::inspect().await {
+            warn!(
+                detail = %issue.detail,
+                socket = docker::SOCKET,
+                socket_gid = %issue
+                    .socket_gid
+                    .map_or_else(|| "unknown".to_owned(), |gid| gid.to_string()),
+                advice = %issue.advice,
+                "docker CLI cannot reach the Docker daemon: container tasks will fail"
+            );
+        }
+    });
     // Identifies this process so the server drops the previous stream's lines
     // when the sequence numbers restart.
     let log_session = Uuid::new_v4();
@@ -553,9 +596,19 @@ async fn main() -> anyhow::Result<()> {
         if shutdown.is_some() && pending == 0 && running == 0 {
             break;
         }
-        let due = flush_at
-            .map_or(next_poll, |flush| next_poll.min(flush))
-            .max(next_request);
+        // A download in flight must not wait for the next poll: the result is
+        // what the console shows. Re-check shortly and skip the contact below —
+        // there is nothing to report until the download finishes.
+        let installing = workspaces
+            .iter()
+            .any(|workspace| workspace.installing.is_some());
+        let due = if installing {
+            Instant::now() + INSTALL_RECHECK
+        } else {
+            flush_at
+                .map_or(next_poll, |flush| next_poll.min(flush))
+                .max(next_request)
+        };
         tokio::select! {
             _ = interrupts.recv() => {
                 if begin_drain(&mut shutdown, running, pending) {
@@ -576,6 +629,18 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
             _ = tokio::time::sleep_until(due) => {}
+        }
+
+        if installing {
+            // Collect a finished download right away; the next iteration has
+            // `installing = false` and reports the new state in its contact.
+            for workspace in workspaces.iter_mut() {
+                workspace.collect_install().await;
+            }
+            // A version just became ready (or failed): report it now instead of
+            // waiting for the next poll, which can be 25 s away.
+            next_poll = Instant::now();
+            continue;
         }
 
         let periodic = Instant::now() >= next_poll;
@@ -618,6 +683,13 @@ async fn main() -> anyhow::Result<()> {
                         ws.failed
                             .iter()
                             .map(|failure| failure.commit.clone())
+                            .collect()
+                    }),
+                    // Same set as `failed_releases`, with the reason attached.
+                    release_errors: supports_releases.then(|| {
+                        ws.failed
+                            .iter()
+                            .map(|failure| (failure.commit.clone(), failure.error.clone()))
                             .collect()
                     }),
                 },

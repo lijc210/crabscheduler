@@ -10,20 +10,22 @@ ARG CS_DOCKER_TAG=27-cli
 # 所以先用一个 stage 承接（FROM 支持展开），再按 stage 名复制。
 FROM docker:${CS_DOCKER_TAG} AS docker-cli
 
-FROM ghcr.io/lijic210/crabscheduler-agent:${CS_AGENT_TAG}
+FROM ghcr.io/lijc210/crabscheduler-agent:${CS_AGENT_TAG}
 
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 
 # 全局 ARG 不会自动进入 stage，这里重新声明。
-# 容器内 docker 组的 gid 必须与宿主 /var/run/docker.sock 的属组一致，否则访问
-# socket 会 permission denied。宿主 gid 不是 999 时，用
-#   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
-# 重建，或在 compose 里用 group_add 覆盖。
-ARG DOCKER_GID=999
+# socket 的属组用一个变量贯穿构建和运行：compose 把 CS_DOCKER_GID 同时传给
+# --build-arg（镜像内建 docker 组并加入 crabscheduler）和 group_add（运行期补充组），
+# 两处永远同值，只需设一个变量。真正决定权限的是运行期的 group_add（内核只认数字
+# gid），镜像内的组负责 `id` 显示组名，以及不带 compose 的 `docker run` 直接可用。
+# 默认 0 只对 Docker Desktop / OrbStack / Colima 成立（socket 属于 root:root）；
+# Linux 上要用 `stat -c '%g' /var/run/docker.sock`（常见 998 / 999）。
+ARG CS_DOCKER_GID=0
 
 USER root
-RUN groupadd --gid "$DOCKER_GID" docker 2>/dev/null || true \
-    && usermod -aG "$DOCKER_GID" crabscheduler
+RUN groupadd --gid "$CS_DOCKER_GID" docker 2>/dev/null || true \
+    && usermod -aG "$CS_DOCKER_GID" crabscheduler
 USER crabscheduler
 # 与其他变体保持一致：显式声明入口，不依赖基础镜像的隐式继承。
 ENTRYPOINT ["tini", "--", "crabscheduler-agent"]

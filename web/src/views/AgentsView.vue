@@ -110,7 +110,7 @@
             <code v-if="agent.localScriptRelease" :title="agent.localScriptRelease.versionId">{{ agent.localScriptRelease.versionId.slice(0, 12) }}</code>
             <span v-else class="text-medium-emphasis">—</span>
             <v-chip v-if="agent.scriptRelease" :color="agent.status === 'offline' ? 'grey' : releaseState(agent.scriptRelease.status).color"
-              :title="releaseState(agent.scriptRelease.status).hint" size="x-small" variant="tonal" label>
+              :title="releaseHint(agent)" size="x-small" variant="tonal" label>
               {{ releaseState(agent.scriptRelease.status).label }}
             </v-chip>
           </div>
@@ -209,7 +209,7 @@
                 <code v-if="agent.localScriptRelease" :title="agent.localScriptRelease.versionId">{{ agent.localScriptRelease.versionId.slice(0, 12) }}</code>
                 <span v-else class="text-medium-emphasis">—</span>
                 <v-chip v-if="agent.scriptRelease" :color="agent.status === 'offline' ? 'grey' : releaseState(agent.scriptRelease.status).color"
-                  :title="releaseState(agent.scriptRelease.status).hint" size="x-small" variant="tonal" label>
+                  :title="releaseHint(agent)" size="x-small" variant="tonal" label>
                   {{ releaseState(agent.scriptRelease.status).label }}
                 </v-chip>
               </div>
@@ -602,6 +602,14 @@ const releaseOptions = [
 
 function releaseState(status: AgentReleaseStatus) {
   return releaseStates[status] ?? releaseStates.not_ready
+}
+
+/** The chip's tooltip, extended with the reason a node could not install. */
+function releaseHint(agent: AgentOverview) {
+  const release = agent.scriptRelease
+  if (!release) return ''
+  const hint = releaseState(release.status).hint
+  return release.error ? `${hint}\n${release.error}` : hint
 }
 
 const retireTarget = ref<Agent | null>(null)

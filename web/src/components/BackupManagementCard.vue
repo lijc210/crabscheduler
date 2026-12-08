@@ -77,7 +77,7 @@
           <template v-if="documentValue">
             <div class="text-subtitle-2 mb-2">选择要恢复的分类</div>
             <v-row dense class="mb-2">
-              <v-col v-for="kind in availableKinds" :key="kind.value" cols="6" sm="3">
+              <v-col v-for="kind in availableCategories" :key="kind.value" cols="6" sm="3">
                 <v-checkbox v-model="selectedKinds" :value="kind.value" :label="kind.label" density="compact" hide-details />
               </v-col>
             </v-row>
@@ -91,10 +91,12 @@
               用户备份不含密码哈希。恢复的用户将处于停用状态，必须先重置密码再启用。
             </v-alert>
             <v-alert v-if="selectedKinds.includes('settings')" type="warning" variant="tonal" density="compact" class="mb-3">
-              参数配置为全局设置，导入后立即生效。该文件可能包含运行时环境变量、Webhook 地址和请求头等敏感信息。
+              参数配置为全局设置，导入后立即生效，并会一并恢复回调（保留原标识）、运行时和脚本隐藏规则。
+              该文件可能包含运行时环境变量、Webhook 地址和请求头等敏感信息。
             </v-alert>
-            <v-alert v-if="selectedKinds.includes('tasks') || selectedKinds.includes('workflows')" type="warning" variant="tonal" density="compact" class="mb-3">
-              覆盖可能立即改变任务调度。运行中或排队中的任务/工作流无法覆盖；任务环境变量不会从 YAML 恢复。
+            <v-alert v-if="restoresTasks || selectedKinds.includes('workflows')" type="warning" variant="tonal" density="compact" class="mb-3">
+              覆盖可能立即改变调度。运行中或排队中的任务/工作流无法覆盖；任务环境变量与回调配置会随任务一起恢复。
+              回调依赖参数配置里的 Webhook，建议先恢复“参数配置”。
             </v-alert>
             <div v-if="progress" class="text-caption text-medium-emphasis">{{ progress }}</div>
           </template>
@@ -116,21 +118,34 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { parse } from 'yaml'
 
-import { backupsApi, type BackupEntry, type BackupKind, type BackupPolicy, type RestoreMode } from '@/api/backups'
+import { backupsApi, type BackupEntry, type BackupKind, type BackupPolicy, type RestoreMode, type TaskKind } from '@/api/backups'
 import { globalApi } from '@/api/client'
-import { executionRuntimesApi } from '@/api/executionRuntimes'
-import { settingsApi } from '@/api/settings'
-import { webhooksApi } from '@/api/webhooks'
-import type { AgentHeartbeatPolicy, LogCapturePolicy, RetentionPolicy, RuntimeSettings, WebhookDefaults, WorkspaceCatalog } from '@/types'
+import type { WorkspaceCatalog } from '@/types'
 
 const emit = defineEmits<{ notify: [message: string, color?: 'success' | 'error'] }>()
 
+/** Server backup files, one per stored category. */
 const kinds: { value: BackupKind; label: string }[] = [
   { value: 'tasks', label: '任务' },
   { value: 'workflows', label: '工作流' },
   { value: 'settings', label: '参数配置' },
   { value: 'users', label: '用户' },
 ]
+/**
+ * Restore picks these five categories. Scheduled and resident jobs share one
+ * server file (`tasks`) because only the `resident` flag differs, so both map
+ * to it and the server filters by `taskKinds`.
+ */
+type RestoreCategory = 'scheduled' | 'resident' | 'workflows' | 'settings' | 'users'
+const restoreCategories: { value: RestoreCategory; label: string; source: BackupKind }[] = [
+  { value: 'scheduled', label: '定时任务', source: 'tasks' },
+  { value: 'resident', label: '常驻任务', source: 'tasks' },
+  { value: 'workflows', label: '工作流任务', source: 'workflows' },
+  { value: 'settings', label: '参数配置', source: 'settings' },
+  { value: 'users', label: '用户', source: 'users' },
+]
+/** Settings first: restored tasks reference the callbacks it brings back. */
+const restoreOrder: RestoreCategory[] = ['settings', 'scheduled', 'resident', 'workflows', 'users']
 const policy = reactive<BackupPolicy>({ enabled: true, intervalHours: 24, keepCount: 10, lastBackupAt: null })
 const originalPolicy = ref<{ enabled: boolean; intervalHours: number; keepCount: number } | null>(null)
 const availableWorkspaces = ref<string[]>([])
@@ -148,7 +163,7 @@ const backupImportOpen = ref(false)
 const backupImportError = ref('')
 const selectedBackupKind = ref<BackupKind>('tasks')
 const selectedBackupId = ref('')
-const selectedKinds = ref<BackupKind[]>([])
+const selectedKinds = ref<RestoreCategory[]>([])
 const selectedWorkspaces = ref<string[]>([])
 const mode = ref<RestoreMode>('merge')
 const restoring = ref(false)
@@ -159,20 +174,24 @@ const policyDirty = computed(() => originalPolicy.value !== null
     || policy.intervalHours !== originalPolicy.value.intervalHours
     || policy.keepCount !== originalPolicy.value.keepCount))
 const bundleCategories = computed(() => record(documentValue.value?.categories) ? documentValue.value.categories : {})
-const availableKinds = computed(() => kinds.filter(kind => Object.hasOwn(bundleCategories.value, kind.value)))
+const availableCategories = computed(() => restoreCategories.filter(kind => Object.hasOwn(bundleCategories.value, kind.source)))
 const selectedBackupOptions = computed(() => backupEntries[selectedBackupKind.value].map(entry => ({
   title: `${new Date(entry.createdAt).toLocaleString()} · ${entry.fileName}`,
   value: entry.id,
 })))
 const selectedBackup = computed(() => backupEntries[selectedBackupKind.value]
   .find(entry => entry.id === selectedBackupId.value))
-const needsWorkspaces = computed(() => selectedKinds.value.some(kind => kind === 'tasks' || kind === 'workflows'))
+const restoresTasks = computed(() => selectedKinds.value.some(kind => kind === 'scheduled' || kind === 'resident'))
+const needsWorkspaces = computed(() => restoresTasks.value || selectedKinds.value.includes('workflows'))
 const needsConflictMode = computed(() => selectedKinds.value.some(kind => kind !== 'settings'))
 const restoreWorkspaces = computed(() => {
   const sourceIds = new Set<string>()
-  for (const kind of ['tasks', 'workflows'] as const) {
+  const sources: BackupKind[] = []
+  if (restoresTasks.value) sources.push('tasks')
+  if (selectedKinds.value.includes('workflows')) sources.push('workflows')
+  for (const kind of sources) {
     const document = bundleCategories.value[kind]
-    if (!selectedKinds.value.includes(kind) || !record(document) || !Array.isArray(document.workspaces)) continue
+    if (!record(document) || !Array.isArray(document.workspaces)) continue
     for (const space of document.workspaces) {
       if (record(space) && typeof space.id === 'string' && availableWorkspaces.value.includes(space.id)) {
         sourceIds.add(space.id)
@@ -337,8 +356,7 @@ async function readImportFile(event: Event) {
   try {
     if (file.size > 16 * 1024 * 1024) throw new Error('YAML 文件不能超过 16 MiB。')
     documentValue.value = normalizeBackupDocument(parse(await file.text(), { maxAliasCount: 50 }))
-    const available = availableKinds.value
-    selectedKinds.value = available.map(kind => kind.value)
+    selectedKinds.value = availableCategories.value.map(kind => kind.value)
     selectedWorkspaces.value = restoreWorkspaces.value
   } catch (cause) {
     importError.value = cause instanceof Error ? cause.message : String(cause)
@@ -388,7 +406,7 @@ async function readServerBackup() {
     if (new Blob([file.content]).size > 16 * 1024 * 1024) throw new Error('YAML 文件不能超过 16 MiB。')
     fileName.value = file.fileName
     documentValue.value = normalizeBackupDocument(parse(file.content, { maxAliasCount: 50 }))
-    selectedKinds.value = availableKinds.value.map(kind => kind.value)
+    selectedKinds.value = availableCategories.value.map(kind => kind.value)
     selectedWorkspaces.value = restoreWorkspaces.value
     importError.value = ''
     importOpen.value = true
@@ -406,29 +424,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
-async function importSettings(document: Record<string, unknown>) {
-  const data = document.data
-  if (!record(data) || !record(data.runtimeSettings) || !Array.isArray(data.executionRuntimes) || !Array.isArray(data.webhooks)) {
-    throw new Error('参数配置 YAML 缺少 runtimeSettings、executionRuntimes 或 webhooks。')
-  }
-  const settings = data.runtimeSettings as unknown as RuntimeSettings
-  await settingsApi.save(settings.agentHeartbeat as AgentHeartbeatPolicy)
-  await settingsApi.saveLogCapture(settings.logCapture as LogCapturePolicy)
-  await settingsApi.saveRetention(settings.retention as RetentionPolicy)
-  if (data.scriptFilters !== undefined) {
-    if (!record(data.scriptFilters) || !Array.isArray(data.scriptFilters.hidePatterns)) {
-      throw new Error('参数配置 YAML 中的 scriptFilters 格式无效。')
-    }
-    await settingsApi.saveScriptFilters(data.scriptFilters.hidePatterns as string[])
-  }
-  await executionRuntimesApi.save(data.executionRuntimes as Awaited<ReturnType<typeof executionRuntimesApi.list>>)
-  await webhooksApi.save(data.webhooks as Awaited<ReturnType<typeof webhooksApi.list>>)
-  if (data.webhookDefaults !== undefined) {
-    if (!record(data.webhookDefaults)) throw new Error('参数配置 YAML 中的 webhookDefaults 格式无效。')
-    await settingsApi.saveWebhookDefaults(data.webhookDefaults as unknown as WebhookDefaults)
-  }
-}
-
 async function restore() {
   const value = documentValue.value
   if (!value || restoring.value) return
@@ -438,35 +433,37 @@ async function restore() {
   let imported = 0
   let skipped = 0
   const warnings: string[] = []
-  const completed: BackupKind[] = []
+  const completed: RestoreCategory[] = []
+  const label = (category: RestoreCategory) => restoreCategories.find(item => item.value === category)?.label ?? category
   try {
-    for (const kind of selectedKinds.value) {
-      progress.value = `正在恢复${kinds.find(item => item.value === kind)?.label ?? kind}…`
-      const category = bundleCategories.value[kind]
-      if (!record(category)) throw new Error(`备份中缺少“${kind}”分类。`)
-      if (kind === 'settings') {
-        await importSettings(category)
-      } else {
-        const workspaceIds = kind === 'tasks' || kind === 'workflows'
-          ? selectedWorkspaces.value.filter(id => sourceWorkspaceIds(category).includes(id))
-          : []
-        if ((kind === 'tasks' || kind === 'workflows') && !workspaceIds.length) {
-          throw new Error(`“${kind === 'tasks' ? '任务' : '工作流'}”没有选择可恢复的工作空间。`)
-        }
-        const result = await backupsApi.restore(kind, category, workspaceIds, mode.value)
-        imported += result.imported
-        skipped += result.skipped
-        warnings.push(...result.warnings)
+    for (const target of restoreOrder.filter(item => selectedKinds.value.includes(item))) {
+      const source = restoreCategories.find(item => item.value === target)?.source
+      if (!source) continue
+      progress.value = `正在恢复${label(target)}…`
+      const category = bundleCategories.value[source]
+      if (!record(category)) throw new Error(`备份中缺少“${label(target)}”分类。`)
+      // Settings and users are global: no workspace selection, and the server
+      // applies them in place of the console's page-by-page import.
+      const workspaceIds = target === 'settings' || target === 'users'
+        ? []
+        : selectedWorkspaces.value.filter(id => sourceWorkspaceIds(category).includes(id))
+      if (workspaceIds.length === 0 && target !== 'settings' && target !== 'users') {
+        throw new Error(`“${label(target)}”没有选择可恢复的工作空间。`)
       }
-      completed.push(kind)
+      const taskKinds: TaskKind[] = target === 'scheduled' || target === 'resident' ? [target] : []
+      const result = await backupsApi.restore(source, category, workspaceIds, mode.value, taskKinds)
+      imported += result.imported
+      skipped += result.skipped
+      warnings.push(...result.warnings)
+      completed.push(target)
     }
     importOpen.value = false
     progress.value = ''
-    const completedLabels = completed.map(kind => kinds.find(item => item.value === kind)?.label ?? kind)
+    const completedLabels = completed.map(label)
     emit('notify', `已恢复：${completedLabels.join('、')}。新增或更新 ${imported} 项，跳过 ${skipped} 项。${warnings.join(' ')}`)
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause)
-    const completedLabels = completed.map(kind => kinds.find(item => item.value === kind)?.label ?? kind)
+    const completedLabels = completed.map(label)
     emit('notify', completedLabels.length
       ? `恢复失败：${message}（已完成：${completedLabels.join('、')}；其余分类未处理）`
       : `恢复失败：${message}`, 'error')

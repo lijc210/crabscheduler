@@ -3,7 +3,9 @@ name = "crabscheduler-agent-python"
 version = "0.1.0"
 description = "Python dependencies preinstalled in the crabscheduler agent image"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "jcutils>=0.9.12"
+]
 
 [tool.uv]
 package = false
