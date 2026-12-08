@@ -1,0 +1,83 @@
+# Agent 增强镜像变体 / Agent variants: agent-with-python / agent-with-java / agent-with-docker
+#
+# 这个文件**跟随主 compose 合并使用**（变体要能通过容器名访问 Server，必须与
+# docker-compose.yml 的服务在同一个 compose 项目 / 网络里），不要单独 up：
+#
+#   cp .env.example .env      # 填 CS_AGENT_TOKEN 等必填项；按需取消注释版本变量
+#   docker compose -f docker-compose.yml -f docker-compose.variants.yml \
+#     --profile agent-python up -d --build   # 或 agent-java / agent-docker
+#
+# 版本由 CS_PYTHON_TAG / CS_JAVA_TAG / CS_DOCKER_TAG / CS_DOCKER_GID 控制（见 .env.example）；
+# 镜像说明见 docker/README.md。
+
+x-agent-env: &agent-env
+  CS_SERVER_URL: ${CS_SERVER_URL:-http://crabscheduler-server:8080}
+  CS_AGENT_TOKEN: ${CS_AGENT_TOKEN:?set CS_AGENT_TOKEN in .env}
+  CS_AGENT_CAPACITY: ${CS_AGENT_CAPACITY:-8}
+  CS_AGENT_LABELS: '${CS_AGENT_LABELS:-["env=dev","zone=local"]}'
+  CS_AGENT_LOG: ${CS_AGENT_LOG:-info}
+
+services:
+  crabscheduler-agent-python:
+    profiles: [agent-python]
+    container_name: crabscheduler-agent-python
+    build:
+      context: .
+      dockerfile: docker/agent-with-python/Dockerfile
+      args:
+        CS_AGENT_TAG: ${CS_AGENT_TAG:-latest}
+        CS_PYTHON_TAG: ${CS_PYTHON_TAG:-3.12-slim-trixie}
+    image: crabscheduler-agent-python:local
+    stop_grace_period: 45s
+    restart: unless-stopped
+    environment:
+      <<: *agent-env
+      CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent-python}
+    volumes:
+      - crabscheduler-agent-python-data:/data/crabscheduler-agent
+
+  crabscheduler-agent-java:
+    profiles: [agent-java]
+    container_name: crabscheduler-agent-java
+    build:
+      context: .
+      dockerfile: docker/agent-with-java/Dockerfile
+      args:
+        CS_AGENT_TAG: ${CS_AGENT_TAG:-latest}
+        CS_JAVA_TAG: ${CS_JAVA_TAG:-11-jdk-noble}
+    image: crabscheduler-agent-java:local
+    stop_grace_period: 45s
+    restart: unless-stopped
+    environment:
+      <<: *agent-env
+      CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent-java}
+    volumes:
+      - crabscheduler-agent-java-data:/data/crabscheduler-agent
+
+  crabscheduler-agent-docker:
+    profiles: [agent-docker]
+    container_name: crabscheduler-agent-docker
+    build:
+      context: .
+      dockerfile: docker/agent-with-docker/Dockerfile
+      args:
+        CS_AGENT_TAG: ${CS_AGENT_TAG:-latest}
+        CS_DOCKER_TAG: ${CS_DOCKER_TAG:-27-cli}
+        DOCKER_GID: ${CS_DOCKER_GID:-999}
+    group_add:
+      - "${CS_DOCKER_GID:-999}"
+    image: crabscheduler-agent-docker:local
+    stop_grace_period: 45s
+    restart: unless-stopped
+    environment:
+      <<: *agent-env
+      CS_AGENT_NAME: ${CS_AGENT_NAME:-crabscheduler-agent-docker}
+    volumes:
+      - crabscheduler-agent-docker-data:/data/crabscheduler-agent
+      # 挂宿主 Docker：socket 等价宿主 root，只把可信脚本交给这个节点。
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  crabscheduler-agent-python-data:
+  crabscheduler-agent-java-data:
+  crabscheduler-agent-docker-data:

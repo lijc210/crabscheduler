@@ -12,15 +12,16 @@ Python 或容器运维能力的脚本任务。镜像不在 CI 中发布，需要
 
 ## 方式一：docker compose（推荐）
 
-变体已接入 `docker-compose.yml`，默认不启动，按 profile 启用。在仓库根目录的 `.env` 里配好
-版本（不配则用默认值），然后：
+变体在独立的 `docker-compose.variants.yml` 中，与主 compose 合并使用（服务才在同一网络里）。
+在仓库根目录的 `.env` 里配好版本（不配则用默认值），然后：
 
 ```bash
 cp .env.example .env               # 填 CS_AGENT_TOKEN 等必填项；按需取消注释版本变量
-docker compose --profile agent-python up -d --build   # 或 agent-java / agent-docker
+docker compose -f docker-compose.yml -f docker-compose.variants.yml \
+  --profile agent-python up -d --build   # 或 agent-java / agent-docker
 ```
 
-`.env` 里可用的版本变量（默认值见 `docker-compose.yml`）：
+`.env` 里可用的版本变量（默认值见 `docker-compose.variants.yml`）：
 
 ```bash
 # CS_PYTHON_TAG=3.12-slim-trixie
@@ -29,9 +30,10 @@ docker compose --profile agent-python up -d --build   # 或 agent-java / agent-d
 # CS_DOCKER_GID=999   # Docker 变体：对齐宿主 socket 属组，stat -c '%g' /var/run/docker.sock
 ```
 
-注意：变体与官方 Agent 同时启用会并存为多个节点（各自独立的命名卷）；`docker compose build`
-可以只构建不启动。Docker 变体需要在 compose 里启用 `--profile agent-docker`，socket 挂载与
-`group_add` 已写在服务定义里。
+注意：变体与官方 Agent 同时启用会并存为多个节点（各自独立的命名卷）。多个变体并存时，
+注释掉 `.env` 里的 `CS_AGENT_NAME`，让每个变体用自己的默认节点名（`crabscheduler-agent-python`
+等），否则会以同一个名字注册。Docker 变体需在合并命令里加 `--profile agent-docker`，
+socket 挂载与 `group_add` 已写在服务定义里。
 
 ## 方式二：docker build 手动构建
 
