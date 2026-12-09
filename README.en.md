@@ -132,8 +132,14 @@ CS_DATA_DIR="$PWD/data/agent" CS_SERVER_URL=http://127.0.0.1:8080 ./crabschedule
 On Windows, use the corresponding `.exe` files. Host-specific values such as `CS_AGENT_TOKEN` and
 `CS_DATA_DIR` must be set explicitly instead of falling back to the container-path defaults.
 
-Server and agent must be upgraded together: an agent with an outdated protocol is rejected by the
-server (the console flags it next to the agent version) instead of silently going quiet.
+### Upgrading
+
+Upgrading only needs a new binary or image: migrations are compiled into the server and run
+automatically at startup, so no SQL needs to be applied by hand. Back up the server data directory
+first (Compose: `./data/crabscheduler-server`; other deployments: their own `CS_DATA_DIR`) and keep
+the same directory or volume. Upgrade the server and agents together — an agent with an outdated
+protocol is rejected (the console flags it next to the agent version). Migrations are forward-only;
+to roll back, restore the backup and start the previous version.
 
 ### Local development
 

@@ -119,7 +119,12 @@ CS_DATA_DIR="$PWD/data/agent" CS_SERVER_URL=http://127.0.0.1:8080 ./crabschedule
 
 Windows 使用对应的 `.exe` 文件。`CS_AGENT_TOKEN`、`CS_DATA_DIR` 这类按主机变化的值务必显式给出，否则会落到镜像内那套容器路径默认值。
 
-Server 与 Agent 需要同时升级：协议版本过旧的 Agent 会被服务端拒绝上报（控制台在「Agent 版本」处标出「版本过旧」），而不是静默失联。
+### 版本升级
+
+升级只需替换二进制或镜像：迁移 SQL 已编译进服务端，启动时自动执行，无需手动运行脚本。
+升级前备份 Server 数据目录（Compose 为 `./data/crabscheduler-server`，其余部署为各自的
+`CS_DATA_DIR`），并保留原目录或卷；Server 与 Agent 要一起升级，协议过旧的 Agent 会被拒绝上报
+（控制台在「Agent 版本」处标出「版本过旧」）。迁移不支持降级，回退需恢复备份并用旧版本启动。
 
 ### 本地开发
 
