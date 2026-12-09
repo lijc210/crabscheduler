@@ -6,7 +6,7 @@
     :mobile="compactNav"
     :temporary="compactNav"
     :retain-focus="compactNav"
-    aria-label="主导航"
+    :aria-label="$t('主导航')"
     width="248"
     class="app-drawer"
     @update:model-value="(value) => { if (compactNav) navOpen = value }"
@@ -16,7 +16,7 @@
       <span class="brand-mark">🦀</span>
       <div>
         <div class="brand-name">Crabscheduler</div>
-        <div class="brand-sub">分布式任务调度</div>
+        <div class="brand-sub">{{ $t('分布式任务调度') }}</div>
       </div>
     </div>
 
@@ -43,8 +43,8 @@
           <v-icon icon="mdi-account-circle-outline" size="20" />
           <span class="text-truncate" :title="consoleIdentity?.username">{{ consoleIdentity?.username }}</span>
           <v-spacer />
-          <v-chip v-if="consoleIdentity?.devMode" size="x-small" color="warning" variant="tonal">本地开发</v-chip>
-          <v-btn v-else icon="mdi-logout" variant="text" size="small" aria-label="退出登录" title="退出登录"
+          <v-chip v-if="consoleIdentity?.devMode" size="x-small" color="warning" variant="tonal">{{ $t('本地开发') }}</v-chip>
+          <v-btn v-else icon="mdi-logout" variant="text" size="small" :aria-label="$t('退出登录')" :title="$t('退出登录')"
             :loading="loggingOut" @click="signOut" />
         </div>
         <div v-if="logoutError" role="alert" class="text-error text-caption mb-2">{{ logoutError }}</div>
@@ -58,7 +58,7 @@
   </v-navigation-drawer>
 
   <v-app-bar flat density="comfortable" class="app-bar">
-    <v-app-bar-nav-icon v-if="compactNav" id="navigation-toggle" icon="mdi-menu" aria-label="导航菜单"
+    <v-app-bar-nav-icon v-if="compactNav" id="navigation-toggle" icon="mdi-menu" :aria-label="$t('导航菜单')"
       :aria-expanded="navOpen" aria-controls="main-navigation" @click="toggleNavigation" />
     <v-app-bar-title class="text-subtitle-1 font-weight-medium">
       {{ currentTitle }}
@@ -79,40 +79,35 @@
       </v-list>
     </v-menu>
 
-    <v-menu v-if="compactNav" location="bottom end">
+    <!-- Language switcher -->
+    <v-menu location="bottom end">
       <template #activator="{ props }">
-        <v-btn v-bind="props" :icon="themeOptions.find(option => option.value === themeMode)?.icon"
-          variant="text" aria-label="切换主题" />
+        <v-btn v-bind="props" variant="text" size="small" class="lang-switch" :aria-label="$t('切换语言')"
+          :title="$t('切换语言')">
+          <v-icon icon="mdi-translate" size="18" />
+          <span class="lang-code ml-1">{{ locale === 'en' ? 'EN' : '中' }}</span>
+        </v-btn>
       </template>
-      <v-list aria-label="主题">
+      <v-list density="compact" :aria-label="$t('语言')">
+        <v-list-item v-for="option in localeOptions" :key="option.value"
+          :title="option.label" :active="locale === option.value"
+          @click="handleLocaleChange(option.value)" />
+      </v-list>
+    </v-menu>
+
+    <!-- Theme switcher -->
+    <v-menu location="bottom end">
+      <template #activator="{ props }">
+        <v-btn v-bind="props" variant="text" size="small"
+          :icon="themeOptions.find(option => option.value === themeMode)?.icon"
+          :aria-label="$t('切换主题')" :title="$t('切换主题')" />
+      </template>
+      <v-list density="compact" :aria-label="$t('主题')">
         <v-list-item v-for="option in themeOptions" :key="option.value"
           :prepend-icon="option.icon" :title="option.label" :active="themeMode === option.value"
           @click="setMode(option.value)" />
       </v-list>
     </v-menu>
-    <v-btn-toggle v-else
-      :model-value="themeMode"
-      mandatory
-      divided
-      density="comfortable"
-      variant="text"
-      color="primary"
-      class="theme-toggle"
-      aria-label="切换主题"
-      @update:model-value="handleThemeChange"
-    >
-      <v-btn
-        v-for="option in themeOptions"
-        :key="option.value"
-        :value="option.value"
-        :aria-label="option.label"
-        :aria-pressed="themeMode === option.value"
-        size="small"
-      >
-        <v-icon :icon="option.icon" size="18" />
-        <v-tooltip activator="parent" location="bottom">{{ option.label }}</v-tooltip>
-      </v-btn>
-    </v-btn-toggle>
   </v-app-bar>
 
   <v-main class="app-main">
@@ -121,11 +116,11 @@
       <router-view v-if="workspace || route.meta.global" />
       <v-alert v-else-if="workspaceError" type="error" variant="tonal">
         工作空间加载失败：{{ workspaceError }}
-        <v-btn variant="text" @click="loadWorkspaces">重试</v-btn>
+        <v-btn variant="text" @click="loadWorkspaces">{{ $t('重试') }}</v-btn>
       </v-alert>
       <v-progress-linear v-else-if="!workspacesLoaded" indeterminate color="primary" />
       <WorkspaceSetup v-else-if="noWorkspace" @created="loadWorkspaces" />
-      <v-alert v-else type="info" variant="tonal">当前账号未获授权访问任何工作空间，请联系管理员。</v-alert>
+      <v-alert v-else type="info" variant="tonal">{{ $t('当前账号未获授权访问任何工作空间，请联系管理员。') }}</v-alert>
     </v-container>
   </v-main>
 </template>
@@ -137,12 +132,21 @@ import { useDisplay } from 'vuetify'
 
 import SecurityAlerts from '@/components/SecurityAlerts.vue'
 import WorkspaceSetup from '@/components/WorkspaceSetup.vue'
+import { useAppLocale } from '@/composables/useLocale'
 import { useAppTheme } from '@/composables/useTheme'
 import { initializeWorkspaces } from '@/api/client'
 import { consoleIdentity, logout } from '@/api/auth'
-import { isThemeMode } from '@/theme'
+import { localeOptions } from '@/i18n'
+import type { AppLocale } from '@/locales'
 import { resolvePageTitle } from '@/utils/pageTitle'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
+const { locale, setLocale } = useAppLocale()
+
+function handleLocaleChange(value: AppLocale) {
+  setLocale(value)
+}
 const route = useRoute()
 const router = useRouter()
 const loggingOut = ref(false)
@@ -155,7 +159,7 @@ async function signOut() {
     await logout()
     await router.replace({ name: 'login' })
   } catch (err) {
-    logoutError.value = err instanceof Error ? err.message : '退出登录失败'
+    logoutError.value = err instanceof Error ? err.message : t('退出登录失败')
   } finally {
     loggingOut.value = false
   }
@@ -187,14 +191,14 @@ const workspaceIds = ref<string[]>([])
 const workspaceGit = ref<Record<string, boolean | null>>({})
 const workspaceError = ref('')
 const workspacesLoaded = ref(false)
-/// 实例还没有任何空间（全新安装）：显示初始化引导，而不是"未授权"提示。
+/// 实例还没有任何空间（全新安装）：显示初始化引导，而不是「未授权」提示。
 const noWorkspace = ref(false)
 
 function workspaceType(id: string) {
   const isGit = workspaceGit.value[id]
-  if (isGit === true) return 'Git 仓库'
-  if (isGit === false) return '普通目录'
-  return '类型未知'
+  if (isGit === true) return t('Git 仓库')
+  if (isGit === false) return t('普通目录')
+  return t('类型未知')
 }
 
 async function loadWorkspaces() {
@@ -230,19 +234,15 @@ onUnmounted(() => window.removeEventListener('cs-workspaces-changed', reloadOnWo
 
 const { mode: themeMode, options: themeOptions, setMode } = useAppTheme()
 
-function handleThemeChange(value: unknown): void {
-  if (isThemeMode(value)) setMode(value)
-}
-
 const currentTitle = computed(() => resolvePageTitle(route))
 
 const navItems = computed(() => [
-  { title: '总览', icon: 'mdi-view-dashboard-outline', to: '/' },
-  { title: '任务管理', icon: 'mdi-calendar-clock-outline', to: '/jobs' },
-  { title: '脚本管理', icon: 'mdi-file-code-outline', to: '/scripts' },
-  { title: '执行记录', icon: 'mdi-history', to: '/runs' },
-  { title: '执行节点', icon: 'mdi-server-network', to: '/agents' },
-  { title: '管理节点', icon: 'mdi-cog-outline', to: '/settings' },
+  { title: t('总览'), icon: 'mdi-view-dashboard-outline', to: '/' },
+  { title: t('任务管理'), icon: 'mdi-calendar-clock-outline', to: '/jobs' },
+  { title: t('脚本管理'), icon: 'mdi-file-code-outline', to: '/scripts' },
+  { title: t('执行记录'), icon: 'mdi-history', to: '/runs' },
+  { title: t('执行节点'), icon: 'mdi-server-network', to: '/agents' },
+  { title: t('管理节点'), icon: 'mdi-cog-outline', to: '/settings' },
 ])
 
 /// 常驻任务与定时任务共用 /jobs 入口，侧边栏保持同一项高亮；其余入口沿用默认匹配。
@@ -290,10 +290,6 @@ function isNavActive(to: string): boolean | undefined {
   border-bottom: 1px solid var(--app-divider);
   background: var(--app-appbar-bg) !important;
   backdrop-filter: blur(14px);
-}
-
-.theme-toggle {
-  border-radius: 10px;
 }
 
 .workspace-switch {

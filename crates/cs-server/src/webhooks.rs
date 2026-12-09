@@ -876,23 +876,46 @@ pub(crate) struct DeliveryFilter {
     pub outcome: Option<WebhookDeliveryOutcome>,
     pub webhook_id: Option<Uuid>,
     pub run_id: Option<String>,
+    pub job_id: Option<Uuid>,
     pub limit: i64,
     pub offset: i64,
 }
 
-const DELIVERY_COLUMNS: &str = "id, webhook_id, webhook_name, url, event, run_id, outcome, \
-     status_code, error, attempts, duration_ms, created_at";
+const DELIVERY_COLUMNS: &str = "webhook_deliveries.id, webhook_id, webhook_name, url, event, run_id, outcome, \
+     status_code, webhook_deliveries.error AS error, attempts, webhook_deliveries.duration_ms AS duration_ms, \
+     webhook_deliveries.created_at AS created_at";
+
+/// The job name comes from the run this delivery belongs to, so history keeps
+/// working after renames and workflow / test deliveries (no job run) show
+/// nothing instead of being filtered out.
+const DELIVERY_FROM: &str = "webhook_deliveries \
+     LEFT JOIN job_runs ON job_runs.id = webhook_deliveries.run_id \
+     LEFT JOIN jobs ON jobs.id = job_runs.job_id";
 
 fn push_delivery_filters(qb: &mut QueryBuilder<'_, Sqlite>, filter: &DeliveryFilter) {
     if let Some(outcome) = filter.outcome {
-        qb.push(" AND outcome = ").push_bind(outcome.as_str());
+        qb.push(" AND webhook_deliveries.outcome = ")
+            .push_bind(outcome.as_str());
     }
     if let Some(webhook_id) = filter.webhook_id {
-        qb.push(" AND webhook_id = ")
+        qb.push(" AND webhook_deliveries.webhook_id = ")
             .push_bind(webhook_id.to_string());
     }
     if let Some(run_id) = &filter.run_id {
-        qb.push(" AND run_id = ").push_bind(run_id.clone());
+        // The console shows the 8-character prefix, so allow filtering by a
+        // prefix; a full UUID still matches itself exactly.
+        let escaped = run_id
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        qb.push(" AND webhook_deliveries.run_id LIKE ")
+            .push_bind(format!("{escaped}%"))
+            .push(" ESCAPE '\\'");
+    }
+    if let Some(job_id) = filter.job_id {
+        qb.push(" AND run_id IN (SELECT id FROM job_runs WHERE job_id = ")
+            .push_bind(job_id.to_string())
+            .push(")");
     }
 }
 
@@ -913,12 +936,12 @@ pub(crate) async fn list_deliveries(
         .map_err(db_err)?;
 
     let mut query = QueryBuilder::<Sqlite>::new(format!(
-        "SELECT {DELIVERY_COLUMNS} FROM webhook_deliveries WHERE workspace_id = "
+        "SELECT {DELIVERY_COLUMNS}, jobs.name AS job_name FROM {DELIVERY_FROM} WHERE webhook_deliveries.workspace_id = "
     ));
     query.push_bind(ws);
     push_delivery_filters(&mut query, filter);
     query
-        .push(" ORDER BY id DESC LIMIT ")
+        .push(" ORDER BY webhook_deliveries.id DESC LIMIT ")
         .push_bind(filter.limit)
         .push(" OFFSET ")
         .push_bind(filter.offset);
@@ -933,9 +956,13 @@ pub(crate) async fn list_deliveries(
 pub(crate) async fn get_delivery(store: &Store, id: i64) -> CsResult<WebhookDeliveryDetail> {
     let ws = store.ws()?;
     let row = sqlx::query(
-        "SELECT id, webhook_id, webhook_name, url, event, run_id, outcome, status_code, error,
-                response, attempts, duration_ms, content_type, headers, body, payload, created_at
-         FROM webhook_deliveries WHERE workspace_id = ? AND id = ?",
+        "SELECT webhook_deliveries.id, webhook_id, webhook_name, url, event, run_id, outcome,
+                status_code, error, response, attempts, duration_ms, content_type, headers, body,
+                payload, created_at, jobs.name AS job_name
+         FROM webhook_deliveries
+         LEFT JOIN job_runs ON job_runs.id = webhook_deliveries.run_id
+         LEFT JOIN jobs ON jobs.id = job_runs.job_id
+         WHERE webhook_deliveries.workspace_id = ? AND webhook_deliveries.id = ?",
     )
     .bind(ws)
     .bind(id)
@@ -970,6 +997,7 @@ fn row_to_delivery_summary(row: &SqliteRow) -> CsResult<WebhookDeliverySummary> 
         url: row.try_get("url").map_err(db_err)?,
         event: row.try_get("event").map_err(db_err)?,
         run_id: row.try_get("run_id").map_err(db_err)?,
+        job_name: row.try_get("job_name").map_err(db_err)?,
         outcome: WebhookDeliveryOutcome::from_str(&outcome).map_err(CsError::internal)?,
         status_code: status_code.map(|code| code as i32),
         error: row.try_get("error").map_err(db_err)?,
@@ -1405,7 +1433,9 @@ mod tests {
              VALUES (1, ?, 'demo', './demo.sh', 'cron', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?)",
         )
         .bind(job_id.to_string())
-        .bind(serde_json::json!({"webhookId": hook.id.to_string(), "events": ["failed"]}).to_string())
+        .bind(serde_json::json!({
+            "webhooks": [{"webhookId": hook.id.to_string(), "events": ["failed"]}]
+        }).to_string())
         .execute(&scoped.pool)
         .await
         .unwrap();
@@ -1511,5 +1541,197 @@ mod tests {
             payload
         );
         assert_eq!(headers.get("X-Trace").map(String::as_str), Some("e"));
+    }
+
+    #[tokio::test]
+    async fn delivery_filter_matches_a_run_id_prefix() {
+        let store = Store::connect("sqlite::memory:")
+            .await
+            .unwrap()
+            .with_workspace(1);
+        let full_id = "0123abcd-1111-2222-3333-444444444444";
+        let headers = BTreeMap::new();
+        let payload = serde_json::json!({});
+        for (event, run_id) in [("succeeded", Some(full_id)), ("started", None)] {
+            record_delivery(
+                &store.pool,
+                &DeliveryRecord {
+                    workspace_id: 1,
+                    webhook_id: Uuid::nil(),
+                    webhook_name: "hook",
+                    url: "https://example.com/hook",
+                    event,
+                    run_id,
+                    outcome: WebhookDeliveryOutcome::Succeeded,
+                    status_code: Some(200),
+                    error: None,
+                    response: None,
+                    attempts: 1,
+                    duration_ms: 1,
+                    content_type: "application/json",
+                    headers: &headers,
+                    body: "{}",
+                    payload: &payload,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let page = list_deliveries(
+            &store,
+            &DeliveryFilter {
+                outcome: None,
+                webhook_id: None,
+                run_id: Some("0123ABCD".into()),
+                job_id: None,
+                limit: 25,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.total, 1, "prefix match must be case-insensitive");
+        assert_eq!(page.items[0].run_id.as_deref(), Some(full_id));
+
+        let page = list_deliveries(
+            &store,
+            &DeliveryFilter {
+                outcome: None,
+                webhook_id: None,
+                run_id: Some("%".into()),
+                job_id: None,
+                limit: 25,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.total, 0, "a literal % must not become a wildcard");
+    }
+
+    #[tokio::test]
+    async fn deliveries_show_and_filter_the_job_name() {
+        let store = Store::connect("sqlite::memory:")
+            .await
+            .unwrap()
+            .with_workspace(1);
+        let job = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        for (id, name) in [(job, "backup"), (other, "deploy")] {
+            sqlx::query("INSERT INTO jobs (id, name, command, schedule_kind, created_at, updated_at) VALUES (?, ?, '', 'cron', ?, ?)")
+                .bind(id.to_string())
+                .bind(name)
+                .bind(&now)
+                .bind(&now)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+        let headers = BTreeMap::new();
+        let payload = serde_json::json!({});
+        for (job_id, name) in [(job, "backup-run"), (other, "deploy-run")] {
+            sqlx::query(
+                "INSERT INTO job_runs (id, job_id, status, trigger, queued_at) VALUES (?, ?, 'succeeded', 'cron', ?)",
+            )
+            .bind(name)
+            .bind(job_id.to_string())
+            .bind(&now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            record_delivery(
+                &store.pool,
+                &DeliveryRecord {
+                    workspace_id: 1,
+                    webhook_id: Uuid::nil(),
+                    webhook_name: "hook",
+                    url: "https://example.com/hook",
+                    event: "succeeded",
+                    run_id: Some(name),
+                    outcome: WebhookDeliveryOutcome::Succeeded,
+                    status_code: Some(200),
+                    error: None,
+                    response: None,
+                    attempts: 1,
+                    duration_ms: 1,
+                    content_type: "application/json",
+                    headers: &headers,
+                    body: "{}",
+                    payload: &payload,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // 测试发送没有 run，任务名留空。
+        record_delivery(
+            &store.pool,
+            &DeliveryRecord {
+                workspace_id: 1,
+                webhook_id: Uuid::nil(),
+                webhook_name: "hook",
+                url: "https://example.com/hook",
+                event: "test",
+                run_id: None,
+                outcome: WebhookDeliveryOutcome::Succeeded,
+                status_code: Some(200),
+                error: None,
+                response: None,
+                attempts: 1,
+                duration_ms: 1,
+                content_type: "application/json",
+                headers: &headers,
+                body: "{}",
+                payload: &payload,
+            },
+        )
+        .await
+        .unwrap();
+
+        let page = list_deliveries(
+            &store,
+            &DeliveryFilter {
+                outcome: None,
+                webhook_id: None,
+                run_id: None,
+                job_id: None,
+                limit: 25,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.total, 3);
+        let names: Vec<_> = page
+            .items
+            .iter()
+            .map(|item| item.job_name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec![None, Some("deploy".into()), Some("backup".into())]
+        );
+
+        let filter = |job_id: Option<Uuid>| DeliveryFilter {
+            outcome: None,
+            webhook_id: None,
+            run_id: None,
+            job_id,
+            limit: 25,
+            offset: 0,
+        };
+        let page = list_deliveries(&store, &filter(Some(job))).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].job_name.as_deref(), Some("backup"));
+        // 已删除的任务不再匹配，但记录里的任务名仍显示当时查到的快照。
+        sqlx::query("DELETE FROM jobs WHERE id = ?")
+            .bind(other.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let page = list_deliveries(&store, &filter(Some(other))).await.unwrap();
+        assert_eq!(page.total, 0);
     }
 }

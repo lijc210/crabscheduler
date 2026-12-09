@@ -24,5 +24,22 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        // vue-i18n plus the (large) English dictionary are only needed by the
+        // language switcher. Keeping them out of the entry chunk avoids the
+        // 500 kB warning and lets the browser cache translations separately.
+        manualChunks(id) {
+          if (
+            id.includes('/node_modules/vue-i18n/') ||
+            id.includes('/node_modules/@intlify/') ||
+            id.includes('/src/i18n.ts') ||
+            id.includes('/src/locales/')
+          ) {
+            return 'i18n'
+          }
+        },
+      },
+    },
   },
 })

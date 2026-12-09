@@ -3,21 +3,21 @@
     :activator-props="{ 'aria-haspopup': 'dialog' }" @after-enter="searchField?.focus()">
     <template #activator="{ props }">
       <v-btn ref="trigger" v-bind="props" block variant="outlined" color="surface-variant" class="picker-button"
-        :loading="loading" :disabled="loading" :aria-label="`执行脚本：${modelValue ?? '请选择脚本'}`"
+        :loading="loading" :disabled="loading" :aria-label="$t('执行脚本：') + (modelValue ?? $t('请选择脚本'))"
         :aria-describedby="hintId" append-icon="mdi-menu-down">
-        <span class="text-caption text-medium-emphasis">执行脚本</span>
+        <span class="text-caption text-medium-emphasis">{{ $t('执行脚本') }}</span>
         <span class="d-block text-truncate text-body-2" :title="modelValue ?? undefined">
-          {{ modelValue ?? '选择脚本目录中的脚本' }}
+          {{ modelValue ?? $t('选择脚本目录中的脚本') }}
         </span>
       </v-btn>
     </template>
 
-    <v-card class="picker-panel" role="dialog" aria-label="选择执行脚本">
-      <v-text-field ref="searchField" v-model="query" label="搜索脚本名称或路径" prepend-inner-icon="mdi-magnify"
+    <v-card class="picker-panel" role="dialog" :aria-label="$t('选择执行脚本')">
+      <v-text-field ref="searchField" v-model="query" :label="$t('搜索脚本名称或路径')" prepend-inner-icon="mdi-magnify"
         clearable density="compact" variant="outlined" hide-details class="ma-3" @keydown.enter.stop.prevent />
       <v-treeview v-if="tree.length" :key="search ? 'search' : 'browse'" :items="tree" :opened="opened" :open-all="Boolean(search)"
         open-on-click activatable active-strategy="single-leaf" density="compact" indent-lines
-        aria-label="脚本目录树" class="picker-tree" @update:activated="selectPath" @update:opened="updateOpened">
+        :aria-label="$t('脚本目录树')" class="picker-tree" @update:activated="selectPath" @update:opened="updateOpened">
         <template #prepend="{ item }">
           <v-icon :icon="item.children ? 'mdi-folder-outline' : 'mdi-file-code-outline'" size="small" />
         </template>

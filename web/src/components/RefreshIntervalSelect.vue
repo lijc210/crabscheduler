@@ -1,5 +1,5 @@
 <template>
-  <v-select v-model="seconds" :items="refreshIntervalOptions" label="页面刷新间隔"
+  <v-select v-model="seconds" :items="refreshIntervalOptions" :label="$t('页面刷新间隔')"
     density="compact" variant="outlined" hide-details class="refresh-select" />
 </template>
 

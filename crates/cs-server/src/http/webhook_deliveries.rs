@@ -22,6 +22,8 @@ pub struct DeliveriesQuery {
     pub webhook_id: Option<Uuid>,
     #[serde(alias = "run_id")]
     pub run_id: Option<String>,
+    /// Only deliveries triggered by runs of this job.
+    pub job_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -54,6 +56,7 @@ pub async fn list(
             outcome,
             webhook_id: query.webhook_id,
             run_id: query.run_id.filter(|value| !value.is_empty()),
+            job_id: query.job_id,
             limit,
             offset,
         },

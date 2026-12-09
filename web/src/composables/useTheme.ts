@@ -1,3 +1,4 @@
+import { i18n } from '@/i18n'
 import { computed, ref, watch } from 'vue'
 import { useTheme } from 'vuetify'
 
@@ -65,11 +66,16 @@ export function useAppTheme() {
     storeThemeMode(next)
   }
 
+  const options = computed(() => THEME_MODE_OPTIONS.map(option => ({
+    ...option,
+    label: i18n.global.t(option.label),
+  })))
+
   return {
     mode,
     resolved,
     systemDark,
-    options: THEME_MODE_OPTIONS,
+    options,
     setMode,
   }
 }

@@ -1,16 +1,16 @@
 <template>
   <div class="settings-card-content">
-    <v-card-subtitle class="text-wrap">各工作空间共用。Agent 不探测或安装运行时，请先在执行环境中准备。</v-card-subtitle>
+    <v-card-subtitle class="text-wrap">{{ $t('各工作空间共用。Agent 不探测或安装运行时，请先在执行环境中准备。') }}</v-card-subtitle>
       <v-card-text>
         <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
-        <p v-if="!loading && !error && !rows.length" class="text-medium-emphasis">未配置运行时，任务默认使用 Shell。</p>
+        <p v-if="!loading && !error && !rows.length" class="text-medium-emphasis">{{ $t('未配置运行时，任务默认使用 Shell。') }}</p>
       <div class="d-flex align-center mb-2">
         <v-tabs v-model="activeTab" color="primary" show-arrows class="runtime-tabs flex-grow-1">
           <v-tab v-for="(row, index) in rows" :key="row.tabId" :value="row.tabId">
-            {{ row.name.trim() || row.id.trim() || `新运行时 ${index + 1}` }}
+            {{ row.name.trim() || row.id.trim() || $t('新运行时') + (index + 1) }}
           </v-tab>
         </v-tabs>
-        <v-btn icon="mdi-plus" variant="tonal" class="ml-2" aria-label="添加运行时" title="添加运行时"
+        <v-btn icon="mdi-plus" variant="tonal" class="ml-2" :aria-label="$t('添加运行时')" :title="$t('添加运行时')"
           :disabled="!loaded || loading || saving" @click="add" />
       </div>
       <template v-if="rows.length">
@@ -18,35 +18,33 @@
           <v-window-item v-for="(row, index) in rows" :key="row.tabId" :value="row.tabId">
             <div class="border rounded pa-3">
               <div class="settings-field-grid runtime-fields">
-                <v-text-field v-model="row.id" label="标识" placeholder="python312" active
+                <v-text-field v-model="row.id" :label="$t('标识')" placeholder="python312" active
                   variant="outlined" density="comfortable" color="primary" :readonly="row.existing" />
-                <v-text-field v-model="row.name" label="名称" placeholder="Python 3.12" active
+                <v-text-field v-model="row.name" :label="$t('名称')" placeholder="Python 3.12" active
                   variant="outlined" density="comfortable" color="primary" />
-                <v-text-field v-model="row.program" label="可执行文件" placeholder="python3 或 /opt/python/bin/python3"
+                <v-text-field v-model="row.program" :label="$t('可执行文件')" :placeholder="$t('python3 或 /opt/python/bin/python3')"
                   class="settings-field-full" active variant="outlined" density="comfortable" color="primary" />
-                <v-text-field v-model="row.args" label="默认参数" placeholder="-u" class="settings-field-full" active
+                <v-text-field v-model="row.args" :label="$t('默认参数')" placeholder="-u" class="settings-field-full" active
                   variant="outlined" density="comfortable" color="primary"
-                  hint="用空格分隔参数；含空格时加引号。" persistent-hint />
-                <v-textarea v-model="row.env" label="环境变量（.env 格式）" placeholder="APP_ENV=production"
+                  :hint="$t('用空格分隔参数；含空格时加引号。')" persistent-hint />
+                <v-textarea v-model="row.env" :label="$t('环境变量（.env 格式）')" placeholder="APP_ENV=production"
                   class="settings-field-full" active variant="outlined" density="comfortable" color="primary"
-                  hint="每行填写一个 NAME=value。" persistent-hint rows="3" />
+                  :hint="$t('每行填写一个 NAME=value。')" persistent-hint rows="3" />
               </div>
-                <v-btn variant="text" color="error" :disabled="saving || row.inUse" @click="remove(index)">移除此运行时</v-btn>
-                <div v-if="row.inUse" class="text-caption text-medium-emphasis">
-                  正被任务或工作流使用，先解除引用后才能移除。
-                </div>
+                <v-btn variant="text" color="error" :disabled="saving || row.inUse" @click="remove(index)">{{ $t('移除此运行时') }}</v-btn>
+                <div v-if="row.inUse" class="text-caption text-medium-emphasis">{{ $t('正被任务或工作流使用，先解除引用后才能移除。') }}</div>
             </div>
           </v-window-item>
         </v-window>
       </template>
-      <p class="text-caption text-medium-emphasis">请勿填写密钥。任务或工作流仍引用运行时时，必须先解除引用才能移除。</p>
+      <p class="text-caption text-medium-emphasis">{{ $t('请勿填写密钥。任务或工作流仍引用运行时时，必须先解除引用才能移除。') }}</p>
     </v-card-text>
     <v-card-actions class="settings-actions">
-      <v-btn variant="text" :disabled="!dirty || saving" @click="reset">撤销未保存修改</v-btn>
-      <v-btn v-if="!loaded && !loading" variant="text" @click="load">重新加载</v-btn>
+      <v-btn variant="text" :disabled="!dirty || saving" @click="reset">{{ $t('撤销未保存修改') }}</v-btn>
+      <v-btn v-if="!loaded && !loading" variant="text" @click="load">{{ $t('重新加载') }}</v-btn>
       <v-spacer />
       <v-btn color="primary" variant="flat" :disabled="!loaded || loading || saving || !dirty"
-        :loading="saving" @click="save">保存运行时</v-btn>
+        :loading="saving" @click="save">{{ $t('保存运行时') }}</v-btn>
     </v-card-actions>
   </div>
 </template>
@@ -57,7 +55,9 @@ import { executionRuntimesApi } from '@/api/executionRuntimes'
 import type { RuntimeSettingsEntry } from '@/api/executionRuntimes'
 import type { ExecutionRuntime } from '@/types'
 import { formatArgs, formatEnv, parseArgs, parseEnv } from '@/utils/executionOptions'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const emit = defineEmits<{ notify: [message: string, color?: 'success' | 'error'] }>()
 
 interface RuntimeDraft {
@@ -148,7 +148,7 @@ async function save() {
     setRows(originalRuntimes.value)
     activeTab.value = rows.value.find(row => row.id === activeId)?.tabId ?? rows.value[0]?.tabId ?? null
     originalValue.value = snapshot()
-    emit('notify', '运行时配置已保存。')
+    emit('notify', t('运行时配置已保存。'))
   } catch (err) {
     emit('notify', err instanceof Error ? err.message : String(err), 'error')
   } finally {

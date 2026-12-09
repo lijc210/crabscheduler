@@ -11,8 +11,14 @@ export const workflowsApi = {
   schedulePreview: (id: string) => api.get<JobSchedulePreview>(`/workflows/${id}/schedule-preview`),
   remove: (id: string) => api.delete(`/workflows/${id}`),
   trigger: (id: string) => api.post<{ workflowRunId: string }>(`/workflows/${id}/trigger`),
-  runs: (limit = 25, offset = 0) =>
-    api.get<Page<WorkflowRun>>(`/workflow-runs?limit=${limit}&offset=${offset}`),
+  runs: (query: { workflowId?: string; status?: string; limit?: number; offset?: number } = {}) => {
+    const params = new URLSearchParams()
+    if (query.workflowId) params.set('workflowId', query.workflowId)
+    if (query.status) params.set('status', query.status)
+    params.set('limit', String(query.limit ?? 25))
+    params.set('offset', String(query.offset ?? 0))
+    return api.get<Page<WorkflowRun>>(`/workflow-runs?${params.toString()}`)
+  },
   getRun: (id: string) => api.get<WorkflowRun>(`/workflow-runs/${id}`),
   removeRun: (id: string) => api.delete(`/workflow-runs/${encodeURIComponent(id)}`),
 }

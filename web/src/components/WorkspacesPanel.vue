@@ -1,8 +1,8 @@
 <template>
   <div>
     <v-alert type="info" variant="tonal" class="mb-4" role="status">
-      工作空间保存在数据库中。空间名称必须唯一，同时也是空间在接口和授权中的标识；
-      创建时会检查脚本目录在服务器上是否已存在，服务进程必须能读写该目录。
+      {{ $t('工作空间保存在数据库中。空间名称必须唯一，同时也是空间在接口和授权中的标识；') }}
+      {{ $t('创建时会检查脚本目录在服务器上是否已存在，服务进程必须能读写该目录。') }}
     </v-alert>
 
     <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
@@ -12,10 +12,10 @@
       <thead>
         <tr>
           <th>ID</th>
-          <th>空间名称</th>
-          <th>脚本目录</th>
-          <th>默认</th>
-          <th class="text-right">操作</th>
+          <th>{{ $t('空间名称') }}</th>
+          <th>{{ $t('脚本目录') }}</th>
+          <th>{{ $t('默认') }}</th>
+          <th class="text-right">{{ $t('操作') }}</th>
         </tr>
       </thead>
       <tbody>
@@ -23,7 +23,7 @@
           <td>{{ workspace.id }}</td>
           <td><code>{{ workspace.name }}</code></td>
           <td><code>{{ workspace.scriptRoot }}</code></td>
-          <td>{{ workspace.isDefault ? '是' : '否' }}</td>
+          <td>{{ workspace.isDefault ? $t('是') : $t('否') }}</td>
           <td class="text-right">
             <v-btn
               size="small"
@@ -31,13 +31,11 @@
               color="primary"
               prepend-icon="mdi-pencil-outline"
               @click="openEdit(workspace)"
-            >
-              编辑
-            </v-btn>
+            >{{ $t('编辑') }}</v-btn>
           </td>
         </tr>
         <tr v-if="!workspaces.length">
-          <td colspan="5" class="text-medium-emphasis">暂无工作空间</td>
+          <td colspan="5" class="text-medium-emphasis">{{ $t('暂无工作空间') }}</td>
         </tr>
       </tbody>
     </v-table>
@@ -46,10 +44,8 @@
       <v-card-title class="settings-card-title">
         <v-avatar color="primary" variant="tonal" size="40"><v-icon icon="mdi-folder-plus-outline" /></v-avatar>
         <div>
-          <div class="section-title">创建工作空间</div>
-          <div class="text-caption text-medium-emphasis font-weight-regular">
-            路径必须是服务器上已存在的目录，且服务进程有读写权限
-          </div>
+          <div class="section-title">{{ $t('创建工作空间') }}</div>
+          <div class="text-caption text-medium-emphasis font-weight-regular">{{ $t('路径必须是服务器上已存在的目录，且服务进程有读写权限') }}</div>
         </div>
       </v-card-title>
       <v-form @submit.prevent="submit">
@@ -58,8 +54,8 @@
             <v-col cols="12" md="6">
               <v-text-field
                 v-model="form.name"
-                label="空间名称"
-                hint="唯一；同时作为接口路径和授权中的空间标识，创建后仍可修改"
+                :label="$t('空间名称')"
+                :hint="$t('唯一；同时作为接口路径和授权中的空间标识，创建后仍可修改')"
                 persistent-hint
                 variant="outlined"
                 :disabled="saving"
@@ -69,8 +65,8 @@
             <v-col cols="12" md="6">
               <v-text-field
                 v-model="form.scriptRoot"
-                label="脚本目录"
-                hint="服务器上的绝对路径，例如 /app/scripts/ops"
+                :label="$t('脚本目录')"
+                :hint="$t('服务器上的绝对路径，例如 /app/scripts/ops')"
                 persistent-hint
                 variant="outlined"
                 :disabled="saving"
@@ -81,7 +77,7 @@
         </v-card-text>
         <v-card-actions class="px-4 pb-4">
           <v-spacer />
-          <v-btn type="submit" color="primary" variant="flat" :loading="saving" :disabled="!valid">创建空间</v-btn>
+          <v-btn type="submit" color="primary" variant="flat" :loading="saving" :disabled="!valid">{{ $t('创建空间') }}</v-btn>
         </v-card-actions>
       </v-form>
     </v-card>
@@ -91,16 +87,14 @@
         <v-card-title class="settings-card-title">
           <v-avatar color="primary" variant="tonal" size="40"><v-icon icon="mdi-pencil-outline" /></v-avatar>
           <div>
-            <div class="section-title">编辑工作空间</div>
-            <div class="text-caption text-medium-emphasis font-weight-regular">
-              修改后立即生效：该空间的调度与 Webhook 投递会按新配置重启
-            </div>
+            <div class="section-title">{{ $t('编辑工作空间') }}</div>
+            <div class="text-caption text-medium-emphasis font-weight-regular">{{ $t('修改后立即生效：该空间的调度与 Webhook 投递会按新配置重启') }}</div>
           </div>
         </v-card-title>
         <v-card-text>
           <v-text-field
             v-model="editForm.name"
-            label="空间名称"
+            :label="$t('空间名称')"
             :rules="[nameRule]"
             variant="outlined"
             :disabled="editSaving"
@@ -108,8 +102,8 @@
           />
           <v-text-field
             v-model="editForm.scriptRoot"
-            label="脚本目录"
-            hint="服务器上的绝对路径；必须已存在且不与其他空间重叠"
+            :label="$t('脚本目录')"
+            :hint="$t('服务器上的绝对路径；必须已存在且不与其他空间重叠')"
             persistent-hint
             variant="outlined"
             class="mt-4"
@@ -117,7 +111,7 @@
           />
           <v-switch
             :model-value="editTarget?.isDefault ?? false"
-            label="默认空间"
+            :label="$t('默认空间')"
             color="primary"
             class="mt-2"
             hide-details
@@ -125,22 +119,20 @@
             disabled
           />
           <div class="text-caption text-medium-emphasis mt-1">
-            默认空间的数据存放在主数据库，切换默认需要迁移两个库的全部任务数据，
-            因此这里只读；如需调整请通过部署配置处理。
+            {{ $t('默认空间的数据存放在主数据库，切换默认需要迁移两个库的全部任务数据，') }}
+            {{ $t('因此这里只读；如需调整请通过部署配置处理。') }}
           </div>
         </v-card-text>
         <v-card-actions class="px-4 pb-4">
           <v-spacer />
-          <v-btn variant="text" :disabled="editSaving" @click="editing = false">取消</v-btn>
+          <v-btn variant="text" :disabled="editSaving" @click="editing = false">{{ $t('取消') }}</v-btn>
           <v-btn
             color="primary"
             variant="flat"
             :loading="editSaving"
             :disabled="!editValid || !editDirty"
             @click="saveEdit"
-          >
-            保存
-          </v-btn>
+          >{{ $t('保存') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -152,7 +144,9 @@ import { computed, onMounted, reactive, ref } from 'vue'
 
 import { workspacesApi } from '@/api/workspaces'
 import type { CreateWorkspaceRequest, WorkspaceInfo } from '@/types'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const emit = defineEmits<{
   notify: [message: string, color?: 'success' | 'error']
 }>()
@@ -179,7 +173,7 @@ function isValidName(value: string) {
 }
 
 const nameRule = (value: string) =>
-  isValidName(value) || '不能为空、不能以 . 开头、不能包含 / \\ 或控制字符，最长 64 个字符'
+  isValidName(value) || t('不能为空、不能以 . 开头、不能包含 / \\ 或控制字符，最长 64 个字符')
 
 const valid = computed(() => isValidName(form.name) && form.scriptRoot.trim().length > 0)
 
@@ -201,7 +195,7 @@ async function load() {
   try {
     workspaces.value = await workspacesApi.list()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载工作空间失败'
+    error.value = err instanceof Error ? err.message : t('加载工作空间失败')
   } finally {
     loading.value = false
   }
@@ -219,11 +213,11 @@ async function submit() {
     form.name = ''
     form.scriptRoot = ''
     await load()
-    emit('notify', '工作空间已创建')
+    emit('notify', t('工作空间已创建'))
     // 控制器据此重新解析当前空间：首个空间创建后控制台无需刷新即可进入。
     window.dispatchEvent(new Event('cs-workspaces-changed'))
   } catch (err) {
-    emit('notify', err instanceof Error ? err.message : '创建工作空间失败', 'error')
+    emit('notify', err instanceof Error ? err.message : t('创建工作空间失败'), 'error')
   } finally {
     saving.value = false
   }
@@ -247,11 +241,11 @@ async function saveEdit() {
     })
     editing.value = false
     await load()
-    emit('notify', '工作空间已更新')
+    emit('notify', t('工作空间已更新'))
     // 改名后当前空间标识也会变，让控制器重新解析一次。
     window.dispatchEvent(new Event('cs-workspaces-changed'))
   } catch (err) {
-    emit('notify', err instanceof Error ? err.message : '更新工作空间失败', 'error')
+    emit('notify', err instanceof Error ? err.message : t('更新工作空间失败'), 'error')
   } finally {
     editSaving.value = false
   }

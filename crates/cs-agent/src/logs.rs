@@ -4,6 +4,9 @@
 //! configured filter is also kept in a bounded ring buffer. The main loop ships
 //! the lines the server has not stored yet with its next contact request; when
 //! the server is unreachable the newest lines simply age out of the buffer.
+//!
+//! Runtime logs are always written in English, independent of the console's
+//! display language. Do not introduce non-English text into `tracing` events.
 
 use std::collections::VecDeque;
 use std::error::Error;

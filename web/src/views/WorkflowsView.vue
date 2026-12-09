@@ -1,12 +1,10 @@
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">工作流任务</h1>
-      <div class="page-subtitle">步骤按依赖编排，前置步骤全部成功后自动接续；执行节点和回调统一配置</div>
+      <h1 class="page-title">{{ $t('工作流任务') }}</h1>
+      <div class="page-subtitle">{{ $t('步骤按依赖编排，前置步骤全部成功后自动接续；执行节点和回调统一配置') }}</div>
     </div>
-    <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">
-      新建工作流
-    </v-btn>
+    <v-btn v-if="canWriteWorkspace" color="primary" prepend-icon="mdi-plus" @click="openCreate">{{ $t('新建工作流') }}</v-btn>
   </div>
 
   <JobNavTabs />
@@ -17,45 +15,45 @@
 
   <v-card class="surface-card">
     <v-card-text class="d-flex flex-wrap align-center ga-3">
-      <v-text-field v-model="search" label="搜索工作流" placeholder="名称、描述或步骤名称"
+      <v-text-field v-model="search" :label="$t('搜索工作流')" :placeholder="$t('名称、描述或步骤名称')"
         prepend-inner-icon="mdi-magnify" clearable density="compact" variant="outlined" hide-details
         class="workflow-search-filter" />
-      <v-autocomplete v-model="filterAgent" :items="agentOptions" label="节点工作流"
-        placeholder="输入名称或主机名搜索" no-data-text="没有匹配的节点" clearable
+      <v-autocomplete v-model="filterAgent" :items="agentOptions" :label="$t('节点工作流')"
+        :placeholder="$t('输入名称或主机名搜索')" :no-data-text="$t('没有匹配的节点')" clearable
         density="compact" variant="outlined" hide-details class="workflow-list-filter" />
-      <v-select v-model="filterLabel" :items="labelOptions" label="标签工作流" placeholder="全部标签" clearable
+      <v-select v-model="filterLabel" :items="labelOptions" :label="$t('标签工作流')" :placeholder="$t('全部标签')" clearable
         density="compact" variant="outlined" hide-details class="workflow-list-filter" />
-      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">显示 {{ filteredWorkflows.length }} / {{ workflows.length }} 个工作流</span>
-      <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">清除筛选</v-btn>
+      <span v-if="!loading && !error" class="text-caption text-medium-emphasis">{{ $t('显示') }} {{ filteredWorkflows.length }} / {{ workflows.length }} 个工作流</span>
+      <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">{{ $t('清除筛选') }}</v-btn>
     </v-card-text>
-    <ResponsiveTable label="工作流列表">
+    <ResponsiveTable :label="$t('工作流列表')">
       <thead>
         <tr>
-          <th class="text-left">工作流</th>
-          <th class="text-left">调度</th>
-          <th class="text-left">启用</th>
-          <th class="text-left">下次运行</th>
-          <th class="text-left">执行步骤</th>
-          <th class="text-right">操作</th>
+          <th class="text-left">{{ $t('工作流') }}</th>
+          <th class="text-left">{{ $t('调度') }}</th>
+          <th class="text-left">{{ $t('启用') }}</th>
+          <th class="text-left">{{ $t('下次运行') }}</th>
+          <th class="text-left">{{ $t('执行步骤') }}</th>
+          <th class="text-right">{{ $t('操作') }}</th>
         </tr>
       </thead>
       <tbody role="rowgroup">
         <tr v-for="workflow in filteredWorkflows" :key="workflow.id" role="row">
-          <td role="cell" data-label="工作流">
+          <td role="cell" :data-label="$t('工作流')">
             <div class="font-weight-medium">{{ workflow.name }}</div>
             <div class="text-caption text-medium-emphasis">{{ workflow.description || workflow.id.slice(0, 8) }}</div>
             <v-tooltip v-if="workflow.disableReason === 'consecutive_failures'" location="top" max-width="280"
-              text="连续失败达到上限后由系统自动停用，避免空转；排查原因后重新启用即可恢复调度">
+              :text="$t('连续失败达到上限后由系统自动停用，避免空转；排查原因后重新启用即可恢复调度')">
               <template #activator="{ props: tipProps }">
                 <v-chip v-bind="tipProps" size="x-small" color="warning" variant="tonal" label class="mt-1"
-                  prepend-icon="mdi-shield-alert-outline">连续失败停用</v-chip>
+                  prepend-icon="mdi-shield-alert-outline">{{ $t('连续失败停用') }}</v-chip>
               </template>
             </v-tooltip>
           </td>
-          <td role="cell" data-label="调度" class="text-medium-emphasis">
+          <td role="cell" :data-label="$t('调度')" class="text-medium-emphasis">
             {{ scheduleText(workflow) }}
           </td>
-          <td role="cell" data-label="启用">
+          <td role="cell" :data-label="$t('启用')">
             <v-switch
               :model-value="workflow.enabled"
               color="primary"
@@ -66,10 +64,10 @@
               @update:model-value="(value) => setEnabled(workflow, value === true)"
             />
           </td>
-          <td role="cell" data-label="下次运行" class="text-medium-emphasis">
+          <td role="cell" :data-label="$t('下次运行')" class="text-medium-emphasis">
             {{ workflow.enabled ? formatDateTime(workflow.nextRunAt) : '—' }}
           </td>
-          <td role="cell" data-label="执行步骤">
+          <td role="cell" :data-label="$t('执行步骤')">
             <div class="d-flex flex-wrap align-center ga-1">
               <template v-for="(layer, layerIndex) in stepLayers(workflow.steps)" :key="layerIndex">
                 <v-icon v-if="layerIndex > 0" icon="mdi-arrow-right" size="14" />
@@ -78,31 +76,31 @@
                   <v-chip size="small" variant="tonal">{{ step.name }}</v-chip>
                 </template>
               </template>
-              <span v-if="!workflow.steps.length" class="text-medium-emphasis">无步骤</span>
+              <span v-if="!workflow.steps.length" class="text-medium-emphasis">{{ $t('无步骤') }}</span>
             </div>
           </td>
-          <td role="cell" data-label="操作" class="text-right">
+          <td role="cell" :data-label="$t('操作')" class="text-right">
             <div class="d-flex justify-end ga-1">
-              <v-tooltip text="查看工作流计划" location="top">
+              <v-tooltip :text="$t('查看工作流计划')" location="top">
                 <template #activator="{ props: tooltipProps }">
                   <v-btn v-bind="tooltipProps" icon="mdi-calendar-clock-outline" size="small" variant="text"
                     :aria-label="`查看工作流计划 ${workflow.name}`" @click="previewTarget = workflow" />
                 </template>
               </v-tooltip>
-              <v-tooltip v-if="canWriteWorkspace" text="立即运行" location="top">
+              <v-tooltip v-if="canWriteWorkspace" :text="$t('立即运行')" location="top">
                 <template #activator="{ props: tooltipProps }">
                   <v-btn v-bind="tooltipProps" icon="mdi-play-circle-outline" size="small" variant="text"
                     color="primary" :loading="pendingId === workflow.id"
                     :aria-label="`立即运行 ${workflow.name}`" @click="trigger(workflow)" />
                 </template>
               </v-tooltip>
-              <v-tooltip v-if="canWriteWorkspace" text="编辑" location="top">
+              <v-tooltip v-if="canWriteWorkspace" :text="$t('编辑')" location="top">
                 <template #activator="{ props: tooltipProps }">
                   <v-btn v-bind="tooltipProps" icon="mdi-pencil-outline" size="small" variant="text"
                     :aria-label="`编辑 ${workflow.name}`" @click="openEdit(workflow)" />
                 </template>
               </v-tooltip>
-              <v-tooltip v-if="canWriteWorkspace" text="删除" location="top">
+              <v-tooltip v-if="canWriteWorkspace" :text="$t('删除')" location="top">
                 <template #activator="{ props: tooltipProps }">
                   <v-btn v-bind="tooltipProps" icon="mdi-delete-outline" size="small" variant="text"
                     color="error" :aria-label="`删除 ${workflow.name}`" @click="deleteTarget = workflow" />
@@ -120,31 +118,29 @@
         </tr>
       </tbody>
     </ResponsiveTable>
-    <v-card-text v-if="loading" class="text-center text-medium-emphasis">正在加载工作流…</v-card-text>
+    <v-card-text v-if="loading" class="text-center text-medium-emphasis">{{ $t('正在加载工作流…') }}</v-card-text>
   </v-card>
 
   <WorkflowFormDialog v-model="formOpen" :workflow="editingWorkflow" @saved="load" />
 
   <v-dialog v-model="previewOpen" max-width="520" aria-labelledby="workflow-schedule-preview-title">
     <v-card>
-      <v-card-title id="workflow-schedule-preview-title" class="pt-5 px-6">执行时间预览</v-card-title>
+      <v-card-title id="workflow-schedule-preview-title" class="pt-5 px-6">{{ $t('执行时间预览') }}</v-card-title>
       <v-card-text class="px-6">
         <div class="font-weight-medium">{{ previewTarget?.name }}</div>
         <div v-if="previewTarget" class="text-caption text-medium-emphasis mb-4">
           {{ scheduleText(previewTarget) }}
         </div>
-        <v-progress-linear v-if="previewLoading" indeterminate aria-label="正在加载执行时间" />
+        <v-progress-linear v-if="previewLoading" indeterminate :aria-label="$t('正在加载执行时间')" />
         <v-alert v-else-if="previewError" variant="tonal" type="error" density="compact">
           {{ previewError }}
         </v-alert>
         <template v-else-if="preview">
-          <p v-if="!preview.enabled">工作流已停用，不会自动触发。</p>
-          <p v-else-if="previewTarget?.scheduleKind === 'manual'">此工作流仅手动触发，没有计划时间。</p>
-          <p v-else-if="!preview.runTimes.length">没有未来的计划触发时间。</p>
+          <p v-if="!preview.enabled">{{ $t('工作流已停用，不会自动触发。') }}</p>
+          <p v-else-if="previewTarget?.scheduleKind === 'manual'">{{ $t('此工作流仅手动触发，没有计划时间。') }}</p>
+          <p v-else-if="!preview.runTimes.length">{{ $t('没有未来的计划触发时间。') }}</p>
           <template v-else>
-            <p class="text-caption text-medium-emphasis mb-2">
-              以下为预计触发时间（浏览器本地时间），实际执行受节点与并发限制影响。
-            </p>
+            <p class="text-caption text-medium-emphasis mb-2">{{ $t('以下为预计触发时间（浏览器本地时间），实际执行受节点与并发限制影响。') }}</p>
             <ol class="pl-6">
               <li v-for="time in preview.runTimes" :key="time" class="py-1">
                 <time :datetime="time" class="mono">{{ formatDateTime(time) }}</time>
@@ -155,19 +151,19 @@
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" @click="previewOpen = false">关闭</v-btn>
+        <v-btn variant="text" @click="previewOpen = false">{{ $t('关闭') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 
   <v-dialog v-model="deleteOpen" max-width="440">
     <v-card>
-      <v-card-title class="pt-5 px-6">删除工作流</v-card-title>
+      <v-card-title class="pt-5 px-6">{{ $t('删除工作流') }}</v-card-title>
       <v-card-text>确认删除「{{ deleteTarget?.name }}」？工作流及其定义会删除，历史运行记录会保留；独立任务不受影响。</v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="deleting" @click="deleteTarget = null">取消</v-btn>
-        <v-btn color="error" :loading="deleting" @click="removeWorkflow">删除</v-btn>
+        <v-btn variant="text" :disabled="deleting" @click="deleteTarget = null">{{ $t('取消') }}</v-btn>
+        <v-btn color="error" :loading="deleting" @click="removeWorkflow">{{ $t('删除') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -188,14 +184,16 @@ import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import type { AgentOverview, JobSchedulePreview, WorkflowView } from '@/types'
 import { formatDateTime, scheduleText } from '@/utils/format'
 import { stepLayers } from '@/utils/workflowGraph'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const workflows = ref<WorkflowView[]>([])
 const search = ref('')
 const filterAgent = ref<string | null>(null)
 const filterLabel = ref<string | null>(null)
 const agents = ref<AgentOverview[]>([])
 const agentOptions = computed(() => [
-  { title: '全部节点', value: '' },
+  { title: t('全部节点'), value: '' },
   ...agents.value.map(agent => ({ title: `${agent.name} · ${agent.hostname}`, value: agent.id })),
 ])
 const labelOptions = computed(() => {
@@ -209,7 +207,7 @@ const labelOptions = computed(() => {
     }
   }
   return [
-    { title: '无标签', value: 'none' },
+    { title: t('无标签'), value: 'none' },
     ...Array.from(labels.values()).sort((left, right) => left.title.localeCompare(right.title, 'zh-CN')),
   ]
 })
@@ -320,7 +318,7 @@ async function setEnabled(workflow: WorkflowView, enabled: boolean) {
   try {
     await workflowsApi.setEnabled(workflow.id, enabled)
     await load()
-    notify(enabled ? '工作流已启用' : '工作流已停用')
+    notify(enabled ? t('工作流已启用') : t('工作流已停用'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
@@ -335,7 +333,7 @@ async function removeWorkflow() {
     await workflowsApi.remove(deleteTarget.value.id)
     deleteTarget.value = null
     await load()
-    notify('工作流已删除')
+    notify(t('工作流已删除'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {

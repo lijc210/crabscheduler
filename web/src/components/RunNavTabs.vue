@@ -5,12 +5,14 @@ import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { isAdmin } from '@/api/auth'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const tabs = computed(() => [
-  { title: '定时任务记录', to: '/runs' },
-  { title: '常驻任务记录', to: '/daemon-runs' },
-  { title: '工作流任务记录', to: '/workflow-runs' },
-  ...(isAdmin.value ? [{ title: '回调记录', to: '/webhook-runs' }] : []),
+  { title: t('定时任务记录'), to: '/runs' },
+  { title: t('常驻任务记录'), to: '/daemon-runs' },
+  { title: t('工作流任务记录'), to: '/workflow-runs' },
+  ...(isAdmin.value ? [{ title: t('回调记录'), to: '/webhook-runs' }] : []),
 ])
 
 const route = useRoute()
@@ -22,7 +24,7 @@ function target(to: string) {
 </script>
 
 <template>
-  <v-tabs class="mb-4" color="primary" aria-label="执行记录类型">
+  <v-tabs class="mb-4" color="primary" :aria-label="$t('执行记录类型')">
     <v-tab v-for="tab in tabs" :key="tab.to" :to="target(tab.to)">{{ tab.title }}</v-tab>
   </v-tabs>
 </template>

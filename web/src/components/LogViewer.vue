@@ -2,16 +2,16 @@
   <div class="log-viewer">
     <div class="log-toolbar">
       <v-select v-model="level" :items="levelOptions" density="compact" variant="outlined" hide-details
-        label="级别" class="log-level-filter" />
+        :label="$t('级别')" class="log-level-filter" />
       <v-text-field v-model="keyword" density="compact" variant="outlined" hide-details clearable
-        placeholder="搜索内容或模块" prepend-inner-icon="mdi-magnify" class="log-search" />
-      <v-switch v-model="autoScroll" color="primary" density="compact" hide-details label="自动滚动" class="log-switch" />
+        :placeholder="$t('搜索内容或模块')" prepend-inner-icon="mdi-magnify" class="log-search" />
+      <v-switch v-model="autoScroll" color="primary" density="compact" hide-details :label="$t('自动滚动')" class="log-switch" />
       <v-btn size="small" variant="text" :prepend-icon="paused ? 'mdi-play' : 'mdi-pause'"
-        @click="emit('update:paused', !paused)">{{ paused ? '继续' : '暂停' }}</v-btn>
+        @click="emit('update:paused', !paused)">{{ paused ? $t('继续') : $t('暂停') }}</v-btn>
       <v-btn size="small" variant="text" prepend-icon="mdi-content-copy" :disabled="!visibleEntries.length"
-        @click="copyVisible">复制</v-btn>
+        @click="copyVisible">{{ $t('复制') }}</v-btn>
       <v-btn size="small" variant="text" prepend-icon="mdi-broom" :disabled="!entries.length"
-        @click="emit('clear')">清空</v-btn>
+        @click="emit('clear')">{{ $t('清空') }}</v-btn>
     </div>
 
     <div ref="scroller" class="log-panel" :style="{ height }" role="log" aria-live="polite" @scroll="onScroll">
@@ -35,7 +35,7 @@
       <slot name="meta" />
     </div>
 
-    <v-snackbar v-model="copied" timeout="1500" color="success" location="bottom">已复制日志</v-snackbar>
+    <v-snackbar v-model="copied" timeout="1500" color="success" location="bottom">{{ $t('已复制日志') }}</v-snackbar>
   </div>
 </template>
 
@@ -44,7 +44,10 @@ import { computed, nextTick, ref, watch } from 'vue'
 
 import type { AgentLogEntry, AgentLogLevel } from '@/types'
 import { formatDateTime } from '@/utils/format'
+import { i18n } from '@/i18n'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const props = withDefaults(defineProps<{
   entries: AgentLogEntry[]
   loading?: boolean
@@ -56,7 +59,7 @@ const props = withDefaults(defineProps<{
   loading: false,
   error: '',
   paused: false,
-  emptyText: '还没有日志。',
+  emptyText: i18n.global.t('还没有日志。'),
   height: 'clamp(240px, 52vh, 560px)',
 })
 
@@ -71,12 +74,12 @@ const autoScroll = ref(true)
 const copied = ref(false)
 const scroller = ref<HTMLElement | null>(null)
 
-const levelOptions = [
-  { title: '全部', value: 'all' },
-  { title: '信息及以上', value: 'info' },
-  { title: '警告及以上', value: 'warn' },
-  { title: '仅错误', value: 'error' },
-]
+const levelOptions = computed(() => [
+  { title: t('全部'), value: 'all' },
+  { title: t('信息及以上'), value: 'info' },
+  { title: t('警告及以上'), value: 'warn' },
+  { title: t('仅错误'), value: 'error' },
+])
 
 const severity: Record<AgentLogLevel, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 }
 const minimum = computed(() => (level.value === 'all' ? 0 : severity[level.value]))

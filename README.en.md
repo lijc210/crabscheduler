@@ -24,6 +24,7 @@ A Rust-based distributed task scheduler: **central scheduling + remote execution
 - **Fault recovery**: expired leases are marked failed; silent agents are shown as offline
 - **Concurrency control**: per-job concurrency limits are enforced atomically in SQL
 - **Observability**: structured logs, captured output (256 KiB per stream by default, configurable), live logs for agents and for the control-plane node itself, live output of a running execution, dashboard metrics
+- **Bilingual console**: switch the UI between Chinese and English with one click (preference saved in the browser); server and agent runtime logs are always written in English
 - **No external database**: SQLite with embedded migrations
 
 ## Architecture

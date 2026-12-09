@@ -1,7 +1,7 @@
 <template>
   <v-dialog v-model="open" max-width="620" scrollable aria-labelledby="job-group-manager-title">
     <v-card>
-      <v-card-title id="job-group-manager-title" class="pt-5 px-6">分组管理</v-card-title>
+      <v-card-title id="job-group-manager-title" class="pt-5 px-6">{{ $t('分组管理') }}</v-card-title>
       <v-card-text class="px-6 break-anywhere">
         <v-alert
           v-if="error"
@@ -18,8 +18,8 @@
         <div class="d-flex align-start ga-2 mb-4">
           <v-text-field
             v-model="newName"
-            label="新建分组"
-            placeholder="例如 运维任务"
+            :label="$t('新建分组')"
+            :placeholder="$t('例如 运维任务')"
             hide-details="auto"
             :disabled="saving"
             @keyup.enter="createGroup"
@@ -29,12 +29,10 @@
             :loading="saving"
             :disabled="!newName.trim()"
             @click="createGroup"
-          >
-            添加
-          </v-btn>
+          >{{ $t('添加') }}</v-btn>
         </div>
 
-        <v-progress-linear v-if="loading" indeterminate class="mb-3" aria-label="正在加载分组" />
+        <v-progress-linear v-if="loading" indeterminate class="mb-3" :aria-label="$t('正在加载分组')" />
         <v-list v-else-if="groups.length" density="compact" class="py-0">
           <v-list-item v-for="(group, index) in groups" :key="group.id" class="px-0">
             <v-list-item-title v-if="editingId === group.id" class="d-flex align-center ga-2">
@@ -44,7 +42,7 @@
                 variant="outlined"
                 hide-details
                 :disabled="saving"
-                :aria-label="`重命名分组 ${group.name}`"
+                :aria-label="$t('重命名分组') + ' ' + group.name"
                 @keyup.enter="saveRename(group)"
                 @keyup.esc="cancelRename"
               />
@@ -53,7 +51,7 @@
                 size="small"
                 variant="text"
                 color="primary"
-                aria-label="保存分组名称"
+                :aria-label="$t('保存分组名称')"
                 :disabled="saving"
                 @click="saveRename(group)"
               />
@@ -61,7 +59,7 @@
                 icon="mdi-close"
                 size="small"
                 variant="text"
-                aria-label="取消重命名"
+                :aria-label="$t('取消重命名')"
                 :disabled="saving"
                 @click="cancelRename"
               />
@@ -74,32 +72,28 @@
             <template v-if="editingId !== group.id" #append>
               <template v-if="confirmingId === group.id">
                 <span class="text-caption text-medium-emphasis mr-2">
-                  {{ group.jobCount ? `删除后 ${group.jobCount} 个任务变为未分组` : '确认删除？' }}
+                  {{ group.jobCount ? $t('删除后') + group.jobCount + $t(' 个任务变为未分组') : $t('确认删除？') }}
                 </span>
                 <v-btn
                   size="small"
                   variant="text"
                   :disabled="saving"
                   @click="deleteTarget = null"
-                >
-                  取消
-                </v-btn>
+                >{{ $t('取消') }}</v-btn>
                 <v-btn
                   size="small"
                   variant="text"
                   color="error"
                   :loading="saving"
                   @click="confirmDelete(group)"
-                >
-                  删除
-                </v-btn>
+                >{{ $t('删除') }}</v-btn>
               </template>
               <template v-else>
                 <v-btn
                   icon="mdi-arrow-up"
                   size="small"
                   variant="text"
-                  aria-label="上移分组"
+                  :aria-label="$t('上移分组')"
                   :disabled="index === 0 || saving"
                   @click="move(index, -1)"
                 />
@@ -107,7 +101,7 @@
                   icon="mdi-arrow-down"
                   size="small"
                   variant="text"
-                  aria-label="下移分组"
+                  :aria-label="$t('下移分组')"
                   :disabled="index === groups.length - 1 || saving"
                   @click="move(index, 1)"
                 />
@@ -115,7 +109,7 @@
                   icon="mdi-pencil-outline"
                   size="small"
                   variant="text"
-                  aria-label="重命名分组"
+                  :aria-label="$t('重命名分组')"
                   :disabled="saving"
                   @click="startRename(group)"
                 />
@@ -124,7 +118,7 @@
                   size="small"
                   variant="text"
                   color="error"
-                  aria-label="删除分组"
+                  :aria-label="$t('删除分组')"
                   :disabled="saving"
                   @click="deleteTarget = group"
                 />
@@ -132,13 +126,11 @@
             </template>
           </v-list-item>
         </v-list>
-        <div v-else-if="!loading" class="text-body-2 text-medium-emphasis">
-          还没有分组。新建分组后，可在任务编辑窗口的「分组」中把任务放入分组。
-        </div>
+        <div v-else-if="!loading" class="text-body-2 text-medium-emphasis">{{ $t('还没有分组。新建分组后，可在任务编辑窗口的「分组」中把任务放入分组。') }}</div>
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" @click="open = false">关闭</v-btn>
+        <v-btn variant="text" @click="open = false">{{ $t('关闭') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>

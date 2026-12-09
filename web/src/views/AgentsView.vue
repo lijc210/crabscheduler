@@ -1,35 +1,31 @@
 <template>
   <div class="page-header">
     <div class="d-flex align-center flex-wrap ga-2">
-      <h1 class="page-title">执行节点</h1>
+      <h1 class="page-title">{{ $t('执行节点') }}</h1>
       <v-btn variant="text" size="small" :append-icon="showPolicy ? 'mdi-chevron-up' : 'mdi-chevron-down'"
-        :aria-expanded="showPolicy" aria-controls="agent-policy" @click="showPolicy = !showPolicy">
-        同步与心跳说明
-      </v-btn>
+        :aria-expanded="showPolicy" aria-controls="agent-policy" @click="showPolicy = !showPolicy">{{ $t('同步与心跳说明') }}</v-btn>
     </div>
     <div class="d-flex align-center flex-wrap ga-2">
       <RefreshIntervalSelect v-model="refreshSecs" />
       <v-btn variant="outlined" prepend-icon="mdi-refresh" :loading="loading" :disabled="retiring || updating"
-        @click="reload">
-        刷新
-      </v-btn>
+        @click="reload">{{ $t('刷新') }}</v-btn>
       <v-btn variant="outlined" :prepend-icon="listView ? 'mdi-view-grid-outline' : 'mdi-view-list-outline'"
         @click="listView = !listView">
-        {{ listView ? '卡片视图' : '列表视图' }}
+        {{ listView ? $t('卡片视图') : $t('列表视图') }}
       </v-btn>
     </div>
     <div v-show="showPolicy" id="agent-policy" class="w-100">
-      <div class="page-subtitle">脚本发布后，节点下次联系服务端时自动拉取。「本地脚本版本」旁的状态表示节点是否已同步当前发布版本。</div>
-      <div class="page-subtitle">预计下次上报按最近心跳和上报间隔估算。到点后页面会短时间加快刷新，等待节点确认版本就绪。</div>
-      <div class="page-subtitle">停止接收新任务不影响节点心跳，已领取的任务仍会执行并回传结果。</div>
-      <div class="page-subtitle">节点退役时，先在部署端停止 Agent，等节点显示离线后再到「更多操作」清理记录。</div>
-      <div class="page-subtitle">「查看日志」显示节点自身运行日志，仅在打开面板期间推送（约 1 秒一次），关闭后自动停止；仅保留最近 500 行，服务端重启后清空。</div>
+      <div class="page-subtitle">{{ $t('脚本发布后，节点下次联系服务端时自动拉取。「本地脚本版本」旁的状态表示节点是否已同步当前发布版本。') }}</div>
+      <div class="page-subtitle">{{ $t('预计下次上报按最近心跳和上报间隔估算。到点后页面会短时间加快刷新，等待节点确认版本就绪。') }}</div>
+      <div class="page-subtitle">{{ $t('停止接收新任务不影响节点心跳，已领取的任务仍会执行并回传结果。') }}</div>
+      <div class="page-subtitle">{{ $t('节点退役时，先在部署端停止 Agent，等节点显示离线后再到「更多操作」清理记录。') }}</div>
+      <div class="page-subtitle">{{ $t('「查看日志」显示节点自身运行日志，仅在打开面板期间推送（约 1 秒一次），关闭后自动停止；仅保留最近 500 行，服务端重启后清空。') }}</div>
       <template v-if="heartbeatPolicy">
         <div class="page-subtitle">
-          Agent 上报间隔：{{ heartbeatPolicy.pollIntervalSecs }} 秒（服务端统一配置）
+          {{ $t('Agent 上报间隔：') }} {{ heartbeatPolicy.pollIntervalSecs }} {{ $t('秒（服务端统一配置）') }}
         </div>
         <div class="page-subtitle">
-          离线检测：每 {{ heartbeatPolicy.checkIntervalSecs }} 秒检查一次，超过 {{ heartbeatPolicy.offlineAfterSecs }} 秒未联系即判为离线（所有节点）
+          {{ $t('离线检测：每') }} {{ heartbeatPolicy.checkIntervalSecs }} {{ $t('秒检查一次，超过') }} {{ heartbeatPolicy.offlineAfterSecs }} {{ $t('秒未联系即判为离线（所有节点）') }}
         </div>
       </template>
     </div>
@@ -49,48 +45,48 @@
   <v-card v-if="agents.length > 0 || filtersActive" class="surface-card mb-5">
     <v-card-text>
       <div class="d-flex flex-wrap align-center ga-3">
-        <v-text-field v-model="keyword" label="搜索节点" placeholder="名称、主机名或标签" prepend-inner-icon="mdi-magnify"
+        <v-text-field v-model="keyword" :label="$t('搜索节点')" :placeholder="$t('名称、主机名或标签')" prepend-inner-icon="mdi-magnify"
           density="compact" variant="outlined" clearable hide-details class="node-filter node-search" />
-        <v-autocomplete v-model="filterLabel" :items="labelOptions" label="标签" placeholder="全部标签" return-object
+        <v-autocomplete v-model="filterLabel" :items="labelOptions" :label="$t('标签')" :placeholder="$t('全部标签')" return-object
           density="compact" variant="outlined" clearable hide-details class="node-filter" />
-        <v-select v-model="filterStatus" :items="statusOptions" label="在线状态"
+        <v-select v-model="filterStatus" :items="statusOptions" :label="$t('在线状态')"
           density="compact" variant="outlined" hide-details class="node-filter" />
-        <v-select v-model="filterAccepts" :items="acceptsOptions" label="接收任务"
+        <v-select v-model="filterAccepts" :items="acceptsOptions" :label="$t('接收任务')"
           density="compact" variant="outlined" hide-details class="node-filter" />
-        <v-select v-model="filterRunning" :items="runningOptions" label="执行情况"
+        <v-select v-model="filterRunning" :items="runningOptions" :label="$t('执行情况')"
           density="compact" variant="outlined" hide-details class="node-filter" />
-        <v-select v-model="filterRelease" :items="releaseOptions" label="脚本同步"
+        <v-select v-model="filterRelease" :items="releaseOptions" :label="$t('脚本同步')"
           density="compact" variant="outlined" hide-details class="node-filter" />
       </div>
       <div class="d-flex align-center flex-wrap ga-2 mt-3">
         <span class="text-body-2 text-medium-emphasis" role="status">显示 {{ filteredAgents.length }} / {{ agents.length }} 个节点</span>
-        <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">清除筛选</v-btn>
+        <v-btn v-if="filtersActive" variant="text" size="small" @click="resetFilters">{{ $t('清除筛选') }}</v-btn>
       </div>
     </v-card-text>
   </v-card>
 
   <ResponsiveTable v-if="filteredAgents.length > 0 && listView" density="compact" class="surface-card agent-table"
-    label="执行节点列表">
+    :label="$t('执行节点列表')">
     <thead>
       <tr>
-        <th scope="col">节点</th>
-        <th scope="col">状态</th>
-        <th scope="col">已安装版本</th>
-        <th scope="col">版本发布时间</th>
-        <th scope="col">最近心跳</th>
-        <th scope="col">存活时间</th>
-        <th scope="col">并发容量</th>
-        <th scope="col">执行中</th>
-        <th scope="col">Agent 版本</th>
-        <th scope="col">标签</th>
-        <th scope="col">日志</th>
-        <th v-if="isAdmin" scope="col">操作</th>
+        <th scope="col">{{ $t('节点') }}</th>
+        <th scope="col">{{ $t('状态') }}</th>
+        <th scope="col">{{ $t('已安装版本') }}</th>
+        <th scope="col">{{ $t('版本发布时间') }}</th>
+        <th scope="col">{{ $t('最近心跳') }}</th>
+        <th scope="col">{{ $t('存活时间') }}</th>
+        <th scope="col">{{ $t('并发容量') }}</th>
+        <th scope="col">{{ $t('执行中') }}</th>
+        <th scope="col">{{ $t('Agent 版本') }}</th>
+        <th scope="col">{{ $t('标签') }}</th>
+        <th scope="col">{{ $t('日志') }}</th>
+        <th v-if="isAdmin" scope="col">{{ $t('操作') }}</th>
       </tr>
     </thead>
     <tbody role="rowgroup">
       <tr v-for="agent in filteredAgents" :key="agent.id" role="row">
         <td role="cell">{{ agent.name }}</td>
-        <td role="cell" data-label="状态">
+        <td role="cell" :data-label="$t('状态')">
           <div class="d-flex align-center flex-wrap ga-1">
             <v-chip :color="agent.status === 'online' ? 'success' : 'error'"
               :prepend-icon="agent.status === 'online' ? 'mdi-check-circle-outline' : 'mdi-close-circle-outline'"
@@ -105,7 +101,7 @@
             </v-chip>
           </div>
         </td>
-        <td role="cell" data-label="已安装版本">
+        <td role="cell" :data-label="$t('已安装版本')">
           <div class="d-flex align-center flex-wrap ga-2">
             <code v-if="agent.localScriptRelease" :title="agent.localScriptRelease.versionId">{{ agent.localScriptRelease.versionId.slice(0, 12) }}</code>
             <span v-else class="text-medium-emphasis">—</span>
@@ -121,46 +117,44 @@
             :class="releaseReport(agent)?.stale ? 'text-warning' : 'text-medium-emphasis'"
             :title="releaseReport(agent)?.hint">
             <v-icon v-if="releaseReport(agent)?.stale" icon="mdi-alert-outline" size="x-small" class="mr-1" />
-            {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">（状态可能已过期）</template>
+            {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">{{ $t('（状态可能已过期）') }}</template>
           </div>
           <div v-if="agent.scriptRelease?.status === 'unsupported'" class="text-caption text-warning release-summary"
-            :title="unsupportedReleaseHint(agent)">
-            未启用版本同步：Agent 未上报版本状态（常见原因：明文 HTTP 主机未授信或 Agent 版本过旧）
-          </div>
+            :title="unsupportedReleaseHint(agent)">{{ $t('未启用版本同步：Agent 未上报版本状态（常见原因：明文 HTTP 主机未授信或 Agent 版本过旧）') }}</div>
           <div v-if="agent.localScriptRelease" class="text-caption release-summary">
             {{ agent.localScriptRelease.summary || '—' }}
           </div>
         </td>
-        <td role="cell" data-label="版本发布时间">
+        <td role="cell" :data-label="$t('版本发布时间')">
           {{ agent.localScriptRelease ? formatDateTime(agent.localScriptRelease.publishedAt) : '—' }}
         </td>
-        <td role="cell" data-label="最近心跳" :title="formatDateTime(agent.lastHeartbeatAt)">{{ formatRelative(agent.lastHeartbeatAt) }}</td>
-        <td role="cell" data-label="存活时间" :title="agent.status === 'online' ? `上线于 ${formatDateTime(agent.onlineSince)}` : '节点离线'">
+        <td role="cell" :data-label="$t('最近心跳')" :title="formatDateTime(agent.lastHeartbeatAt)">{{ formatRelative(agent.lastHeartbeatAt) }}</td>
+        <td role="cell" :data-label="$t('存活时间')" :title="agent.status === 'online' ? `上线于 ${formatDateTime(agent.onlineSince)}` : '节点离线'">
           {{ agentUptime(agent) }}
         </td>
-        <td role="cell" data-label="并发容量">{{ agent.capacityOverride ?? agent.capacity }}</td>
-        <td role="cell" data-label="执行中">
+        <td role="cell" :data-label="$t('并发容量')">{{ agent.capacityOverride ?? agent.capacity }}</td>
+        <td role="cell" :data-label="$t('执行中')">
           <router-link :to="{ name: 'runs', query: { agentId: agent.id, status: 'running' } }"
             :aria-label="`查看 ${agent.name} 的 ${agent.runningCount} 条运行中记录`">{{ agent.runningCount }}</router-link>
         </td>
-        <td role="cell" data-label="Agent 版本">
+        <td role="cell" :data-label="$t('Agent 版本')">
           <span class="mono">{{ agent.version }}</span>
           <v-chip v-if="agent.protocolOutdated" color="warning" size="x-small" variant="tonal" label class="ml-2"
-            title="该节点的 Agent 协议版本低于服务端要求，请升级 Agent 二进制">版本过旧</v-chip>
+            :title="$t('该节点的 Agent 协议版本低于服务端要求，请升级 Agent 二进制')">{{ $t('版本过旧') }}</v-chip>
         </td>
-        <td role="cell" data-label="标签">
+        <td role="cell" :data-label="$t('标签')">
           <div v-if="displayAgentLabels(agent).length" class="d-flex flex-wrap justify-end ga-1">
             <v-chip v-for="label in displayAgentLabels(agent)" :key="label" size="x-small" variant="tonal">
               {{ label }}
             </v-chip>
           </div>
-          <span v-else class="text-medium-emphasis">无</span>
+          <span v-else class="text-medium-emphasis">{{ $t('无') }}</span>
         </td>
-        <td role="cell" data-label="日志">
+        <td role="cell" :data-label="$t('日志')">
           <v-btn icon="mdi-console-line" variant="text" size="x-small"
-            :aria-label="`查看 ${agent.name} 的实时日志`" title="查看实时日志" @click="openLogs(agent)" />
+            :aria-label="`查看 ${agent.name} 的实时日志`" :title="$t('查看实时日志')" @click="openLogs(agent)" />
         </td>
-        <td v-if="isAdmin" role="cell" data-label="操作">
+        <td v-if="isAdmin" role="cell" :data-label="$t('操作')">
           <AgentActionsMenu :agent="agent" @capacity="openCapacity(agent)" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
         </td>
       </tr>
@@ -196,14 +190,14 @@
               </div>
             </div>
             <v-btn icon="mdi-console-line" variant="text" size="small"
-              :aria-label="`查看 ${agent.name} 的实时日志`" title="查看实时日志" @click="openLogs(agent)" />
+              :aria-label="`查看 ${agent.name} 的实时日志`" :title="$t('查看实时日志')" @click="openLogs(agent)" />
             <AgentActionsMenu v-if="isAdmin" :agent="agent" @capacity="openCapacity(agent)" @toggle="toggleTarget = agent" @retire="openRetire(agent)" />
           </div>
 
           <v-divider class="my-4" />
 
           <div class="agent-row">
-            <span class="agent-label" title="节点最近一次报告已安装并校验的脚本版本">已安装版本</span>
+            <span class="agent-label" :title="$t('节点最近一次报告已安装并校验的脚本版本')">{{ $t('已安装版本') }}</span>
             <div>
               <div class="d-flex flex-wrap ga-2 align-center justify-end">
                 <code v-if="agent.localScriptRelease" :title="agent.localScriptRelease.versionId">{{ agent.localScriptRelease.versionId.slice(0, 12) }}</code>
@@ -219,61 +213,59 @@
               <div v-if="releaseReport(agent)" class="text-caption text-end"
                 :class="releaseReport(agent)?.stale ? 'text-warning' : 'text-medium-emphasis'"
                 :title="releaseReport(agent)?.hint">
-                {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">（状态可能已过期）</template>
+                {{ releaseReport(agent)?.text }}<template v-if="releaseReport(agent)?.stale">{{ $t('（状态可能已过期）') }}</template>
               </div>
               <div v-if="agent.scriptRelease?.status === 'unsupported'" class="text-caption text-warning text-end release-summary"
-                :title="unsupportedReleaseHint(agent)">
-                未启用版本同步：Agent 未上报版本状态（常见原因：明文 HTTP 主机未授信或 Agent 版本过旧）
-              </div>
+                :title="unsupportedReleaseHint(agent)">{{ $t('未启用版本同步：Agent 未上报版本状态（常见原因：明文 HTTP 主机未授信或 Agent 版本过旧）') }}</div>
             </div>
           </div>
           <template v-if="agent.localScriptRelease">
             <div class="agent-row">
-              <span class="agent-label">版本发布时间</span>
+              <span class="agent-label">{{ $t('版本发布时间') }}</span>
               <span>{{ formatDateTime(agent.localScriptRelease.publishedAt) }}</span>
             </div>
             <div class="agent-row align-start">
-              <span class="agent-label">版本描述</span>
+              <span class="agent-label">{{ $t('版本描述') }}</span>
               <span class="text-end release-summary">{{ agent.localScriptRelease.summary || '—' }}</span>
             </div>
           </template>
           <div class="agent-row">
-            <span class="agent-label">并发容量</span>
+            <span class="agent-label">{{ $t('并发容量') }}</span>
             <span>{{ agent.capacityOverride ?? agent.capacity }}</span>
           </div>
           <div class="agent-row">
-            <span class="agent-label">执行中</span>
+            <span class="agent-label">{{ $t('执行中') }}</span>
             <router-link :to="{ name: 'runs', query: { agentId: agent.id, status: 'running' } }"
               :aria-label="`查看 ${agent.name} 的 ${agent.runningCount} 条运行中记录`">{{ agent.runningCount }}</router-link>
           </div>
           <div class="agent-row">
-            <span class="agent-label">Agent 版本</span>
+            <span class="agent-label">{{ $t('Agent 版本') }}</span>
             <span>
               <span class="mono">{{ agent.version }}</span>
               <v-chip v-if="agent.protocolOutdated" color="warning" size="x-small" variant="tonal" label class="ml-2"
-                title="该节点的 Agent 协议版本低于服务端要求，请升级 Agent 二进制">版本过旧</v-chip>
+                :title="$t('该节点的 Agent 协议版本低于服务端要求，请升级 Agent 二进制')">{{ $t('版本过旧') }}</v-chip>
             </span>
           </div>
           <div class="agent-row">
-            <span class="agent-label">最近心跳</span>
+            <span class="agent-label">{{ $t('最近心跳') }}</span>
             <span :title="formatDateTime(agent.lastHeartbeatAt)">
               {{ formatRelative(agent.lastHeartbeatAt) }}
             </span>
           </div>
           <div class="agent-row">
-            <span class="agent-label">存活时间</span>
+            <span class="agent-label">{{ $t('存活时间') }}</span>
             <span :title="agent.status === 'online' ? `上线于 ${formatDateTime(agent.onlineSince)}` : '节点离线'">
               {{ agentUptime(agent) }}
             </span>
           </div>
           <div class="agent-row align-start">
-            <span class="agent-label">标签</span>
+            <span class="agent-label">{{ $t('标签') }}</span>
             <div v-if="displayAgentLabels(agent).length" class="d-flex flex-wrap justify-end ga-1">
               <v-chip v-for="label in displayAgentLabels(agent)" :key="label" size="x-small" variant="tonal">
                 {{ label }}
               </v-chip>
             </div>
-            <span v-else class="text-medium-emphasis">无</span>
+            <span v-else class="text-medium-emphasis">{{ $t('无') }}</span>
           </div>
         </v-card-text>
       </v-card>
@@ -282,39 +274,37 @@
 
   <v-card v-else-if="agents.length > 0" class="surface-card">
     <div class="empty-hint">
-      <div class="text-subtitle-1 font-weight-medium">没有符合筛选条件的节点</div>
+      <div class="text-subtitle-1 font-weight-medium">{{ $t('没有符合筛选条件的节点') }}</div>
     </div>
   </v-card>
 
   <v-card v-else-if="!loading && !error" class="surface-card">
     <div class="empty-hint">
       <v-icon icon="mdi-server-plus" size="44" class="mb-3" />
-      <div class="text-subtitle-1 font-weight-medium mb-2">还没有执行节点</div>
-      <p class="mb-4">在任意机器上启动 Agent 并指向控制中心：</p>
+      <div class="text-subtitle-1 font-weight-medium mb-2">{{ $t('还没有执行节点') }}</div>
+      <p class="mb-4">{{ $t('在任意机器上启动 Agent 并指向控制中心：') }}</p>
       <pre class="code-block text-left mono">cargo run -p cs-agent -- \
   --server-url http://127.0.0.1:8080 \
   --token dev-agent-token-change-me \
   --labels '["env=dev"]'</pre>
-      <p class="mt-4 text-caption">
-        Agent 会自动注册并持续轮询队列；节点标签用于匹配任务的标签要求。
-      </p>
+      <p class="mt-4 text-caption">{{ $t('Agent 会自动注册并持续轮询队列；节点标签用于匹配任务的标签要求。') }}</p>
     </div>
   </v-card>
 
   <v-dialog v-model="capacityOpen" max-width="480" :persistent="updating" aria-labelledby="agent-capacity-title">
     <v-card v-if="capacityTarget">
-      <v-card-title id="agent-capacity-title">修改并发容量</v-card-title>
+      <v-card-title id="agent-capacity-title">{{ $t('修改并发容量') }}</v-card-title>
       <v-form @submit.prevent="saveCapacity">
         <v-card-text class="break-anywhere">
-          <p class="mb-3"><strong>{{ capacityTarget.name }}</strong> 的并发容量由其所有工作空间共享。调低容量不会中断已运行的任务。</p>
-          <v-text-field v-model="capacityDraft" label="并发容量" type="number" min="1" :max="maxCapacity" step="1"
+          <p class="mb-3"><strong>{{ capacityTarget.name }}</strong>{{ $t('的并发容量由其所有工作空间共享。调低容量不会中断已运行的任务。') }}</p>
+          <v-text-field v-model="capacityDraft" :label="$t('并发容量')" type="number" min="1" :max="maxCapacity" step="1"
             :placeholder="String(capacityTarget.capacity)" clearable persistent-hint
             :hint="`留空则使用 Agent 启动配置（${capacityTarget.capacity}）`" :disabled="updating" />
         </v-card-text>
         <v-card-actions>
           <v-spacer />
-          <v-btn variant="text" :disabled="updating" @click="capacityTarget = null">取消</v-btn>
-          <v-btn type="submit" color="primary" variant="flat" :loading="updating" :disabled="loading || !capacityValid">保存</v-btn>
+          <v-btn variant="text" :disabled="updating" @click="capacityTarget = null">{{ $t('取消') }}</v-btn>
+          <v-btn type="submit" color="primary" variant="flat" :loading="updating" :disabled="loading || !capacityValid">{{ $t('保存') }}</v-btn>
         </v-card-actions>
       </v-form>
     </v-card>
@@ -324,32 +314,30 @@
     <v-card v-if="toggleTarget">
       <v-card-title class="pt-5 px-6">{{ agentAction(toggleTarget) }}</v-card-title>
       <v-card-text class="px-6 break-anywhere">
-        <p>确认对 <strong>{{ toggleTarget.name }}</strong> {{ agentAction(toggleTarget) }}？</p>
-        <p v-if="toggleTarget.acceptsTasks" class="mt-2">
-          已领取的任务会继续执行并回传结果，节点心跳不受影响。仅绑定此节点的待执行任务会继续排队。
-        </p>
-        <p v-else class="mt-2">节点在线后即可继续领取新任务。</p>
+        <p>{{ $t('确认对') }}<strong>{{ toggleTarget.name }}</strong> {{ agentAction(toggleTarget) }}？</p>
+        <p v-if="toggleTarget.acceptsTasks" class="mt-2">{{ $t('已领取的任务会继续执行并回传结果，节点心跳不受影响。仅绑定此节点的待执行任务会继续排队。') }}</p>
+        <p v-else class="mt-2">{{ $t('节点在线后即可继续领取新任务。') }}</p>
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="updating" @click="toggleTarget = null">取消</v-btn>
+        <v-btn variant="text" :disabled="updating" @click="toggleTarget = null">{{ $t('取消') }}</v-btn>
         <v-btn :color="toggleTarget.acceptsTasks ? 'warning' : 'primary'" :loading="updating"
-          :disabled="loading" @click="confirmToggle">确认</v-btn>
+          :disabled="loading" @click="confirmToggle">{{ $t('确认') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 
   <v-dialog v-model="retireOpen" max-width="440" :persistent="retiring">
     <v-card>
-      <v-card-title class="pt-5 px-6">清理退役节点</v-card-title>
+      <v-card-title class="pt-5 px-6">{{ $t('清理退役节点') }}</v-card-title>
       <v-card-text class="px-6 break-anywhere">
-        <p>确认 <strong>{{ retireTarget?.name }}</strong> 已在部署端停止且不会重新上线？</p>
-        <p class="mt-2">此操作只清理当前工作空间的注册记录，保留历史执行和日志，不会停止 Agent。</p>
+        <p>{{ $t('确认') }}<strong>{{ retireTarget?.name }}</strong>{{ $t('已在部署端停止且不会重新上线？') }}</p>
+        <p class="mt-2">{{ $t('此操作只清理当前工作空间的注册记录，保留历史执行和日志，不会停止 Agent。') }}</p>
       </v-card-text>
       <v-card-actions class="px-6 pb-5">
         <v-spacer />
-        <v-btn variant="text" :disabled="retiring" @click="retireTarget = null">取消</v-btn>
-        <v-btn color="error" :loading="retiring" :disabled="loading" @click="confirmRetire">清理记录</v-btn>
+        <v-btn variant="text" :disabled="retiring" @click="retireTarget = null">{{ $t('取消') }}</v-btn>
+        <v-btn color="error" :loading="retiring" :disabled="loading" @click="confirmRetire">{{ $t('清理记录') }}</v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
@@ -379,7 +367,9 @@ import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import { usePagePreference } from '@/composables/usePagePreference'
 import type { Agent, AgentHeartbeatPolicy, AgentOverview, AgentReleaseStatus, AgentStatus } from '@/types'
 import { formatDateTime, formatRelative } from '@/utils/format'
+import { useI18n } from 'vue-i18n'
 
+const { t } = useI18n()
 const agents = ref<AgentOverview[]>([])
 const keyword = ref<string | null>('')
 const filterLabel = ref<{ title: string; value: string } | null>(null)
@@ -387,21 +377,21 @@ const filterStatus = ref<AgentStatus | ''>('')
 const filterAccepts = ref<'accepting' | 'paused' | ''>('')
 const filterRunning = ref<'running' | 'idle' | ''>('')
 const filterRelease = ref<AgentReleaseStatus | 'unpublished' | ''>('')
-const statusOptions = [
-  { title: '全部', value: '' },
-  { title: '在线', value: 'online' },
-  { title: '离线', value: 'offline' },
-]
-const acceptsOptions = [
-  { title: '全部', value: '' },
-  { title: '接收任务', value: 'accepting' },
-  { title: '停止接收', value: 'paused' },
-]
-const runningOptions = [
-  { title: '全部', value: '' },
-  { title: '有任务执行中', value: 'running' },
-  { title: '无任务执行中', value: 'idle' },
-]
+const statusOptions = computed(() => [
+  { title: t('全部'), value: '' },
+  { title: t('在线'), value: 'online' },
+  { title: t('离线'), value: 'offline' },
+])
+const acceptsOptions = computed(() => [
+  { title: t('全部'), value: '' },
+  { title: t('接收任务'), value: 'accepting' },
+  { title: t('停止接收'), value: 'paused' },
+])
+const runningOptions = computed(() => [
+  { title: t('全部'), value: '' },
+  { title: t('有任务执行中'), value: 'running' },
+  { title: t('无任务执行中'), value: 'idle' },
+])
 
 function agentLabels(agent: Agent) {
   const labels = Object.entries(agent.labels).map(([key, value]) => {
@@ -419,7 +409,7 @@ function displayAgentLabels(agent: Agent) {
 }
 
 function agentUptime(agent: Agent): string {
-  if (agent.status !== 'online') return '离线'
+  if (agent.status !== 'online') return t('离线')
   const startedAt = new Date(agent.onlineSince).getTime()
   if (Number.isNaN(startedAt)) return '—'
 
@@ -440,7 +430,7 @@ const labelOptions = computed(() => {
     for (const label of agentLabels(agent)) options.set(label.value, label)
   }
   return [
-    { title: '无标签', value: 'none' },
+    { title: t('无标签'), value: 'none' },
     ...Array.from(options.values()).sort((left, right) => left.title.localeCompare(right.title, 'zh-CN')),
   ]
 })
@@ -530,7 +520,7 @@ watch([agents, heartbeatPolicy], () => {
 
 const nextReports = computed(() => new Map(Array.from(pendingReports.value, ([id, report]) => {
   const seconds = Math.ceil((report.checkAfter - now.value) / 1000)
-  return [id, seconds > 0 ? `预计 ${seconds} 秒后上报` : '等待节点确认版本']
+  return [id, seconds > 0 ? `预计 ${seconds} 秒后上报` : t('等待节点确认版本')]
 })))
 
 interface ReleaseReport {
@@ -566,8 +556,8 @@ const releaseReports = computed(() => {
       text: `版本状态上报于 ${formatRelative(reportedAt)}`,
       stale,
       hint: stale
-        ? '节点已长时间未上报版本状态，Agent 可能已停止工作或版本过旧'
-        : '节点最近一次上报脚本版本状态的时间',
+        ? t('节点已长时间未上报版本状态，Agent 可能已停止工作或版本过旧')
+        : t('节点最近一次上报脚本版本状态的时间'),
     })
   }
   return reports
@@ -578,27 +568,27 @@ function releaseReport(agent: AgentOverview) {
 }
 
 const releaseStates: Record<AgentReleaseStatus, { label: string; color: string; hint: string }> = {
-  ready: { label: '已就绪', color: 'success', hint: '节点已安装并校验当前发布版本' },
-  not_ready: { label: '待拉取', color: 'grey', hint: '节点尚未确认当前发布版本就绪' },
-  failed: { label: '拉取失败', color: 'error', hint: '节点最近一次安装或校验当前发布版本失败，将自动重试' },
+  ready: { label: t('已就绪'), color: 'success', hint: t('节点已安装并校验当前发布版本') },
+  not_ready: { label: t('待拉取'), color: 'grey', hint: t('节点尚未确认当前发布版本就绪') },
+  failed: { label: t('拉取失败'), color: 'error', hint: t('节点最近一次安装或校验当前发布版本失败，将自动重试') },
   unsupported: {
-    label: '未启用版本同步',
+    label: t('未启用版本同步'),
     color: 'warning',
-    hint: '节点未上报脚本版本状态，无法拉取已发布版本。请查看 Agent 启动日志',
+    hint: t('节点未上报脚本版本状态，无法拉取已发布版本。请查看 Agent 启动日志'),
   },
 }
 
 function unsupportedReleaseHint(agent: AgentOverview) {
   if (agent.protocolOutdated) {
-    return 'Agent 协议版本过旧，未上报脚本版本状态；请升级 Agent 二进制后重启节点'
+    return t('Agent 协议版本过旧，未上报脚本版本状态；请升级 Agent 二进制后重启节点')
   }
-  return 'Agent 启动时禁用了脚本版本同步，常见原因是 server_url 使用明文 HTTP 且主机未列入 allow_plaintext_release_hosts；请检查 Agent 启动日志中的 script release sync is disabled 警告，必要时改为 HTTPS 或显式授信该主机并重启 Agent'
+  return t('Agent 启动时禁用了脚本版本同步，常见原因是 server_url 使用明文 HTTP 且主机未列入 allow_plaintext_release_hosts；请检查 Agent 启动日志中的 script release sync is disabled 警告，必要时改为 HTTPS 或显式授信该主机并重启 Agent')
 }
-const releaseOptions = [
-  { title: '全部', value: '' },
+const releaseOptions = computed(() => [
+  { title: t('全部'), value: '' },
   ...Object.entries(releaseStates).map(([value, state]) => ({ title: state.label, value })),
-  { title: '无发布版本', value: 'unpublished' },
-]
+  { title: t('无发布版本'), value: 'unpublished' },
+])
 
 function releaseState(status: AgentReleaseStatus) {
   return releaseStates[status] ?? releaseStates.not_ready
@@ -632,7 +622,7 @@ const capacityValid = computed(() => {
 })
 
 function agentAction(agent: Agent) {
-  return agent.acceptsTasks ? '停止接收新任务' : '恢复接收任务'
+  return agent.acceptsTasks ? t('停止接收新任务') : t('恢复接收任务')
 }
 
 function openRetire(agent: Agent) {
@@ -699,7 +689,7 @@ async function confirmRetire() {
     await agentsApi.retire(target.id)
     retireTarget.value = null
     await load()
-    notify('退役节点记录已清理')
+    notify(t('退役节点记录已清理'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
@@ -718,7 +708,7 @@ async function confirmToggle() {
     if (updated) updated.acceptsTasks = acceptsTasks
     toggleTarget.value = null
     await load()
-    notify(acceptsTasks ? '节点已恢复接收任务' : '节点已停止接收新任务')
+    notify(acceptsTasks ? t('节点已恢复接收任务') : t('节点已停止接收新任务'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
@@ -734,7 +724,7 @@ async function saveCapacity() {
     await agentsApi.setCapacity(target.id, capacityValue.value)
     capacityTarget.value = null
     await load()
-    notify('并发容量已保存')
+    notify(t('并发容量已保存'))
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {

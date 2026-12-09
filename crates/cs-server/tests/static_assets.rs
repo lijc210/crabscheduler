@@ -43,7 +43,7 @@ async fn app_with_bundle() -> (tempfile::TempDir, Router) {
     )
     .await
     .unwrap();
-    let app = http::workspace_router(catalog, states, auth, console);
+    let app = http::workspace_router(catalog, states, auth, console).0;
     (dir, app)
 }
 

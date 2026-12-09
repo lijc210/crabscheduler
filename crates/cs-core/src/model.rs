@@ -406,29 +406,89 @@ pub enum NotificationEvent {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobNotification {
+    pub webhooks: Vec<NotificationTarget>,
+}
+
+/// One callback destination and the events that trigger it. A task, workflow
+/// or the new-entry defaults may carry several of these at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationTarget {
     pub webhook_id: Uuid,
     pub events: Vec<NotificationEvent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct WebhookDefaults {
-    pub webhook_id: Option<Uuid>,
-    pub events: Vec<NotificationEvent>,
+impl<'de> Deserialize<'de> for JobNotification {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // 旧格式是单渠道 `{webhookId, events}`（存量备份文件、旧版本写入的
+        // 数据）；读取时归一成列表，序列化永远输出新格式。
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Legacy {
+            #[serde(default)]
+            webhook_id: Option<Uuid>,
+            #[serde(default)]
+            events: Vec<NotificationEvent>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            New { webhooks: Vec<NotificationTarget> },
+            Legacy(Legacy),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::New { webhooks } => Ok(Self { webhooks }),
+            Raw::Legacy(Legacy { webhook_id, events }) => Ok(Self {
+                webhooks: webhook_id
+                    .map(|webhook_id| NotificationTarget { webhook_id, events })
+                    .into_iter()
+                    .collect(),
+            }),
+        }
+    }
 }
 
-impl Default for WebhookDefaults {
-    fn default() -> Self {
-        Self {
-            webhook_id: None,
-            events: vec![
-                NotificationEvent::Started,
-                NotificationEvent::Succeeded,
-                NotificationEvent::Failed,
-            ],
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookDefaults {
+    /// 空列表 = 新建任务/工作流时不预填任何回调通知。
+    pub webhooks: Vec<NotificationTarget>,
+}
+
+impl<'de> Deserialize<'de> for WebhookDefaults {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // 与 JobNotification 相同：兼容旧的 `{webhookId, events}` 单渠道格式。
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Legacy {
+            #[serde(default)]
+            webhook_id: Option<Uuid>,
+            #[serde(default)]
+            events: Vec<NotificationEvent>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            New { webhooks: Vec<NotificationTarget> },
+            Legacy(Legacy),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::New { webhooks } => Ok(Self { webhooks }),
+            Raw::Legacy(Legacy { webhook_id, events }) => Ok(Self {
+                webhooks: webhook_id
+                    .map(|webhook_id| NotificationTarget { webhook_id, events })
+                    .into_iter()
+                    .collect(),
+            }),
         }
     }
 }
@@ -522,6 +582,10 @@ pub struct WebhookDeliverySummary {
     pub event: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Job name via the run this delivery was triggered by; workflow and test
+    /// deliveries have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
     pub outcome: WebhookDeliveryOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<i32>,

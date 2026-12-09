@@ -119,21 +119,21 @@ pub(super) async fn save_defaults(
 }
 
 async fn validate_defaults(state: &AppState, defaults: &WebhookDefaults) -> Result<(), ApiError> {
-    let events: HashSet<_> = defaults.events.iter().collect();
-    if events.len() != defaults.events.len()
-        || (defaults.webhook_id.is_some() && defaults.events.is_empty())
-    {
-        return Err(ApiError::bad_request(
-            "选择默认通知渠道时至少选择一个通知事件，且事件不能重复",
-        ));
-    }
-    if let Some(webhook_id) = defaults.webhook_id {
-        if !webhooks::list(&state.primary_store)
-            .await
-            .map_err(CsError::internal)?
-            .iter()
-            .any(|hook| hook.id == webhook_id)
-        {
+    let hooks = webhooks::list(&state.primary_store)
+        .await
+        .map_err(CsError::internal)?;
+    let mut seen = HashSet::new();
+    for target in &defaults.webhooks {
+        let events: HashSet<_> = target.events.iter().collect();
+        if events.is_empty() || events.len() != target.events.len() {
+            return Err(ApiError::bad_request(
+                "每个默认通知须至少选择一个事件，且事件不能重复选择",
+            ));
+        }
+        if !seen.insert(target.webhook_id) {
+            return Err(ApiError::bad_request("同一个回调不能重复添加"));
+        }
+        if !hooks.iter().any(|hook| hook.id == target.webhook_id) {
             return Err(ApiError::bad_request("默认通知渠道不存在"));
         }
     }
@@ -267,11 +267,12 @@ pub(super) async fn save(
             .map_err(CsError::internal)?;
     let mut defaults: WebhookDefaults =
         serde_json::from_str(&defaults_raw).map_err(CsError::internal)?;
-    if defaults
-        .webhook_id
-        .is_some_and(|webhook_id| !hooks.iter().any(|hook| hook.id == webhook_id))
-    {
-        defaults.webhook_id = None;
+    let retained_ids: HashSet<_> = hooks.iter().map(|hook| hook.id).collect();
+    let defaults_before = defaults.webhooks.len();
+    defaults
+        .webhooks
+        .retain(|target| retained_ids.contains(&target.webhook_id));
+    if defaults.webhooks.len() != defaults_before {
         sqlx::query("UPDATE runtime_settings SET webhook_defaults = ? WHERE id = 1")
             .bind(serde_json::to_string(&defaults).map_err(CsError::internal)?)
             .execute(&mut *tx)
@@ -368,13 +369,12 @@ async fn webhook_usage(
     let mut used = HashSet::new();
     for workspace in workspaces.values() {
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT json_extract(notification, '$.webhookId') FROM jobs
-             WHERE deleted_at IS NULL AND notification IS NOT NULL AND json_extract(notification, '$.webhookId') IS NOT NULL
-             UNION SELECT json_extract(notification, '$.webhookId') FROM workflows
-             WHERE notification IS NOT NULL AND json_extract(notification, '$.webhookId') IS NOT NULL
-             UNION SELECT json_extract(notification, '$.webhookId') FROM workflow_runs
-             WHERE status IN ('queued', 'running') AND notification IS NOT NULL
-               AND json_extract(notification, '$.webhookId') IS NOT NULL
+            "SELECT json_extract(h.value, '$.webhookId') FROM jobs j, json_each(j.notification, '$.webhooks') h
+             WHERE j.deleted_at IS NULL AND j.notification IS NOT NULL
+             UNION SELECT json_extract(h.value, '$.webhookId') FROM workflows w, json_each(w.notification, '$.webhooks') h
+             WHERE w.notification IS NOT NULL
+             UNION SELECT json_extract(h.value, '$.webhookId') FROM workflow_runs r, json_each(r.notification, '$.webhooks') h
+             WHERE r.status IN ('queued', 'running') AND r.notification IS NOT NULL
              UNION SELECT webhook_id FROM webhook_outbox",
         )
         .fetch_all(&workspace.store.pool)
@@ -392,7 +392,7 @@ async fn webhook_usage(
             .map_err(CsError::internal)?;
     let defaults: WebhookDefaults =
         serde_json::from_str(&defaults_raw).map_err(CsError::internal)?;
-    used.extend(defaults.webhook_id);
+    used.extend(defaults.webhooks.iter().map(|target| target.webhook_id));
     Ok(used)
 }
 
@@ -450,19 +450,26 @@ pub(crate) async fn validate_job_notification(
     state: &AppState,
     notification: &JobNotification,
 ) -> Result<(), ApiError> {
-    let events: HashSet<_> = notification.events.iter().collect();
-    if events.is_empty() || events.len() != notification.events.len() {
-        return Err(ApiError::bad_request(
-            "请选择至少一个回调事件，且不要重复选择",
-        ));
+    if notification.webhooks.is_empty() {
+        return Err(ApiError::bad_request("请至少添加一个回调通知"));
     }
-    if !webhooks::list(&state.primary_store)
+    let hooks = webhooks::list(&state.primary_store)
         .await
-        .map_err(CsError::internal)?
-        .iter()
-        .any(|hook| hook.id == notification.webhook_id)
-    {
-        return Err(ApiError::bad_request("所选 Webhook 不存在"));
+        .map_err(CsError::internal)?;
+    let mut seen = HashSet::new();
+    for target in &notification.webhooks {
+        let events: HashSet<_> = target.events.iter().collect();
+        if events.is_empty() || events.len() != target.events.len() {
+            return Err(ApiError::bad_request(
+                "每个回调通知须至少选择一个事件，且事件不能重复选择",
+            ));
+        }
+        if !seen.insert(target.webhook_id) {
+            return Err(ApiError::bad_request("同一个回调不能重复添加"));
+        }
+        if !hooks.iter().any(|hook| hook.id == target.webhook_id) {
+            return Err(ApiError::bad_request("所选 Webhook 不存在"));
+        }
     }
     Ok(())
 }
