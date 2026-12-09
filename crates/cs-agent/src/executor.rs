@@ -58,42 +58,53 @@ pub async fn execute(
     } else {
         None
     };
-    let mut command = if let Some(id) = task
+    // Every run is started by a configured runtime: there is no direct-exec or
+    // implicit-shell path left. The runtime decides the program and its default
+    // arguments; the job contributes one entry point (a released script path or
+    // the legacy command string) and then its own arguments.
+    let Some(id) = task
         .execution
         .as_ref()
         .and_then(|options| options.runtime_id.as_ref())
-    {
-        let Some(runtime) = task.runtime.as_ref().filter(|runtime| runtime.id == *id) else {
+        .filter(|id| !id.is_empty())
+    else {
+        return failure(
+            agent_id,
+            task,
+            started,
+            "task has no execution runtime configured".to_owned(),
+        );
+    };
+    let Some(runtime) = task.runtime.as_ref().filter(|runtime| runtime.id == *id) else {
+        return failure(
+            agent_id,
+            task,
+            started,
+            format!("runtime `{id}` is no longer configured"),
+        );
+    };
+    let mut command = Command::new(&runtime.program);
+    command.args(&runtime.args).envs(&runtime.env);
+    if let Some((root, path)) = released {
+        command.current_dir(root).arg(Path::new(".").join(path));
+    } else {
+        if task.command.trim().is_empty() {
             return failure(
                 agent_id,
                 task,
                 started,
-                format!("runtime `{id}` is no longer configured"),
+                "task has neither a released script nor a command".to_owned(),
             );
-        };
-        let mut command = Command::new(&runtime.program);
-        command.args(&runtime.args).envs(&runtime.env);
-        if let Some((root, path)) = released {
-            command.current_dir(root).arg(Path::new(".").join(path));
-        } else if let Some(dir) = &task.working_dir {
-            command.current_dir(dir);
         }
-        if let Some(execution) = &task.execution {
-            command.args(&execution.args);
-        }
-        command
-    } else if let Some((root, path)) = released {
-        let mut command = Command::new(root.join(path));
-        command.current_dir(root);
-        command
-    } else {
-        let mut command = build_command(&task.command);
         if let Some(working_dir) = &task.working_dir {
             command.current_dir(working_dir);
         }
-        command
-    };
+        // The legacy command field is a shell snippet, so it keeps `-c`
+        // semantics: run it with the runtime program interpreted as a shell.
+        command.arg("-c").arg(&task.command);
+    }
     if let Some(execution) = &task.execution {
+        command.args(&execution.args);
         command.envs(&execution.env);
     }
     // A `docker` wrapper first on `PATH` tags the containers this run starts, so
@@ -132,14 +143,10 @@ pub async fn execute(
                 agent_id,
                 task,
                 started,
-                if let Some(runtime) = &task.runtime {
-                    format!(
-                        "failed to start runtime `{}` ({}): {err}",
-                        runtime.name, runtime.program
-                    )
-                } else {
-                    format!("failed to spawn command: {err}")
-                },
+                format!(
+                    "failed to start runtime `{}` ({}): {err}",
+                    runtime.name, runtime.program
+                ),
             )
         }
     };
@@ -484,22 +491,6 @@ fn shorten(text: &str, limit: usize) -> String {
     out
 }
 
-fn build_command(script: &str) -> Command {
-    #[cfg(windows)]
-    {
-        let mut command = Command::new("cmd");
-        command.arg("/C").arg(script);
-        command
-    }
-
-    #[cfg(not(windows))]
-    {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(script);
-        command
-    }
-}
-
 /// Drain a pipe completely, retaining only the configured head, tail and bytes.
 ///
 /// Draining matters: if we stopped reading a full pipe the child would block
@@ -840,6 +831,9 @@ fn failure(
 
 #[cfg(test)]
 mod tests {
+    use cs_core::api::ExecutionRuntime;
+    use cs_core::model::JobExecution;
+
     use super::*;
 
     /// The leftover failure has to explain itself: the run's log cannot.
@@ -879,8 +873,29 @@ mod tests {
         capture.finish()
     }
 
+    /// A runtime that runs its entry point as a shell script. Every run needs
+    /// one now, so the tests that exercise the run loop use this.
+    fn shell_runtime() -> ExecutionRuntime {
+        ExecutionRuntime {
+            id: "shell".into(),
+            name: "Shell".into(),
+            program: "sh".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        }
+    }
+
+    fn with_shell(task: &mut TaskAssignment) {
+        task.execution = Some(JobExecution {
+            runtime_id: Some("shell".into()),
+            args: Vec::new(),
+            env: Default::default(),
+        });
+        task.runtime = Some(shell_runtime());
+    }
+
     fn resident_task(command: String) -> TaskAssignment {
-        TaskAssignment {
+        let mut task = TaskAssignment {
             run_id: Uuid::new_v4(),
             job_id: Uuid::new_v4(),
             job_name: "resident-test".into(),
@@ -892,7 +907,9 @@ mod tests {
             released_script: None,
             execution: None,
             runtime: None,
-        }
+        };
+        with_shell(&mut task);
+        task
     }
 
     #[cfg(unix)]
@@ -977,7 +994,7 @@ mod tests {
     async fn a_run_that_leaves_background_work_running_fails_and_kills_it() {
         let dir = tempfile::tempdir().expect("temp dir");
         let pid_file = dir.path().join("helper.pid");
-        let task = TaskAssignment {
+        let mut task = TaskAssignment {
             run_id: Uuid::new_v4(),
             job_id: Uuid::new_v4(),
             job_name: "leak-test".into(),
@@ -990,6 +1007,7 @@ mod tests {
             execution: None,
             runtime: None,
         };
+        with_shell(&mut task);
         let result = execute(
             Uuid::new_v4(),
             &task,
@@ -1025,7 +1043,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_run_that_waits_for_its_helpers_still_succeeds() {
-        let task = TaskAssignment {
+        let mut task = TaskAssignment {
             run_id: Uuid::new_v4(),
             job_id: Uuid::new_v4(),
             job_name: "wait-test".into(),
@@ -1038,6 +1056,7 @@ mod tests {
             execution: None,
             runtime: None,
         };
+        with_shell(&mut task);
         let result = execute(
             Uuid::new_v4(),
             &task,
@@ -1279,7 +1298,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn execution_returns_distinct_streams_and_failure_diagnostic() {
-        let task = TaskAssignment {
+        let mut task = TaskAssignment {
             execution: None,
             runtime: None,
             run_id: Uuid::new_v4(),
@@ -1292,6 +1311,7 @@ mod tests {
             labels: Default::default(),
             released_script: None,
         };
+        with_shell(&mut task);
         let result = execute(
             Uuid::new_v4(),
             &task,
@@ -1317,10 +1337,64 @@ mod tests {
         assert!(result.error.is_some());
     }
 
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_task_without_a_runtime_is_refused_instead_of_running_itself() {
+        // The old direct-exec path is gone: without a runtime there is nothing
+        // to start the entry point with, so the run fails with a message the
+        // operator can act on rather than guessing an interpreter.
+        let release = tempfile::tempdir().unwrap();
+        std::fs::write(release.path().join("run.sh"), "exit 0").unwrap();
+        let mut task = TaskAssignment {
+            execution: None,
+            runtime: None,
+            run_id: Uuid::new_v4(),
+            job_id: Uuid::new_v4(),
+            job_name: "no-runtime".into(),
+            command: "exit 0".into(),
+            working_dir: None,
+            timeout_secs: 5,
+            resident: false,
+            labels: Default::default(),
+            released_script: None,
+        };
+        let by_command = execute(
+            Uuid::new_v4(),
+            &task,
+            Some(release.path()),
+            LogCapturePolicy::default(),
+            None,
+        )
+        .await;
+        assert_eq!(by_command.status, RunStatus::Failed);
+        assert!(by_command
+            .error
+            .unwrap()
+            .contains("no execution runtime configured"));
+
+        task.released_script = Some(cs_core::release::ReleasedScript {
+            commit: "test".into(),
+            path: "run.sh".into(),
+        });
+        let by_script = execute(
+            Uuid::new_v4(),
+            &task,
+            Some(release.path()),
+            LogCapturePolicy::default(),
+            None,
+        )
+        .await;
+        assert_eq!(by_script.status, RunStatus::Failed);
+        assert!(by_script
+            .error
+            .unwrap()
+            .contains("no execution runtime configured"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn configured_runtime_receives_literal_arguments_and_job_environment_overrides() {
-        use cs_core::{api::ExecutionRuntime, model::JobExecution, release::ReleasedScript};
+        use cs_core::release::ReleasedScript;
 
         let root = tempfile::tempdir().unwrap();
         std::fs::write(

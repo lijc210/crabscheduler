@@ -218,7 +218,8 @@ async fn development_console_accepts_local_requests_without_a_session() {
         json!({"username":"admin","isAdmin":true,"canWrite":true,"devMode":true})
     );
     send(&app, "GET", "/users", Value::Null, &local, S::OK).await;
-    let job = json!({"name":"local","command":"echo ok","scheduleKind":"manual"});
+    install_shell_runtime(&app, &local).await;
+    let job = json!({"name":"local","command":"echo ok","scheduleKind":"manual","execution":shell_execution()});
     send(
         &app,
         "POST",
@@ -685,6 +686,24 @@ async fn start_app(config: Config) -> Router {
     http::workspace_router(catalog, states, auth, console).0
 }
 
+/// Every job and workflow step must name an execution runtime. Tests that only
+/// care about other behaviour install this one and reference it from payloads.
+fn shell_execution() -> Value {
+    json!({"runtimeId":"shell","args":[],"env":{}})
+}
+
+async fn install_shell_runtime(app: &Router, headers: &[(&str, &str)]) {
+    send(
+        app,
+        "PUT",
+        "/settings/execution-runtimes",
+        json!([{"id":"shell","name":"Shell","program":"sh","args":[],"env":{}}]),
+        headers,
+        StatusCode::OK,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     use StatusCode as S;
@@ -1054,6 +1073,7 @@ async fn workspace_permissions_filter_catalog_and_allow_only_scoped_writes() {
     assert_eq!(options, json!([{"id":hook_id,"name":"Alerts"}]));
     // 旧格式的单渠道通知也能创建，读取时归一为列表。
     let job = json!({"name":"test job","command":"echo ok","scheduleKind":"manual",
+        "execution":{"runtimeId":"python","args":[],"env":{}},
         "notification":{"webhookId":hook_id,"events":["failed"]}});
     let jobs = "/workspaces/ops/jobs";
     send(
@@ -1301,6 +1321,8 @@ async fn resident_retry_policy_roundtrip_and_validation() {
         ("origin", "http://scheduler.test"),
     ];
 
+    install_shell_runtime(&app, &headers).await;
+
     // Resident jobs accept a retry policy: maxAttempts 0 means unlimited.
     let job = json_body(
         send(
@@ -1311,6 +1333,7 @@ async fn resident_retry_policy_roundtrip_and_validation() {
                 "name":"daemon",
                 "command":"sleep 30",
                 "scheduleKind":"manual",
+                "execution":shell_execution(),
                 "resident":true,
                 "retryPolicy":{"maxAttempts":0,"delaySecs":30,"backoff":"exponential"}
             }),
@@ -1400,12 +1423,14 @@ async fn job_clone_copies_config_and_stays_disabled() {
         ("origin", "http://scheduler.test"),
     ];
 
+    install_shell_runtime(&app, &headers).await;
     let source = json!({
         "name":"nightly-backup",
         "description":"copy me",
         "command":"run-backup.sh",
         "scheduleKind":"cron",
         "scheduleExpr":"0 2 * * *",
+        "execution":shell_execution(),
         "labels":{"env":"prod"},
         "timeoutSecs":120,
         "groupName":"Ops",
@@ -1471,6 +1496,83 @@ async fn job_clone_copies_config_and_stays_disabled() {
 }
 
 #[tokio::test]
+async fn jobs_and_steps_must_name_an_execution_runtime() {
+    use StatusCode as S;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_argv([
+        "cs-server".into(),
+        "--scripts-dir".into(),
+        json!({"default": dir.path().join("scripts")}).to_string(),
+        "--agent-token".into(),
+        "test-console-agent-token".into(),
+        "--cookie-secure".into(),
+        "true".into(),
+        "--data-dir".into(),
+        dir.path().join("data").display().to_string(),
+    ]);
+    let app = start_app(config).await;
+    let admin = session(&login(&app, "admin", "test-admin-password", S::OK).await);
+    let headers = [
+        ("cookie", admin.as_str()),
+        ("origin", "http://scheduler.test"),
+    ];
+
+    // There is no direct-execution or implicit-shell path: a job without a
+    // runtime would fail on every node, so saving one is rejected.
+    send(
+        &app,
+        "POST",
+        "/jobs",
+        json!({"name":"no-runtime","command":"echo ok","scheduleKind":"manual"}),
+        &headers,
+        S::BAD_REQUEST,
+    )
+    .await;
+    // A runtime alone is not an entry point either.
+    send(
+        &app,
+        "POST",
+        "/jobs",
+        json!({"name":"no-entry","scheduleKind":"manual","execution":{"runtimeId":"shell"}}),
+        &headers,
+        S::BAD_REQUEST,
+    )
+    .await;
+    install_shell_runtime(&app, &headers).await;
+    let job = json_body(
+        send(
+            &app,
+            "POST",
+            "/jobs",
+            json!({"name":"with-runtime","command":"echo ok","scheduleKind":"manual",
+                "execution":shell_execution()}),
+            &headers,
+            S::CREATED,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(job["execution"]["runtimeId"], "shell");
+
+    // Workflow steps follow the same rule.
+    send(
+        &app,
+        "POST",
+        "/workflows",
+        json!({
+            "name":"no-runtime dag","scheduleKind":"manual","scheduleExpr":"",
+            "enabled":true,
+            "steps":[{"name":"only","command":"echo ok","executionMode":"random_one",
+                "maxConcurrency":1,"timeoutSecs":300,"dependsOn":[]}]
+        }),
+        &headers,
+        S::BAD_REQUEST,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn job_names_are_unique_among_live_jobs() {
     use StatusCode as S;
 
@@ -1492,7 +1594,8 @@ async fn job_names_are_unique_among_live_jobs() {
         ("cookie", admin.as_str()),
         ("origin", "http://scheduler.test"),
     ];
-    let named = |name: &str| json!({"name": name, "command": "echo ok", "scheduleKind": "manual"});
+    install_shell_runtime(&app, &headers).await;
+    let named = |name: &str| json!({"name": name, "command": "echo ok", "scheduleKind": "manual", "execution": shell_execution()});
 
     let first =
         json_body(send(&app, "POST", "/jobs", named("alpha"), &headers, S::CREATED).await).await;
@@ -1620,11 +1723,13 @@ async fn job_groups_create_assign_and_delete() {
     )
     .await;
 
+    install_shell_runtime(&app, &headers).await;
     // Saving a job with a group name reuses the existing group.
     let job = json!({
         "name":"grouped",
         "command":"echo ok",
         "scheduleKind":"manual",
+        "execution":shell_execution(),
         "groupName":"Ops"
     });
     let job = json_body(send(&app, "POST", "/jobs", job, &headers, S::CREATED).await).await;
@@ -1736,6 +1841,7 @@ async fn job_groups_validate_names_and_filter_jobs() {
     assert_eq!(renamed["name"], "Operations");
     assert_eq!(renamed["sortOrder"], 7);
 
+    install_shell_runtime(&app, &headers).await;
     let grouped = json_body(
         send(
             &app,
@@ -1745,6 +1851,7 @@ async fn job_groups_validate_names_and_filter_jobs() {
                 "name":"grouped",
                 "command":"echo ok",
                 "scheduleKind":"manual",
+                "execution":shell_execution(),
                 "groupId": group_id
             }),
             &headers,
@@ -1758,7 +1865,7 @@ async fn job_groups_validate_names_and_filter_jobs() {
         &app,
         "POST",
         "/jobs",
-        json!({"name":"loose","command":"echo ok","scheduleKind":"manual"}),
+        json!({"name":"loose","command":"echo ok","scheduleKind":"manual","execution":shell_execution()}),
         &headers,
         S::CREATED,
     )
@@ -2097,12 +2204,13 @@ async fn finished_runs_can_be_deleted_but_active_runs_cannot() {
     .await).await;
     let agent_id = node["agentId"].as_str().unwrap();
 
+    install_shell_runtime(&app, &console).await;
     let job = json_body(
         send(
             &app,
             "POST",
             "/jobs",
-            json!({"name":"history","command":"echo ok","scheduleKind":"manual"}),
+            json!({"name":"history","command":"echo ok","scheduleKind":"manual","execution":shell_execution()}),
             &console,
             S::CREATED,
         )
@@ -2140,19 +2248,27 @@ async fn finished_runs_can_be_deleted_but_active_runs_cannot() {
         .unwrap()
         .contains("排队中或运行中的记录不能删除"));
 
+    // Runs carrying an execution runtime are only leased to agents that speak
+    // the current protocol, so this node contacts through the batch route.
     let leased = json_body(
         send(
             &app,
             "POST",
-            "/agent/poll",
-            json!({"agentId":agent_id,"capacity":1}),
+            "/agent/contact",
+            json!({
+                "registration":{"name":"runner","hostname":"test","os":"unix","arch":"test","version":"1","capacity":1},
+                "protocolVersion":2,
+                "capacity":1,
+                "supportsExecutionOptions":true,
+                "workspaces":[{"workspaceId":"default"}]
+            }),
             &agent,
             S::OK,
         )
         .await,
     )
     .await;
-    assert_eq!(leased["tasks"][0]["runId"], run_id);
+    assert_eq!(leased["workspaces"][0]["tasks"][0]["runId"], run_id);
     send(
         &app,
         "POST",

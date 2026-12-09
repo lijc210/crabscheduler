@@ -343,7 +343,8 @@ pub struct ScriptListResponse {
     pub release_enabled: bool,
     pub version_source: Option<ScriptVersionSource>,
     pub released_version: Option<GitVersion>,
-    pub released_scripts: Vec<String>,
+    /// Every file in the active release; a job may name any of them, since the
+    /// runtime decides how it is loaded.
     #[serde(default)]
     pub released_files: Vec<String>,
     /// Files removed from `items` by the global script filters.

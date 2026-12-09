@@ -188,6 +188,17 @@ async fn tick(
     for job in jobs {
         alive.insert(job.id);
 
+        // Rows saved before runtimes became mandatory can never run: skip them
+        // instead of queueing runs that the agent has to fail one by one (a
+        // resident row would otherwise restart-fail forever).
+        if crate::http::jobs::configured_runtime_id(job.execution.as_ref()).is_none() {
+            warn!(
+                job = %job.name,
+                "job has no execution runtime and is not scheduled; edit it to pick one"
+            );
+            continue;
+        }
+
         if job.resident {
             states.remove(&job.id);
             if !job.resident_stopped {

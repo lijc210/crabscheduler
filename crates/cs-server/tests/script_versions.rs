@@ -39,6 +39,18 @@ async fn application(store: &Store, root: &Path, data: &Path) -> AppState {
         data.parent().unwrap().join("backups").display().to_string(),
     ]);
     config.scripts_dir = Some(root.canonicalize().unwrap());
+    // Every job names an execution runtime; these tests only care about how the
+    // release is pinned and synced, so one shell runtime is enough.
+    store
+        .save_execution_runtimes(&[cs_core::api::ExecutionRuntime {
+            id: "shell".into(),
+            name: "Shell".into(),
+            program: "sh".into(),
+            args: vec!["-c".into()],
+            env: Default::default(),
+        }])
+        .await
+        .unwrap();
     let runtime_config = cs_server::runtime_settings::RuntimeConfig::load(store.clone())
         .await
         .unwrap();
@@ -359,7 +371,7 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
         "POST",
         "/jobs",
         json!({"name":"release-job", "scriptPath":"run.sh", "agentIds":[agent],
-            "scheduleKind":"manual"}),
+            "scheduleKind":"manual", "execution":{"runtimeId":"shell"}}),
         StatusCode::CREATED,
     )
     .await;
@@ -375,14 +387,25 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
     // The node has not installed the release yet: the run is still dispatched
     // (nothing is withheld) and the node learns which version to pull. The
     // agent fails the run itself right before execution.
+    // Jobs carry an execution runtime now, so only agents that speak the
+    // current protocol are dispatched to.
     let poll = call(
         &app,
         "POST",
-        "/agent/poll",
-        json!({"agentId":agent,"readyReleases":[]}),
+        "/agent/contact",
+        json!({
+            "registration":{"name":"node","hostname":"test","os":"unix","arch":"test",
+                "version":"test","capacity":1},
+            "protocolVersion":2,
+            "agentId":agent,
+            "capacity":1,
+            "supportsExecutionOptions":true,
+            "workspaces":[{"readyReleases":[]}]
+        }),
         StatusCode::OK,
     )
     .await;
+    let poll = &poll["workspaces"][0];
     assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
     let run_id = poll["tasks"][0]["runId"].as_str().unwrap();
     assert_eq!(poll["pendingRelease"], first.commit);
@@ -409,15 +432,23 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
     );
 
     // Once the version is ready a fresh trigger is dispatched as usual.
-    let poll = call(
+    let ready = call(
         &app,
         "POST",
-        "/agent/poll",
-        json!({"agentId":agent,"readyReleases":[first.commit]}),
+        "/agent/contact",
+        json!({
+            "registration":{"name":"node","hostname":"test","os":"unix","arch":"test",
+                "version":"test","capacity":1},
+            "protocolVersion":2,
+            "agentId":agent,
+            "capacity":0,
+            "supportsExecutionOptions":true,
+            "workspaces":[{"readyReleases":[first.commit]}]
+        }),
         StatusCode::OK,
     )
     .await;
-    assert!(poll["pendingRelease"].is_null());
+    assert!(ready["workspaces"][0]["pendingRelease"].is_null());
     call(
         &app,
         "POST",
@@ -429,11 +460,20 @@ async fn a_node_with_a_pending_release_still_receives_the_run() {
     let poll = call(
         &app,
         "POST",
-        "/agent/poll",
-        json!({"agentId":agent,"readyReleases":[first.commit]}),
+        "/agent/contact",
+        json!({
+            "registration":{"name":"node","hostname":"test","os":"unix","arch":"test",
+                "version":"test","capacity":1},
+            "protocolVersion":2,
+            "agentId":agent,
+            "capacity":1,
+            "supportsExecutionOptions":true,
+            "workspaces":[{"readyReleases":[first.commit]}]
+        }),
         StatusCode::OK,
     )
     .await;
+    let poll = &poll["workspaces"][0];
     assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
     assert_eq!(poll["tasks"][0]["jobName"], "release-job");
 }
@@ -509,7 +549,8 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
         &app,
         "POST",
         "/jobs",
-        json!({"name":"plain", "command":"echo ok", "scheduleKind":"manual"}),
+        json!({"name":"plain", "command":"echo ok", "scheduleKind":"manual",
+            "execution":{"runtimeId":"shell"}}),
         StatusCode::CREATED,
     )
     .await;
@@ -530,6 +571,7 @@ async fn a_node_without_release_reports_is_shown_as_unsupported() {
             "protocolVersion":2,
             "agentId":agent,
             "capacity":1,
+            "supportsExecutionOptions":true,
             "workspaces":[{}]
         }),
         StatusCode::OK,
@@ -611,7 +653,8 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
         "POST",
         "/jobs",
         json!({"name":"snapshot", "command":"", "scriptPath":"run.sh",
-        "scheduleKind":"interval", "scheduleExpr":"1h"}),
+        "scheduleKind":"interval", "scheduleExpr":"1h",
+        "execution":{"runtimeId":"shell"}}),
         StatusCode::CREATED,
     )
     .await;
@@ -725,8 +768,29 @@ async fn snapshots_are_reviewed_scoped_and_republished_without_the_worktree() {
     assert_eq!(poll["pendingRelease"], first_id);
     assert_eq!(poll["currentRelease"], second_id);
     // Runs are dispatched regardless of release readiness; the node fails
-    // them itself when the version is missing locally.
-    assert_eq!(poll["tasks"].as_array().map(Vec::len), Some(1));
+    // them itself when the version is missing locally. Legacy polling leases
+    // nothing now, so the dispatch is checked over the batch contact.
+    assert_eq!(poll["tasks"], json!([]));
+    let dispatch = call(
+        &app,
+        "POST",
+        "/agent/contact",
+        json!({
+            "registration":{"name":"pinned","hostname":"test","os":"unix","arch":"test",
+                "version":"test","capacity":1},
+            "protocolVersion":2,
+            "agentId":agent["agentId"],
+            "capacity":1,
+            "supportsExecutionOptions":true,
+            "workspaces":[{"readyReleases":[]}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        dispatch["workspaces"][0]["tasks"].as_array().map(Vec::len),
+        Some(1)
+    );
     publish(&app, first_id, StatusCode::CREATED).await;
     let poll = call(&app, "POST", "/agent/poll", report, StatusCode::OK).await;
     assert_eq!(poll["currentRelease"], first_id);

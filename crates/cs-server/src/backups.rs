@@ -657,7 +657,14 @@ impl BackupService {
                         // are validated by `normalized_execution` below.
                         job.execution =
                             crate::http::jobs::normalized_execution(&state, job.execution.take())
-                                .await?;
+                                .await
+                                .map_err(|error| {
+                                    CsError::validation(format!(
+                                        "任务 {} 缺少可用的执行运行时（{}）；备份来自运行时可选或内置的旧版本，请先在旧版本中为它选择运行时再备份",
+                                        job.name,
+                                        error
+                                    ))
+                                })?;
                         if let Some(notification) = &job.notification {
                             crate::http::webhook_settings::validate_job_notification(
                                 &state,
@@ -881,17 +888,13 @@ impl BackupService {
                                     .contains(&step.timeout_secs)
                                 || step.execution_mode == JobExecutionMode::All
                                 || step.max_concurrency < 1
-                                || (step.script_path.is_none()
-                                    && step.command.trim().is_empty()
-                                    && step
-                                        .execution
-                                        .as_ref()
-                                        .and_then(|options| options.runtime_id.as_ref())
-                                        .is_none())
+                                || (step.script_path.is_none() && step.command.trim().is_empty())
+                                || crate::http::jobs::configured_runtime_id(step.execution.as_ref())
+                                    .is_none()
                             {
                                 return Err(CsError::validation(format!(
-                                    "工作流步骤 {} 配置无效",
-                                    step.name
+                                    "工作流 {} 的步骤 {} 配置无效（缺少脚本/命令或执行运行时）；请先在旧版本中补全再备份",
+                                    workflow.name, step.name
                                 )));
                             }
                         }

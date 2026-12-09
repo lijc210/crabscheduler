@@ -321,6 +321,23 @@ async fn post(app: &Router, path: &str, body: Value, status: StatusCode) -> Valu
     call(app, "POST", path, body, status).await
 }
 
+/// Every job and workflow step names an execution runtime now. Fixtures that
+/// only need one install this shell and reference it from their payloads.
+fn shell_execution() -> Value {
+    json!({"runtimeId":"shell","args":[],"env":{}})
+}
+
+async fn install_shell_runtime(app: &Router) {
+    call(
+        app,
+        "PUT",
+        "/settings/execution-runtimes",
+        json!([{"id":"shell","name":"Shell","program":"sh","args":[],"env":{}}]),
+        StatusCode::OK,
+    )
+    .await;
+}
+
 fn batch(capacity: usize, workspaces: Value) -> Value {
     // A current agent always reports release state (an empty list when it has
     // not installed anything yet). Omitting it means release sync is disabled,
@@ -338,7 +355,7 @@ fn batch(capacity: usize, workspaces: Value) -> Value {
         })
         .collect();
     json!({"registration":{"name":"shared","hostname":"test","os":"unix","arch":"test","version":"test","capacity":1},
-        "protocolVersion":2,"capacity":capacity,"workspaces":workspaces})
+        "protocolVersion":2,"supportsExecutionOptions":true,"capacity":capacity,"workspaces":workspaces})
 }
 
 #[tokio::test]
@@ -352,10 +369,12 @@ async fn agent_long_poll_returns_as_soon_as_a_run_is_queued() {
     let config = config(temp.path(), &json!({"default":root}));
     let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
     let job = post(
         &app,
         "/jobs",
-        json!({"name":"long-poll","command":"echo ok","scheduleKind":"manual"}),
+        json!({"name":"long-poll","command":"echo ok","scheduleKind":"manual",
+            "execution":shell_execution()}),
         S::CREATED,
     )
     .await;
@@ -414,7 +433,7 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
     let job = post(
         &app,
         jobs,
-        json!({"name":"app","scheduleKind":"manual","execution":execution}),
+        json!({"name":"app","command":"main.py","scheduleKind":"manual","execution":execution}),
         S::CREATED,
     )
     .await;
@@ -439,7 +458,9 @@ async fn configured_execution_is_persisted_and_sent_only_to_agents_that_support_
     )
     .await;
     post(&app, &format!("{job_path}/trigger"), Value::Null, S::OK).await;
-    let legacy_payload = batch(1, json!([{"workspaceId":"ops"}]));
+    let mut legacy_payload = batch(1, json!([{"workspaceId":"ops"}]));
+    // A build from before execution options cannot understand these runs.
+    legacy_payload["supportsExecutionOptions"] = json!(false);
     let legacy = post(&app, "/agent/contact", legacy_payload.clone(), S::OK).await;
     assert_eq!(legacy["workspaces"][0]["tasks"], json!([]));
     let mut modern_payload = legacy_payload;
@@ -553,10 +574,12 @@ async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
     }
     assert!(bundle_content.contains("\"webhookDefaults\":"));
 
+    install_shell_runtime(&app).await;
     let job = post(
         &app,
         "/workspaces/default/jobs",
-        json!({"name":"backup-job","command":"echo safe","scheduleKind":"manual"}),
+        json!({"name":"backup-job","command":"echo safe","scheduleKind":"manual",
+            "execution":shell_execution()}),
         S::CREATED,
     )
     .await;
@@ -577,7 +600,8 @@ async fn backup_policy_exports_yaml_and_restores_selected_workspace() {
         "kind":"tasks",
         "workspaces":[{"id":"default","items":[{
             "id":job["id"], "name":"restored-name", "description":"", "command":"echo safe",
-            "execution":null, "notification":null, "scriptPath":null, "workingDir":null,
+            "execution":{"runtimeId":"shell","args":[],"env":{}},
+            "notification":null, "scriptPath":null, "workingDir":null,
             "agentIds":[], "executionMode":"random_one", "scheduleKind":"manual",
             "scheduleExpr":"", "enabled":false, "resident":false, "maxConcurrency":1,
             "timeoutSecs":300, "labels":{}, "createdAt":job["createdAt"], "updatedAt":job["updatedAt"]
@@ -609,6 +633,7 @@ async fn workflow_backups_keep_dependencies_and_chain_legacy_documents() {
     let config = config(temp.path(), &json!({"default":root}));
     let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
 
     let workflow = post(
         &app,
@@ -616,13 +641,13 @@ async fn workflow_backups_keep_dependencies_and_chain_legacy_documents() {
         json!({
             "name":"dag backup","description":"","scheduleKind":"manual","scheduleExpr":"",
             "steps":[
-                {"id":"0b0b0b0b-0000-4000-8000-000000000003","name":"join","command":"echo j",
+                {"id":"0b0b0b0b-0000-4000-8000-000000000003","name":"join","command":"echo j","execution":{"runtimeId":"shell"},
                  "executionMode":"random_one","maxConcurrency":1,"timeoutSecs":300,
                  "dependsOn":["0b0b0b0b-0000-4000-8000-000000000001","0b0b0b0b-0000-4000-8000-000000000002"],
                  "agentIds":["0d0d0d0d-0000-4000-8000-00000000000d"]},
-                {"id":"0b0b0b0b-0000-4000-8000-000000000001","name":"a","command":"echo a",
+                {"id":"0b0b0b0b-0000-4000-8000-000000000001","name":"a","command":"echo a","execution":{"runtimeId":"shell"},
                  "executionMode":"random_one","maxConcurrency":1,"timeoutSecs":300,"dependsOn":[]},
-                {"id":"0b0b0b0b-0000-4000-8000-000000000002","name":"b","command":"echo b",
+                {"id":"0b0b0b0b-0000-4000-8000-000000000002","name":"b","command":"echo b","execution":{"runtimeId":"shell"},
                  "executionMode":"random_one","maxConcurrency":1,"timeoutSecs":300,"dependsOn":[]}
             ]
         }),
@@ -724,14 +749,15 @@ async fn node_filters_and_run_heartbeats_follow_assignments() {
     let registration = post(&app, "/agent/contact", batch(0, json!([{}])), S::OK).await;
     let agent = registration["agentId"].as_str().unwrap();
 
+    install_shell_runtime(&app).await;
     let mut runs = Vec::new();
     for (name, routing) in [
         ("assigned", json!({"agentIds":[agent]})),
         ("automatic", json!({})),
         ("label mismatch", json!({"labels":{"env":"prod"}})),
     ] {
-        let mut job =
-            json!({"name":name,"command":"echo ok","scheduleKind":"manual","timeoutSecs":300});
+        let mut job = json!({"name":name,"command":"echo ok","scheduleKind":"manual",
+            "timeoutSecs":300,"execution":shell_execution()});
         job.as_object_mut()
             .unwrap()
             .extend(routing.as_object().unwrap().clone());
@@ -822,6 +848,7 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
             .await
             .unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
     let contact = |name: &str, zone: &str, capacity| {
         let mut request = batch(capacity, json!([{}]));
         request["registration"]["name"] = json!(name);
@@ -848,6 +875,7 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
         &app,
         "/jobs",
         json!({"name":"all","command":"echo ok","scheduleKind":"manual",
+        "execution":shell_execution(),
         "executionMode":"all","labels":{"env":"prod","zone":"a"}}),
         S::CREATED,
     )
@@ -875,6 +903,7 @@ async fn job_execution_modes_route_each_run_to_its_selected_node() {
         &app,
         "/jobs",
         json!({"name":"random","command":"echo ok","scheduleKind":"manual",
+        "execution":shell_execution(),
         "executionMode":"random_one","agentIds":[first,second]}),
         S::CREATED,
     )
@@ -916,6 +945,7 @@ async fn agent_capacity_can_raise_and_lower_the_shared_workspace_budget() {
             .await
             .unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
     let report = |free, occupied| {
         let mut request = batch(free, json!([{}, {"workspaceId":"ops"}]));
         request["registration"]["capacity"] = json!(2);
@@ -934,9 +964,14 @@ async fn agent_capacity_can_raise_and_lower_the_shared_workspace_budget() {
 
     for workspace in ["default", "ops"] {
         let prefix = format!("/workspaces/{workspace}/jobs");
-        let job = post(&app, &prefix,
-            json!({"name":"capacity","command":"echo ok","scheduleKind":"manual","maxConcurrency":2}), S::CREATED,
-        ).await;
+        let job = post(
+            &app,
+            &prefix,
+            json!({"name":"capacity","command":"echo ok","scheduleKind":"manual","maxConcurrency":2,
+                "execution":shell_execution()}),
+            S::CREATED,
+        )
+        .await;
         let trigger = format!("{prefix}/{}/trigger", job["id"].as_str().unwrap());
         for _ in 0..2 {
             post(&app, &trigger, Value::Null, S::OK).await;
@@ -997,11 +1032,17 @@ async fn agent_maintenance_and_retirement_are_safe_and_workspace_scoped() {
     )
     .await;
     let id = initial["agentId"].as_str().unwrap();
-    let job = post(&app, "/jobs", json!({"name":"pinned","command":"echo ok","scheduleKind":"manual","maxConcurrency":2,"agentIds":[id]}), S::CREATED).await;
+    let job = post(&app, "/jobs", json!({"name":"pinned","command":"echo ok","scheduleKind":"manual","maxConcurrency":2,"agentIds":[id],"execution":shell_execution()}), S::CREATED).await;
     let trigger = format!("/jobs/{}/trigger", job["id"].as_str().unwrap());
     let first = post(&app, &trigger, Value::Null, S::OK).await;
-    let poll = post(&app, "/agent/poll", json!({"agentId":id}), S::OK).await;
-    assert_eq!(poll["tasks"][0]["runId"], first["runId"]);
+    let poll = post(
+        &app,
+        "/agent/contact",
+        batch(1, json!([{"agentId":id}])),
+        S::OK,
+    )
+    .await;
+    assert_eq!(poll["workspaces"][0]["tasks"][0]["runId"], first["runId"]);
     let queued = post(&app, &trigger, Value::Null, S::OK).await;
     let queued_path = format!("/runs/{}", queued["runId"].as_str().unwrap());
 
@@ -1344,11 +1385,13 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     let initial = config(base, &roots);
     let (catalog, states, console) = workspaces::load(initial).await.unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
     let node = post(&app, "/agent/register", json!({"name":"legacy","hostname":"test","os":"unix","arch":"test","version":"old","capacity":1}), StatusCode::OK).await;
     let old_job = post(
         &app,
         "/jobs",
-        json!({"name":"old","command":"echo legacy","scheduleKind":"manual"}),
+        json!({"name":"old","command":"echo legacy","scheduleKind":"manual",
+            "execution":shell_execution()}),
         StatusCode::CREATED,
     )
     .await;
@@ -1408,7 +1451,8 @@ async fn workspaces_isolate_data_and_share_the_batch_lease_budget() {
     let ops_job = post(
         &app,
         "/workspaces/ops/jobs",
-        json!({"name":"new","command":"echo ops","scheduleKind":"manual"}),
+        json!({"name":"new","command":"echo ops","scheduleKind":"manual",
+            "execution":shell_execution()}),
         StatusCode::CREATED,
     )
     .await;
@@ -1666,6 +1710,7 @@ async fn task_backups_export_and_restore_job_groups() {
     let config = config(temp.path(), &json!({"default":root}));
     let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
 
     let group = post(&app, "/job-groups", json!({"name":"Ops"}), S::CREATED).await;
     let group_id = group["id"].as_str().unwrap().to_owned();
@@ -1676,6 +1721,7 @@ async fn task_backups_export_and_restore_job_groups() {
             "name":"grouped",
             "command":"echo ok",
             "scheduleKind":"manual",
+            "execution":shell_execution(),
             "groupName":"Ops"
         }),
         S::CREATED,
@@ -1764,6 +1810,7 @@ async fn task_restore_reuses_groups_by_name() {
     let config = config(temp.path(), &json!({"default":root}));
     let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
 
     let group = post(&app, "/job-groups", json!({"name":"Ops"}), S::CREATED).await;
     let existing_id = group["id"].as_str().unwrap().to_owned();
@@ -1793,6 +1840,7 @@ async fn task_restore_reuses_groups_by_name() {
                         "name":"restored",
                         "description":"",
                         "command":"echo ok",
+                        "execution":{"runtimeId":"shell","args":[],"env":{}},
                         "groupId":foreign_id,
                         "agentIds":[],
                         "scheduleKind":"manual",
@@ -1962,11 +2010,13 @@ async fn live_run_logs_follow_the_run_lifecycle() {
         .await
         .unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
 
     let job = post(
         &app,
         "/jobs",
-        json!({"name":"live","command":"echo hi","scheduleKind":"manual"}),
+        json!({"name":"live","command":"echo hi","scheduleKind":"manual",
+            "execution":shell_execution()}),
         S::CREATED,
     )
     .await;
@@ -2126,6 +2176,7 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
     let config = config(temp.path(), &json!({"default":root}));
     let (catalog, states, console) = workspaces::load(config).await.unwrap();
     let app = console_app(catalog, states, console).await;
+    install_shell_runtime(&app).await;
 
     // A callback both tasks can subscribe to.
     let hooks = call(
@@ -2143,7 +2194,7 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
         "/workspaces/default/jobs",
         json!({
             "name":"scheduled-env", "command":"echo s", "scheduleKind":"manual",
-            "execution":{"env":{"APP_ENV":"prod","API_SECRET":"secret-value"}},
+            "execution":{"runtimeId":"shell","env":{"APP_ENV":"prod","API_SECRET":"secret-value"}},
             "notification":{"webhookId":hook_id,"events":["succeeded"]}
         }),
         S::CREATED,
@@ -2155,7 +2206,7 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
         json!({
             "name":"resident-env", "command":"echo r", "scheduleKind":"manual",
             "resident":true, "maxConcurrency":1, "timeoutSecs":30,
-            "execution":{"env":{"APP_ENV":"prod"}}
+            "execution":{"runtimeId":"shell","env":{"APP_ENV":"prod"}}
         }),
         S::CREATED,
     )
@@ -2190,7 +2241,10 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
                 "updatedAt":null
             },
             "scriptFilters":{"hidePatterns":["*.log"],"updatedAt":null},
-            "executionRuntimes":[{"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"}}],
+            "executionRuntimes":[
+                {"id":"python","name":"Python","program":"python3","args":["-u"],"env":{"MODE":"runtime"}},
+                {"id":"shell","name":"Shell","program":"sh","args":["-c"],"env":{}}
+            ],
             "webhooks":[{
                 "id":hook_id, "name":"hook-restored", "url":"https://example.com/hook",
                 "headers":{"X-Token":"t"}, "enabled":true
@@ -2237,7 +2291,7 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
     let scheduled_item = json!({
         "id":scheduled["id"], "name":"scheduled-env", "description":"",
         "command":"echo s", "group_id":null, "notification":{"webhookId":hook_id,"events":["succeeded"]},
-        "execution":{"runtimeId":null,"args":[],"env":{"APP_ENV":"prod","API_SECRET":"secret-value"}},
+        "execution":{"runtimeId":"shell","args":[],"env":{"APP_ENV":"prod","API_SECRET":"secret-value"}},
         "scriptPath":null, "workingDir":null, "agentIds":[], "executionMode":"random_one",
         "scheduleKind":"manual", "scheduleExpr":"", "enabled":false, "resident":false,
         "maxConcurrency":1, "timeoutSecs":300, "labels":{},
@@ -2246,7 +2300,7 @@ async fn backups_keep_environment_variables_and_restore_one_task_kind_at_a_time(
     let resident_item = json!({
         "id":resident["id"], "name":"resident-env", "description":"",
         "command":"echo r", "group_id":null, "notification":null,
-        "execution":{"runtimeId":null,"args":[],"env":{"APP_ENV":"prod"}},
+        "execution":{"runtimeId":"shell","args":[],"env":{"APP_ENV":"prod"}},
         "scriptPath":null, "workingDir":null, "agentIds":[], "executionMode":"random_one",
         "scheduleKind":"manual", "scheduleExpr":"", "enabled":false, "resident":true,
         "maxConcurrency":1, "timeoutSecs":30, "labels":{},

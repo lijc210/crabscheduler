@@ -307,6 +307,9 @@ pub async fn trigger(
         job.updated_at = Utc::now();
         state.store.save_job(&job).await?;
     }
+    if configured_runtime_id(job.execution.as_ref()).is_none() {
+        return Err(CsError::conflict("任务未配置执行运行时，请编辑任务并选择运行时").into());
+    }
     let agents = state
         .store
         .list_agents()
@@ -534,6 +537,15 @@ async fn ensure_name_available(
     Ok(())
 }
 
+/// The runtime a job was saved with, if any. Every runnable job and workflow
+/// step needs one; rows saved before runtimes became mandatory have none and
+/// must be edited before they can run again.
+pub(crate) fn configured_runtime_id(execution: Option<&JobExecution>) -> Option<&str> {
+    execution
+        .and_then(|options| options.runtime_id.as_deref())
+        .filter(|id| !id.trim().is_empty())
+}
+
 pub(crate) fn validate_job(job: &Job) -> CsResult<()> {
     if job.name.trim().is_empty() {
         return Err(CsError::validation("job name must not be empty"));
@@ -544,14 +556,17 @@ pub(crate) fn validate_job(job: &Job) -> CsResult<()> {
                 "发布脚本需要有效的相对路径，工作目录固定为版本根目录",
             ));
         }
-    } else if job
-        .execution
-        .as_ref()
-        .and_then(|options| options.runtime_id.as_ref())
-        .is_none()
-        && job.command.trim().is_empty()
-    {
+    } else if job.command.trim().is_empty() {
         return Err(CsError::validation("job command must not be empty"));
+    }
+    // A run is always started by a runtime; there is no implicit shell or
+    // direct-execution fallback left. Disabled rows are exempt so a job saved
+    // by an older version can still be turned off (and deleted) before its
+    // runtime is filled in.
+    if job.enabled && configured_runtime_id(job.execution.as_ref()).is_none() {
+        return Err(CsError::validation(
+            "任务需要选择执行运行时（运行时决定用哪个程序加载脚本或命令）",
+        ));
     }
     if job.max_concurrency < 1 {
         return Err(CsError::validation("maxConcurrency must be at least 1"));
@@ -604,25 +619,24 @@ pub(crate) async fn normalized_execution(
     execution: Option<JobExecution>,
 ) -> CsResult<Option<JobExecution>> {
     let Some(options) = execution else {
-        return Ok(None);
+        return Err(CsError::validation("任务需要选择执行运行时"));
     };
     super::execution_runtimes::validate_process_options(&options.args, &options.env)?;
-    if let Some(id) = &options.runtime_id {
-        if !state
-            .primary_store
-            .execution_runtimes()
-            .await?
-            .iter()
-            .any(|runtime| runtime.id == *id)
-        {
-            return Err(CsError::validation("所选运行时不存在"));
-        }
-    } else if !options.args.is_empty() {
-        return Err(CsError::validation(
-            "只有选择自定义运行时时才能单独配置参数",
-        ));
-    } else if options.env.is_empty() {
-        return Ok(None);
+    let Some(id) = options
+        .runtime_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Err(CsError::validation("任务需要选择执行运行时"));
+    };
+    if !state
+        .primary_store
+        .execution_runtimes()
+        .await?
+        .iter()
+        .any(|runtime| runtime.id == id)
+    {
+        return Err(CsError::validation("所选运行时不存在"));
     }
     Ok(Some(options))
 }

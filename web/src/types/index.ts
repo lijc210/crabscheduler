@@ -447,7 +447,6 @@ export interface ScriptListResponse {
   releaseEnabled?: boolean
   versionSource?: ScriptVersionSource | null
   releasedVersion?: GitVersion | null
-  releasedScripts?: string[]
   releasedFiles?: string[]
   /** Files removed by the global hide rules. */
   hiddenCount?: number

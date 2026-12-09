@@ -356,7 +356,6 @@ mod tests {
             release_enabled: true,
             version_source: None,
             released_version: None,
-            released_scripts: Vec::new(),
             released_files: Vec::new(),
             hidden_count: 0,
         };

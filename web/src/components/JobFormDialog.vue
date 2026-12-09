@@ -42,8 +42,10 @@
                   :label="$t('分组（可选）')" :hint="$t('输入名称可新建分组；清空表示不分组')"
                   persistent-hint clearable :no-data-text="$t('输入名称即可新建分组')" />
               </v-col>
+              <!-- 新建时任务类型由入口决定（定时任务页 / 常驻任务页），只有编辑存量任务
+                   才给切换开关，避免在「新建任务」里混出常驻任务。 -->
               <v-col cols="12">
-                <v-switch v-if="!residentOnly" v-model="form.resident" color="primary" :label="$t('常驻任务')" density="compact" hide-details />
+                <v-switch v-if="isEditing" v-model="form.resident" color="primary" :label="$t('常驻任务')" density="compact" hide-details />
                 <div v-if="form.resident" class="text-caption text-medium-emphasis">{{ $t('Agent 会持续运行此任务；失败后按下方失败自动重试的配置重新运行（默认无限次），正常退出后停止。禁用任务会停止进程。') }}</div>
               </v-col>
               <v-col v-if="!form.resident" cols="12" md="6">
@@ -131,12 +133,15 @@
               <v-col cols="12" md="6">
                 <v-select v-model="runtimeId" :items="runtimeOptions" :loading="runtimesLoading" :label="$t('运行时')"
                   :error-messages="runtimesError ? [runtimesError] : []"
-                  :hint="$t('Agent 不检查安装情况；找不到可执行文件时，本次执行失败。')" persistent-hint />
+                  :hint="$t('运行时决定用哪个程序加载发布文件；Agent 不检查安装情况，找不到可执行文件时本次执行失败。')" persistent-hint />
+                <div v-if="!runtimesLoading && !runtimesError && !runtimes.length" class="text-caption text-error mt-1">
+                  {{ $t('还没有配置执行运行时，请先到设置页添加。') }}
+                </div>
               </v-col>
-              <v-col v-if="runtimeId" cols="12" md="6">
+              <v-col cols="12" md="6">
                 <v-textarea v-model="executionArgs" :label="$t('任务参数')" rows="2" auto-grow
                   placeholder='--verbose "my report"'
-                  :hint="$t('在默认参数与发布文件路径后追加。用空格分隔，含空格的参数请加引号。')"
+                  :hint="$t('在运行时默认参数与发布文件路径后追加。用空格分隔，含空格的参数请加引号。')"
                   persistent-hint />
               </v-col>
               <v-col cols="12">
@@ -308,9 +313,6 @@ const legacyCronExpr = ref('')
 
 const isEditing = computed(() => props.job !== null)
 
-// 从「常驻任务」页新建时表单只支持常驻运行，隐藏“常驻任务”开关。
-const residentOnly = computed(() => !isEditing.value && Boolean(props.presetResident))
-
 const groups = ref<JobGroupView[]>([])
 const groupsLoading = ref(false)
 const groupOptions = computed(() => groups.value.map((group) => group.name))
@@ -331,7 +333,6 @@ const scriptsError = ref<string | null>(null)
 const selectedScript = ref<string | null>(null)
 const legacyCommand = ref('')
 const releasedVersion = ref<GitVersion | null>()
-const releasedScripts = ref<string[]>([])
 const releasedFiles = ref<string[]>([])
 const runtimeId = ref('')
 const executionArgs = ref('')
@@ -390,7 +391,6 @@ async function loadWebhooks(job: JobView | null) {
   }
 }
 const runtimeOptions = computed(() => [
-  { title: t('默认（Shell／直接执行发布脚本）'), value: '' },
   ...runtimes.value.map(runtime => ({ title: runtime.name, value: runtime.id })),
   ...(runtimeId.value && !runtimes.value.some(runtime => runtime.id === runtimeId.value)
     ? [{ title: `${runtimeId.value}（未找到）`, value: runtimeId.value }] : []),
@@ -463,7 +463,7 @@ async function loadAgents(): Promise<void> {
   }
 }
 
-// 列表不做过滤：直接给出当前发布版本中的全部文件，运行时不参与筛选。
+// 列表不做过滤：运行时决定怎么加载文件，所以发布版本里的全部文件都可选。
 const scriptPaths = computed(() => {
   const paths = [...releasedFiles.value]
   const existing = props.job?.scriptPath
@@ -485,8 +485,7 @@ async function loadScripts(): Promise<void> {
   try {
     const data = await scriptsApi.list()
     releasedVersion.value = data.releasedVersion
-    releasedScripts.value = data.releasedScripts ?? []
-    releasedFiles.value = data.releasedFiles ?? releasedScripts.value
+    releasedFiles.value = data.releasedFiles ?? []
   } catch (err) {
     scriptsError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -523,7 +522,6 @@ watch(
     const job = props.job
     selectedScript.value = job?.scriptPath ?? null
     releasedVersion.value = undefined
-    releasedScripts.value = []
     releasedFiles.value = []
     runtimeId.value = job?.execution?.runtimeId ?? ''
     executionArgs.value = formatArgs(job?.execution?.args)
@@ -600,25 +598,26 @@ async function submit() {
     return
   }
 
-  // 只允许执行当前发布版本中的脚本；编辑只有命令的旧任务时，未重新选择就保留原命令。
+  // 执行入口只能来自当前发布版本；编辑只有命令的旧任务时，未重新选择就保留原命令。
   const scriptPath = selectedScript.value
   const command = scriptPath ? '' : isEditing.value ? legacyCommand.value.trim() : ''
   if (!scriptPath && !command) {
     error.value = t('请选择已发布的脚本')
     return
   }
-  if (!runtimeId.value && scriptPath && !releasedScripts.value.includes(scriptPath)
-    && (props.job?.scriptPath !== scriptPath || props.job.execution?.runtimeId)) {
-    error.value = t('该发布文件需要指定运行时，或选择可直接执行的脚本。')
+  // 没有「直接执行」这条路径了：发布文件和命令都由运行时启动。停用的存量任务
+  // 允许保持未选运行时（服务端也放行），以便先把它停掉或删除。
+  if (!runtimeId.value && (form.enabled || !isEditing.value)) {
+    error.value = t('请选择执行运行时')
     return
   }
 
-  let execution: JobExecution | null
+  let execution: JobExecution | undefined
   try {
     const env = parseEnv(executionEnv.value)
-    execution = runtimeId.value || Object.keys(env).length
-      ? { runtimeId: runtimeId.value || null, args: runtimeId.value ? parseArgs(executionArgs.value) : [], env }
-      : null
+    execution = runtimeId.value
+      ? { runtimeId: runtimeId.value, args: parseArgs(executionArgs.value), env }
+      : undefined
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
     return

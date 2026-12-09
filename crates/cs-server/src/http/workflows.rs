@@ -320,15 +320,18 @@ fn validate(request: &SaveWorkflowRequest) -> CsResult<()> {
                 )));
             }
         }
-        if step.script_path.is_none()
-            && step.command.trim().is_empty()
-            && step
-                .execution
-                .as_ref()
-                .and_then(|execution| execution.runtime_id.as_ref())
-                .is_none()
-        {
+        if step.script_path.is_none() && step.command.trim().is_empty() {
             return Err(CsError::validation("每个步骤都需要脚本或命令"));
+        }
+        // Disabled workflows are exempt like disabled jobs: an older definition
+        // without runtimes can still be parked until someone fills them in.
+        if request.enabled != Some(false)
+            && super::jobs::configured_runtime_id(step.execution.as_ref()).is_none()
+        {
+            return Err(CsError::validation(format!(
+                "步骤「{}」需要选择执行运行时",
+                step.name.trim()
+            )));
         }
         if step
             .script_path

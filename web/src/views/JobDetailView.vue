@@ -96,7 +96,12 @@
               <pre v-if="job.scriptPath" class="code-block mono">{{ job.scriptPath }}</pre>
               <pre v-if="job.execution.args.length" class="code-block mono">{{ formatArgs(job.execution.args) }}</pre>
             </template>
-            <pre v-else class="code-block mono">{{ job.scriptPath || job.command }}</pre>
+            <template v-else>
+              <v-alert type="warning" variant="tonal" density="compact" class="mb-2" role="alert">
+                {{ $t('该任务没有执行运行时，无法运行；请编辑任务补选运行时。') }}
+              </v-alert>
+              <pre class="code-block mono">{{ job.scriptPath || job.command }}</pre>
+            </template>
             <div class="text-caption text-medium-emphasis mt-3 break-anywhere">{{ $t('工作目录：') }}<span class="mono">{{ job.workingDir || '（Agent 默认目录）' }}</span>
             </div>
           </v-card-text>

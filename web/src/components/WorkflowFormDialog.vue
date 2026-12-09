@@ -81,7 +81,10 @@
                 </v-col>
                 <v-col cols="12" sm="6">
                   <v-select v-model="step.execution.runtimeId" :items="runtimeOptions" :label="$t('执行运行时')"
-                    :hint="$t('选择运行时后可配置参数；默认运行时直接执行发布脚本')" persistent-hint />
+                    :hint="$t('运行时决定用哪个程序加载发布文件；参数与环境变量都挂在运行时上。')" persistent-hint />
+                  <div v-if="!runtimesLoading && !runtimes.length" class="text-caption text-error mt-1">
+                    {{ $t('还没有配置执行运行时，请先到设置页添加。') }}
+                  </div>
                 </v-col>
                 <v-col cols="12">
                   <v-autocomplete :model-value="step.dependsOn" :items="dependencyOptions(step)" multiple chips
@@ -143,7 +146,7 @@
                   <v-text-field v-model="step.command" :label="$t('命令（兼容已有命令步骤）')"
                     :hint="$t('新建步骤建议选择已发布脚本。')" persistent-hint />
                 </v-col>
-                <v-col v-if="step.execution.runtimeId" cols="12">
+                <v-col cols="12">
                   <v-text-field v-model="stepArgs[index]" :label="$t('运行参数')"
                     :hint="$t('以空格分隔；包含空格的参数请使用引号。')" persistent-hint />
                 </v-col>
@@ -244,10 +247,10 @@ const steps = ref<EditableStep[]>([])
 const stepArgs = ref<string[]>([])
 const stepEnv = ref<string[]>([])
 const expandedStepIds = ref<Set<string>>(new Set())
-const releasedScripts = ref<string[]>([])
 const releasedFiles = ref<string[]>([])
 const scriptsLoading = ref(false)
 const runtimes = ref<ExecutionRuntimeOption[]>([])
+const runtimesLoading = ref(false)
 const agents = ref<Agent[]>([])
 const agentsLoading = ref(false)
 const agentsError = ref('')
@@ -268,10 +271,9 @@ const scheduleOptions = computed(() => {
   }
   return options
 })
-const runtimeOptions = computed(() => [
-  { title: t('默认（Shell／直接执行发布脚本）'), value: null },
-  ...runtimes.value.map((runtime) => ({ title: runtime.name, value: runtime.id })),
-])
+const runtimeOptions = computed(() =>
+  runtimes.value.map((runtime) => ({ title: runtime.name, value: runtime.id })),
+)
 const executionOptions: ComputedRef<Array<{ title: string; value: JobExecutionMode }>> = computed(() => [
   { title: t('随机一个节点执行'), value: 'random_one' },
 ])
@@ -396,8 +398,9 @@ function entryWebhookOptions(index: number) {
   ]
 }
 
+// 运行时决定怎么加载文件，所以每个步骤都能选发布版本里的任意文件。
 function scriptPaths(step: EditableStep): string[] {
-  const paths = step.execution.runtimeId ? releasedFiles.value : releasedScripts.value
+  const paths = releasedFiles.value
   return step.scriptPath && !paths.includes(step.scriptPath) ? [...paths, step.scriptPath] : paths
 }
 
@@ -425,6 +428,7 @@ function removeStep(index: number) {
 
 async function loadOptions(workflow: WorkflowView | null) {
   scriptsLoading.value = true
+  runtimesLoading.value = true
   agentsLoading.value = true
   webhooksLoading.value = true
   const [scriptResult, runtimeResult, agentsResult, webhooksResult, defaultsResult] = await Promise.allSettled([
@@ -432,8 +436,7 @@ async function loadOptions(workflow: WorkflowView | null) {
     settingsApi.getWebhookDefaults(),
   ])
   if (scriptResult.status === 'fulfilled') {
-    releasedScripts.value = scriptResult.value.releasedScripts ?? []
-    releasedFiles.value = scriptResult.value.releasedFiles ?? releasedScripts.value
+    releasedFiles.value = scriptResult.value.releasedFiles ?? []
   } else {
     error.value = scriptResult.reason instanceof Error ? scriptResult.reason.message : String(scriptResult.reason)
   }
@@ -452,6 +455,7 @@ async function loadOptions(workflow: WorkflowView | null) {
     }
   }
   scriptsLoading.value = false
+  runtimesLoading.value = false
   agentsLoading.value = false
   webhooksLoading.value = false
 }
@@ -511,10 +515,14 @@ async function submit() {
     payloadSteps = ordered.map((step) => {
       const index = editorIndex.get(step.id) ?? 0
       const execution = step.execution ?? { runtimeId: null, args: [], env: {} }
-      const args = execution.runtimeId ? parseArgs(stepArgs.value[index] ?? '') : []
+      const args = parseArgs(stepArgs.value[index] ?? '')
       const env = parseEnv(stepEnv.value[index] ?? '')
       if (!step.name.trim()) throw new Error(`请填写第 ${index + 1} 步的名称。`)
       if (!step.scriptPath && !step.command.trim()) throw new Error(`第 ${index + 1} 步需要选择脚本。`)
+      // 停用的工作流可以先留着未选运行时的旧步骤，服务端同样放行。
+      if (!execution.runtimeId && enabled.value) {
+        throw new Error(`第 ${index + 1} 步需要选择执行运行时。`)
+      }
       if (step.dependsOn.some((id) => !knownIds.has(id))) {
         throw new Error(`第 ${index + 1} 步的前置步骤已不存在，请重新选择。`)
       }
@@ -530,9 +538,7 @@ async function submit() {
       return {
         ...step,
         name: step.name.trim(),
-        execution: execution.runtimeId || Object.keys(env).length
-          ? { runtimeId: execution.runtimeId, args, env }
-          : null,
+        execution: execution.runtimeId ? { runtimeId: execution.runtimeId, args, env } : null,
       }
     })
   } catch (err) {

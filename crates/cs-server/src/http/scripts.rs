@@ -28,12 +28,6 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<ScriptListRespon
     if let Some(manifest) = state.store.active_release().await? {
         listing.released_version = Some(manifest.version);
         listing.released_files = manifest.files.iter().map(|f| f.path.clone()).collect();
-        listing.released_scripts = manifest
-            .files
-            .into_iter()
-            .filter(|f| f.executable)
-            .map(|f| f.path)
-            .collect();
     }
     // The rules are shared by every workspace, so each listing looks the same.
     listing.hidden_count = apply_filters(&mut listing, &state.runtime_config.script_filters());

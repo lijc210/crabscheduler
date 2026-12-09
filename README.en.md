@@ -244,7 +244,8 @@ in `.env` or as a command prefix both work.
   publish it, and agents sync incrementally in the background. Queued runs keep their pinned version;
   roll back by re-publishing an older version.
 - **Execution runtimes**: ships three runtimes (Shell, Python, Node) that can be edited or extended,
-  each with default arguments and environment variables. Jobs can override both; agents pass arguments
+  each with default arguments and environment variables. Every job must name one — there is no
+  direct-execution or implicit-shell path — and jobs can override both; agents pass arguments
   directly to the process, without a shell. Work that needs a flag before the script path (`docker run`,
   `java -jar`) belongs in the script itself, executed by Shell; avoid `-d` — the container outlives the
   task, so the agent removes it afterwards and fails that run.

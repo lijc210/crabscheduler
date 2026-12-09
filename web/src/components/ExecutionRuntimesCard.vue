@@ -3,7 +3,9 @@
     <v-card-subtitle class="text-wrap">{{ $t('各工作空间共用。Agent 不探测或安装运行时，请先在执行环境中准备。') }}</v-card-subtitle>
       <v-card-text>
         <v-alert v-if="error" type="error" variant="tonal" class="mb-4" role="alert">{{ error }}</v-alert>
-        <p v-if="!loading && !error && !rows.length" class="text-medium-emphasis">{{ $t('未配置运行时，任务默认使用 Shell。') }}</p>
+        <v-alert v-if="!loading && !error && !rows.length" type="warning" variant="tonal" class="mb-4" role="alert">
+          {{ $t('还没有执行运行时，任务与工作流步骤都无法运行；请先添加一个，例如用 sh 加 -c 运行 shell 脚本。') }}
+        </v-alert>
       <div class="d-flex align-center mb-2">
         <v-tabs v-model="activeTab" color="primary" show-arrows class="runtime-tabs flex-grow-1">
           <v-tab v-for="(row, index) in rows" :key="row.tabId" :value="row.tabId">
